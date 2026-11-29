@@ -64,7 +64,10 @@ def read_cookies(platform: str) -> list[dict]:
 
     domains = DOMAINS.get(platform, ())
     with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(str(profile_dir()), headless=True)
+        # Must be the full Chromium build (new headless mode): Playwright's default
+        # headless shell cannot decrypt cookies the visible browser wrote, and
+        # deletes them when it opens the profile (found during acceptance, 2026-11-29).
+        context = p.chromium.launch_persistent_context(str(profile_dir()), headless=True, channel="chromium")
         try:
             cookies = context.cookies()
         finally:

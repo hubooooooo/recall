@@ -39,3 +39,11 @@ def test_login_detection_only_counts_the_platforms_session_cookie():
     assert not browser._has_login(anon, "bilibili")
     assert browser._has_login(anon + [{"domain": ".bilibili.com", "name": "SESSDATA"}], "bilibili")
     assert not browser._has_login([{"domain": ".evil.com", "name": "SESSDATA"}], "bilibili")
+
+
+def test_collection_browser_never_opens_the_profile_with_the_headless_shell():
+    """The headless shell cannot decrypt the visible browser's cookies and deletes them."""
+    import re
+    source = (ROOT / "app" / "brain" / "collectors" / "browser.py").read_text(encoding="utf-8")
+    launches = re.findall(r"launch_persistent_context\((.*)$", source, flags=re.M)
+    assert launches and all("headless=False" in call or 'channel="chromium"' in call for call in launches)
