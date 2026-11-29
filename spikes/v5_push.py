@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -31,7 +32,9 @@ from pywebpush import WebPushException, webpush
 HOME = Path.home() / "RecallData" / "v5"
 KEY = HOME / "vapid_private.pem"
 SUBS = HOME / "subscriptions.json"
-CONTACT = "mailto:recall-spike@localhost"  # VAPID 'sub' claim; push services only use it for contact.
+# VAPID 'sub' claim. Apple's push service rejects unreachable contacts such as mailto:…@localhost
+# with 403 BadJwtToken (V5), so use an https URL; set RECALL_PUSH_CONTACT to this machine's HTTPS address.
+CONTACT = os.getenv("RECALL_PUSH_CONTACT", "https://example.com")  # no path: py_vapid rejects one
 
 
 def b64url(raw: bytes) -> str:
@@ -62,7 +65,7 @@ def send_all(payload: dict, subs: list[dict] | None = None) -> list[dict]:
         t0 = time.perf_counter()
         try:
             r = webpush(sub, json.dumps(payload, ensure_ascii=False), vapid_private_key=str(KEY),
-                        vapid_claims={"sub": CONTACT}, ttl=3600)
+                        vapid_claims={"sub": CONTACT, "exp": int(time.time()) + 3600}, ttl=3600)
             results.append({"endpoint": sub["endpoint"][:60], "status": r.status_code,
                             "ms": round((time.perf_counter() - t0) * 1000)})
         except WebPushException as exc:
