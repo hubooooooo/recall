@@ -1,0 +1,57 @@
+# Recall 安装与运维
+
+在一台常开的 Mac（Apple 芯片）上运行。全部安装都不需要 Homebrew 和管理员密码。设计细节见 [技术设计](第二大脑-技术设计.md)，验证数据见 [验证报告](第二大脑-验证报告.md)。
+
+## 第一次安装
+
+```bash
+bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg、whisper.cpp、Ollama 和两个模型
+cp .env.example .env                         # 然后编辑 .env，见下文「配置」
+python scripts/recall_pair.py --init         # 生成主人身份，打印本机的配对链接
+python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音（YouTube 可选）
+python scripts/recall_doctor.py              # 自检，按提示补齐
+python scripts/recall_launchd.py install     # 注册为登录后自动运行、崩溃自动重启的后台服务
+tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 用 https://…ts.net 访问
+```
+
+之后：
+
+1. 在 Mac 上打开配对链接（`python scripts/recall_pair.py` 可随时重新生成）。
+2. 在网页的「设置 → 配对其他设备」生成链接，隔空投送到 iPhone，用 Safari 打开，再「分享 → 添加到主屏幕」。
+3. 按 [iPhone 快捷指令](iphone-快捷指令.md) 设置「存到 Recall」。
+
+## 配置（.env）
+
+| 变量 | 说明 |
+|---|---|
+| `AUTH_SECRET` | 必填，网页会话签名用的随机长字符串 |
+| `RECALL_OWNER_USER_ID` | 主人身份，`recall_pair.py --init` 自动写入 |
+| `RECALL_PUBLIC_URL` | 本机的 Tailscale 地址，例如 `https://mac.tailnet.ts.net`，配对链接用它 |
+| `RECALL_LLM_CLAUDE_CLI=1` | AI 理解、串联、问答走本机 Claude Code（订阅额度） |
+| `RECALL_EMBED_OLLAMA=1` | 向量走本机 Ollama 的 bge-m3 |
+| `RECALL_QUOTA_REALTIME` / `RECALL_QUOTA_BACKLOG` | 每天模型调用上限：新分享 300、旧收藏 200（默认） |
+| `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |
+| `RECALL_LINK_MAX_DISTANCE` | 关联召回的最大余弦距离，默认 0.5，越小越严格 |
+| `RECALL_DATA_ROOT` | 大文件目录，默认 `~/RecallData` |
+
+内容库在 `DATA_DIR/profiles.db`（默认 `./data`），SQLite WAL 模式，网页和工作进程共用。
+
+## 日常运维
+
+| 要做什么 | 命令 |
+|---|---|
+| 看是否一切正常 | `python scripts/recall_doctor.py` |
+| 看服务状态 | `python scripts/recall_launchd.py status` |
+| 看日志 | `tail -f ~/RecallData/logs/com.recall.worker.log` |
+| 平台登录失效 | `python scripts/recall_login.py bilibili` |
+| Claude 登录快过期 | 在终端运行 `claude` 重新登录（自检会提前 7 天提醒） |
+| 更新代码后 | `git pull && python scripts/recall_launchd.py install` |
+| 停止并移除服务 | `python scripts/recall_launchd.py uninstall`（数据保留） |
+
+## 保持常开
+
+MacBook 合盖默认会睡眠：接电源，在「系统设置 → 电池 → 选项」里打开「使用电源适配器时防止自动进入睡眠」。工作进程运行在 `caffeinate -i` 下，空闲时不会睡眠；合盖使用需要外接显示器。
+
+## 一条内容怎么被处理
+
+分享 → `fetch`（元数据、平台字幕）→ `transcribe`（没有字幕时，本地 whisper.cpp）→ `understand`（Claude：摘要、观点、分类、主题）→ `embed`（切片、向量、全文索引）→ `link`（找相关的旧收藏，Claude 判断关系）。每一步失败会自动重试，仍失败时在网页上显示原因和「重试」按钮。

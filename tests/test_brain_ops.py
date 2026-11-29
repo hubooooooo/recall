@@ -1,0 +1,33 @@
+"""Ops scripts: launchd plists hold no secrets; the setup script parses."""
+import importlib.util
+import plistlib
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_launchd_plists_restart_and_hold_no_secrets(monkeypatch, tmp_path):
+    monkeypatch.setenv("RECALL_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("AUTH_SECRET", "super-secret-value")
+    launchd = load("recall_launchd")
+    for label, spec in launchd.services().items():
+        data = plistlib.loads(launchd.plist(label, spec))
+        assert data["Label"] == label and data["KeepAlive"] == {"SuccessfulExit": False}
+        assert data["WorkingDirectory"] == str(ROOT)
+        assert "super-secret-value" not in str(data) and "AUTH_SECRET" not in data["EnvironmentVariables"]
+        assert "127.0.0.1" in data["EnvironmentVariables"]["NO_PROXY"]
+    web = launchd.services()["com.recall.web"]["args"]
+    assert web[web.index("--host") + 1] == "127.0.0.1"  # never listens on other interfaces
+    assert launchd.services()["com.recall.worker"]["args"][:2] == ["/usr/bin/caffeinate", "-i"]
+
+
+def test_setup_script_is_valid_bash():
+    assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / "recall_setup.sh")]).returncode == 0
