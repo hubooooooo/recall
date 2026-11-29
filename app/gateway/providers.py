@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 import httpx
 
-from app.gateway.config import PROTOCOL_ANTHROPIC, ModelSpec
+from app.gateway.config import PROTOCOL_ANTHROPIC, PROTOCOL_CLAUDE_CLI, ModelSpec, _loopback
 
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -73,6 +73,8 @@ def _client(base_url: str, api_key: str) -> httpx.Client:
                     keepalive_expiry=30.0,
                 ),
                 transport=_transport_factory(),
+                # A system proxy (HTTP_PROXY) must not intercept local model servers (V4).
+                trust_env=not _loopback(base_url),
             )
             _clients[key] = c
     return c
@@ -263,6 +265,11 @@ def call_anthropic(
 
 
 def call(spec: ModelSpec, **kwargs: Any) -> Completion:
+    if spec.protocol == PROTOCOL_CLAUDE_CLI:
+        from app.gateway.claude_cli import call_claude_cli
+
+        return call_claude_cli(spec, **kwargs)
+    kwargs.pop("json_schema", None)
     if spec.protocol == PROTOCOL_ANTHROPIC:
         return call_anthropic(spec, **kwargs)
     return call_openai(spec, **kwargs)
