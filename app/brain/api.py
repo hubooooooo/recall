@@ -186,3 +186,65 @@ def delete_item(item_id: int, confirm: bool = False):
 def status():
     owner_mod.require_owner()
     return ok({"stages": brain.stage_counts(), "jobs": brain.job_counts(), "usage_today": brain.usage_for_day()})
+
+
+# ------------------------------------------------------------ questions
+
+class AskBody(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+    item_id: Optional[int] = None
+    stream: bool = False
+    user_id: Optional[str] = None  # injected by SessionIdentityMiddleware
+
+
+@router.post("/ask")
+def ask(body: AskBody):
+    import json
+
+    from fastapi.responses import StreamingResponse
+
+    from app.brain import answer, llm
+
+    owner = owner_mod.require_owner()
+    if body.item_id is not None and brain.get_item(body.item_id) is None:
+        raise HTTPException(404, "没有这条内容")
+    if not llm.configured("brain_answer"):
+        raise HTTPException(503, detail={"code": "model_not_configured", "message": "问答模型没有配置"})
+
+    def failed(exc: Exception) -> dict:
+        message = "今天的模型额度用完了" if isinstance(exc, llm.BrainLLMError) and exc.kind == "quota" else "回答失败，请稍后再试"
+        return {"type": "error", "message": message}
+
+    if not body.stream:
+        try:
+            return ok(answer.ask(body.question, user_id=owner, item_id=body.item_id))
+        except llm.BrainLLMError as exc:
+            raise HTTPException(502, detail={"code": exc.kind, "message": failed(exc)["message"]}) from None
+
+    import queue
+    import threading
+
+    from starlette.concurrency import run_in_threadpool
+
+    # One thread produces the events inside the owner's scope for the whole answer;
+    # the response only relays them (a sync generator would hop between contexts).
+    pending: queue.Queue = queue.Queue()
+
+    def produce():
+        with user_scope(owner):
+            try:
+                for event in answer.ask_events(body.question, user_id=owner, item_id=body.item_id):
+                    pending.put(event)
+            except Exception as exc:  # noqa: BLE001 - report as an event, never a broken stream
+                pending.put(failed(exc))
+            finally:
+                pending.put(None)
+
+    threading.Thread(target=produce, name="brain-ask", daemon=True).start()
+
+    async def events():
+        while (event := await run_in_threadpool(pending.get)) is not None:
+            yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

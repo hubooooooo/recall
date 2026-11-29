@@ -107,11 +107,12 @@ def _knn(session, model, blob: bytes, k: int, extra=()):
     return sorted(scored, key=lambda p: (p[1], p[0].id))[:k]
 
 
-def knn_chunks(blob: bytes, k: int = 20) -> list[dict]:
+def knn_chunks(blob: bytes, k: int = 20, *, item_id: int | None = None) -> list[dict]:
     """Nearest chunks: [{chunk_id, item_id, distance}] (scoped by ScopedSession)."""
     _owner()
+    extra = (BrainChunk.item_id == item_id,) if item_id is not None else ()
     with memory_session() as session:
-        rows = _knn(session, BrainChunk, blob, k)
+        rows = _knn(session, BrainChunk, blob, k, extra)
         return [{"chunk_id": r.id, "item_id": r.item_id, "distance": float(d)} for r, d in rows]
 
 
