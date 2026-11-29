@@ -1,0 +1,92 @@
+"""/api/brain: owner-only access, pairing, Shortcut inbox with device tokens."""
+import uuid
+
+import pytest
+
+from app import db
+from app.data_access import brain, user_scope
+
+
+@pytest.fixture
+def owner(monkeypatch, auth):
+    db.init_db()
+    uid = "owner-" + uuid.uuid4().hex
+    monkeypatch.setenv("RECALL_OWNER_USER_ID", uid)
+    return uid
+
+
+def test_non_owner_sessions_are_refused(client, auth, owner):
+    assert client.get("/api/brain/items", headers=auth("someone-else")).status_code == 403
+    assert client.get("/api/brain/items", headers=auth(owner)).status_code == 200
+
+
+def test_unconfigured_owner_fails_closed(client, auth, monkeypatch):
+    monkeypatch.delenv("RECALL_OWNER_USER_ID", raising=False)
+    r = client.get("/api/brain/items", headers=auth("anyone"))
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "owner_not_configured"
+
+
+def test_pairing_code_turns_a_browser_into_the_owner(owner):
+    from app.brain import owner as owner_mod
+    from starlette.testclient import TestClient
+    from app.main import app
+
+    # The suite patches TestClient to sign a session per request; pairing needs a plain browser.
+    RawTestClient = TestClient.__mro__[1] if TestClient.__name__ == "SessionTestClient" else TestClient
+
+    with RawTestClient(app) as browser:
+        assert browser.post("/api/brain/pair", json={"code": "v1.bogus.0.deadbeefdead"}).status_code == 401
+        r = browser.post("/api/brain/pair", json={"code": owner_mod.pairing_code()})
+        assert r.status_code == 200 and "ja_session" in r.cookies
+        assert browser.get("/api/brain/me").status_code == 200  # the cookie is the owner session
+
+
+def test_pairing_code_for_another_user_is_rejected(client, auth, owner):
+    from app.auth import mint_user_token
+    assert client.post("/api/brain/pair", json={"code": mint_user_token("intruder", 600)},
+                       headers={"Authorization": "x"}).status_code == 401
+
+
+def test_shortcut_inbox_with_device_token(client, auth, owner, monkeypatch):
+    created = client.post("/api/brain/devices", json={"device_name": "我的 iPhone"}, headers=auth(owner)).json()
+    token = created["data"]["token"]
+    assert token.startswith("rcl_")
+    assert "token" not in client.get("/api/brain/devices", headers=auth(owner)).json()["data"][0]
+
+    share = "【Intro to LLMs】 https://youtu.be/zjkBMFhNj_g?si=abc"
+    r = client.post("/api/brain/inbox", json={"text": share}, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and r.json()["data"]["created"] is True
+    again = client.post("/api/brain/inbox", json={"text": share}, headers={"Authorization": f"Bearer {token}"})
+    assert again.json()["data"]["created"] is False and "收藏过" in again.json()["data"]["message"]
+
+    with user_scope(owner):
+        items = brain.list_items()
+        assert [(i["platform"], i["external_id"], i["stage"]) for i in items] == [("youtube", "zjkBMFhNj_g", "queued")]
+        assert brain.job_counts() == {"fetch": {"queued": 1}}
+
+    bad = client.post("/api/brain/inbox", json={"text": share}, headers={"Authorization": "Bearer rcl_wrong"})
+    assert bad.status_code == 401
+    session_token = client.post("/api/brain/inbox", json={"text": share}, headers=auth(owner))
+    assert session_token.status_code == 401  # a session token is not a device token
+    no_link = client.post("/api/brain/inbox", json={"text": "没有链接"}, headers={"Authorization": f"Bearer {token}"})
+    assert no_link.status_code == 422
+
+    device_id = created["data"]["id"]
+    assert client.delete(f"/api/brain/devices/{device_id}", headers=auth(owner)).status_code == 200
+    assert client.post("/api/brain/inbox", json={"text": share},
+                       headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_items_list_detail_and_confirmed_delete(client, auth, owner):
+    h = auth(owner)
+    r = client.post("/api/brain/items", json={"text": "https://www.xiaoyuzhoufm.com/episode/669628d78fcadceb90ad6796"},
+                    headers=h)
+    item_id = r.json()["data"]["item"]["id"]
+    listing = client.get("/api/brain/items", headers=h).json()["data"]["items"]
+    assert listing[0]["id"] == item_id and listing[0]["platform"] == "xiaoyuzhou"
+    detail = client.get(f"/api/brain/items/{item_id}", headers=h).json()["data"]
+    assert detail["item"]["id"] == item_id and detail["jobs"][0]["kind"] == "fetch"
+    assert client.get(f"/api/brain/items/{item_id}", headers=auth("someone-else")).status_code == 403
+    assert client.delete(f"/api/brain/items/{item_id}", headers=h).status_code == 400
+    assert client.delete(f"/api/brain/items/{item_id}?confirm=true", headers=h).status_code == 200
+    assert client.get(f"/api/brain/items/{item_id}", headers=h).status_code == 404

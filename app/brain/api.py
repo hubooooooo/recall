@@ -1,0 +1,188 @@
+"""/api/brain: owner-only endpoints, plus two that carry their own credential.
+
+* /api/brain/pair  — a short-lived pairing code turns this browser into the owner.
+* /api/brain/inbox — the iPhone Shortcut posts shared links with a device token.
+Both are exempt from SessionIdentityMiddleware (app.session_identity.EXEMPT_EXACT);
+every other route requires the session user to be the configured owner.
+"""
+from __future__ import annotations
+
+import secrets
+from typing import Optional
+
+from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from app.auth import SESSION_COOKIE, mint_user_token
+from app.brain import intake, owner as owner_mod
+from app.data_access import brain, system_scope, user_scope
+
+router = APIRouter(prefix="/api/brain")
+
+
+def ok(data, status: str = "brain"):
+    return {"ok": True, "status": status, "data": data}
+
+
+# ------------------------------------------------------------ pairing & identity
+
+class PairBody(BaseModel):
+    code: str = Field(min_length=10, max_length=512)
+
+
+@router.post("/pair")
+def pair(body: PairBody, request: Request):
+    owner = owner_mod.redeem_pairing_code(body.code)
+    if not owner:
+        raise HTTPException(401, detail={"code": "bad_pairing_code", "message": "配对链接无效或已过期，请重新生成"})
+    response = JSONResponse(ok({"paired": True}))
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(SESSION_COOKIE, mint_user_token(owner), httponly=True, samesite="lax",
+                        secure=secure, max_age=30 * 24 * 3600, path="/")
+    return response
+
+
+@router.get("/me")
+def me():
+    owner_mod.require_owner()
+    return ok({"owner": True})
+
+
+# ------------------------------------------------------------ device tokens (Shortcut)
+
+class DeviceBody(BaseModel):
+    device_name: str = Field(default="iPhone", max_length=64)
+
+
+@router.get("/devices")
+def devices():
+    owner_mod.require_owner()
+    return ok(brain.list_device_tokens())
+
+
+@router.post("/devices")
+def create_device(body: DeviceBody):
+    owner_mod.require_owner()
+    token = "rcl_" + secrets.token_urlsafe(24)
+    row = brain.add_device_token(token, body.device_name or "iPhone")
+    # The token is shown exactly once; only its SHA-256 is stored.
+    return ok({**{k: v for k, v in row.items() if k != "token_hash"}, "token": token})
+
+
+@router.delete("/devices/{token_id}")
+def delete_device(token_id: int):
+    owner_mod.require_owner()
+    if not brain.revoke_device_token(token_id):
+        raise HTTPException(404, "没有这个设备")
+    return ok({"deleted": True})
+
+
+class InboxBody(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)  # shared text or URL
+    note: str = Field(default="", max_length=2000)
+    lane: str = "realtime"
+
+
+def _device_owner(request: Request) -> str:
+    raw = request.headers.get("authorization") or ""
+    token = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
+    if not token.startswith("rcl_"):
+        raise HTTPException(401, detail={"code": "device_token_required", "message": "需要设备令牌"})
+    with system_scope():
+        uid = brain.device_token_owner(token)
+    if not uid:
+        raise HTTPException(401, detail={"code": "bad_device_token", "message": "设备令牌无效或已撤销"})
+    return uid
+
+
+@router.post("/inbox")
+def inbox(body: InboxBody, request: Request):
+    uid = _device_owner(request)
+    lane = body.lane if body.lane in brain.LANES else "realtime"
+    with user_scope(uid):
+        try:
+            item, created = intake.submit(body.text, via="share", lane=lane, note=body.note)
+        except intake.NotALink as exc:
+            raise HTTPException(422, detail={"code": "no_link", "message": str(exc)}) from None
+    message = "已收到，正在处理" if created else "这条之前已经收藏过了"
+    return ok({"item_id": item["id"], "created": created, "message": message, "title": item.get("title", "")})
+
+
+# ------------------------------------------------------------ items
+
+class SubmitBody(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    note: str = Field(default="", max_length=2000)
+    user_id: Optional[str] = None  # injected by SessionIdentityMiddleware
+
+
+@router.post("/items")
+def submit_item(body: SubmitBody):
+    owner_mod.require_owner()
+    try:
+        item, created = intake.submit(body.text, via="web", note=body.note)
+    except intake.NotALink as exc:
+        raise HTTPException(422, detail={"code": "no_link", "message": str(exc)}) from None
+    return ok({"item": item, "created": created})
+
+
+@router.get("/items")
+def list_items(limit: int = 30, before_id: Optional[int] = None, stage: Optional[str] = None,
+               category: Optional[str] = None):
+    owner_mod.require_owner()
+    items = brain.list_items(limit=limit, before_id=before_id, stage=stage, category=category)
+    ids = [i["id"] for i in items]
+    insights, topics = brain.get_insights(ids), brain.item_topics(ids)
+    for item in items:
+        insight = insights.get(item["id"]) or {}
+        item["summary_zh"] = insight.get("summary_zh", "")
+        item["topics"] = topics.get(item["id"], [])
+    return ok({"items": items, "next_before_id": ids[-1] if len(ids) == limit else None})
+
+
+@router.get("/items/{item_id}")
+def get_item(item_id: int):
+    owner_mod.require_owner()
+    item = brain.get_item(item_id)
+    if item is None:
+        raise HTTPException(404, "没有这条内容")
+    links = brain.links_for(item_id)
+    other_ids = {l["dst_item_id"] if l["src_item_id"] == item_id else l["src_item_id"] for l in links}
+    others = brain.get_items(other_ids)
+    related = [{**l, "other": others.get(l["dst_item_id"] if l["src_item_id"] == item_id else l["src_item_id"])}
+               for l in links]
+    content = brain.get_content(item_id) or {}
+    return ok({"item": item, "insight": brain.get_insight(item_id),
+               "topics": brain.item_topics([item_id]).get(item_id, []),
+               "links": [r for r in related if r["other"]],
+               "transcript": content.get("transcript") or [], "body_text": content.get("body_text", ""),
+               "transcript_source": content.get("transcript_source", "none"),
+               "jobs": brain.item_jobs(item_id)})
+
+
+@router.post("/items/{item_id}/retry")
+def retry_item(item_id: int):
+    owner_mod.require_owner()
+    item = brain.get_item(item_id)
+    if item is None:
+        raise HTTPException(404, "没有这条内容")
+    brain.update_item(item_id, stage="queued", error="")
+    brain.enqueue_job("fetch", item_id=item_id, priority=10)
+    return ok({"queued": True})
+
+
+@router.delete("/items/{item_id}")
+def delete_item(item_id: int, confirm: bool = False):
+    owner_mod.require_owner()
+    if not confirm:
+        raise HTTPException(400, detail={"code": "confirm_required", "message": "删除需要 confirm=true"})
+    if not brain.delete_item(item_id):
+        raise HTTPException(404, "没有这条内容")
+    return ok({"deleted": True})
+
+
+@router.get("/status")
+def status():
+    owner_mod.require_owner()
+    return ok({"stages": brain.stage_counts(), "jobs": brain.job_counts(), "usage_today": brain.usage_for_day()})

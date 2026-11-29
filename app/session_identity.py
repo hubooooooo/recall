@@ -45,6 +45,9 @@ EXEMPT_EXACT = {
     "/api/sandbox/submit",
     "/api/sandbox/draft",
     "/api/proactive/tick",
+    # Second brain: a pairing code or a device token is the credential (app.brain.api).
+    "/api/brain/pair",
+    "/api/brain/inbox",
 }
 EXEMPT_PREFIXES = ("/api/admin/", "/api/traces/")
 

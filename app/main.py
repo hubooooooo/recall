@@ -1819,3 +1819,6 @@ if __name__ == "__main__":
 
 from app.agent.schedules.api import router as schedules_router
 app.include_router(schedules_router)
+
+from app.brain.api import router as brain_router  # noqa: E402
+app.include_router(brain_router)
