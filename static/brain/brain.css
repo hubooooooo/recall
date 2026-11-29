@@ -69,6 +69,7 @@ a.b-card:hover { border-color: var(--border-hover); box-shadow: var(--shadow-hov
 .b-answer { white-space: normal; }
 .b-answer p { margin: 0 0 8px; }
 .b-answer sup a { color: var(--link); text-decoration: none; font-weight: 600; padding: 0 1px; }
+.b-answer sup + sup { margin-left: 3px; }
 .b-cites { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px; font-size: 13px; }
 .b-cites li { margin-bottom: 6px; }
 .b-cites a { color: var(--link); text-decoration: none; }

@@ -17,7 +17,8 @@ def owner(monkeypatch, auth):
 
 def test_non_owner_sessions_are_refused(client, auth, owner):
     assert client.get("/api/brain/items", headers=auth("someone-else")).status_code == 403
-    assert client.get("/api/brain/items", headers=auth(owner)).status_code == 200
+    ok = client.get("/api/brain/items", headers=auth(owner))
+    assert ok.status_code == 200 and ok.headers["cache-control"] == "no-store"
 
 
 def test_unconfigured_owner_fails_closed(client, auth, monkeypatch):

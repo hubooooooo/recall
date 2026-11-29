@@ -10,7 +10,7 @@ from __future__ import annotations
 import secrets
 from typing import Optional
 
-from fastapi import APIRouter, Body, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -18,7 +18,12 @@ from app.auth import SESSION_COOKIE, mint_user_token
 from app.brain import intake, owner as owner_mod
 from app.data_access import brain, system_scope, user_scope
 
-router = APIRouter(prefix="/api/brain")
+def _no_store(response: Response) -> None:
+    # Private, changing data: the home-screen app must never show a cached copy.
+    response.headers["Cache-Control"] = "no-store"
+
+
+router = APIRouter(prefix="/api/brain", dependencies=[Depends(_no_store)])
 
 
 def ok(data, status: str = "brain"):

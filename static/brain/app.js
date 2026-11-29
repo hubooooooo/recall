@@ -404,6 +404,12 @@ async function boot() {
     await fetch("/api/session", { method: "POST", credentials: "same-origin" }).catch(() => {});
   }
   window.addEventListener("hashchange", route);
+  // Coming back to the app (e.g. after sharing from another app on iPhone): show fresh data.
+  let hiddenAt = 0;
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) hiddenAt = Date.now();
+    else if (Date.now() - hiddenAt > 3000 && !location.hash.startsWith("#/ask")) route();
+  });
   route();
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/brain-sw.js", { scope: "/" }).catch(() => {});
 }
