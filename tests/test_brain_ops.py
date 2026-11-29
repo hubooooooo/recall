@@ -31,3 +31,11 @@ def test_launchd_plists_restart_and_hold_no_secrets(monkeypatch, tmp_path):
 
 def test_setup_script_is_valid_bash():
     assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / "recall_setup.sh")]).returncode == 0
+
+
+def test_login_detection_only_counts_the_platforms_session_cookie():
+    from app.brain.collectors import browser
+    anon = [{"domain": ".bilibili.com", "name": "buvid3"}]
+    assert not browser._has_login(anon, "bilibili")
+    assert browser._has_login(anon + [{"domain": ".bilibili.com", "name": "SESSDATA"}], "bilibili")
+    assert not browser._has_login([{"domain": ".evil.com", "name": "SESSDATA"}], "bilibili")

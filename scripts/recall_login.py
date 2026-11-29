@@ -4,8 +4,8 @@
     python scripts/recall_login.py youtube x       # any of: bilibili douyin youtube x
     python scripts/recall_login.py --check         # show which platforms are logged in
 
-A visible Chromium window opens with one tab per login page. Log in, then close
-the window. The login is stored in ~/RecallData/browser-profile (mode 700),
+A visible Chromium window opens with one tab per login page. Log in; the window
+closes by itself once the login is detected. The login is stored in ~/RecallData/browser-profile (mode 700),
 separate from your everyday browser; Recall only reads with it, never posts.
 """
 from __future__ import annotations
@@ -32,11 +32,12 @@ def main(argv: list[str]) -> int:
         return 0
     platforms = [a for a in argv if a in browser.LOGIN_PAGES] or ["bilibili", "douyin"]
     print("将打开采集浏览器：" + "、".join(NAMES[p] for p in platforms))
-    print("在每个标签页里登录，全部完成后关闭浏览器窗口。")
-    browser.login(platforms)
+    print("在打开的窗口里登录。检测到登录成功后窗口会自动关闭（最多等 15 分钟）。", flush=True)
+    done = browser.login(platforms, on_login=lambda p: print(f"{NAMES[p]}：检测到登录 ✓", flush=True))
     for platform in platforms:
-        print(f"{NAMES[platform]:8} {'已登录 ✓' if browser.logged_in(platform) else '未检测到登录'}")
-    return 0
+        ok = done[platform] and browser.logged_in(platform)
+        print(f"{NAMES[platform]:8} {'已登录并保存 ✓' if ok else '未检测到登录'}", flush=True)
+    return 0 if all(done.values()) else 1
 
 
 if __name__ == "__main__":

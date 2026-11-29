@@ -92,35 +92,58 @@ def cookies_file(platform: str) -> Iterator[Optional[str]]:
         Path(path).unlink(missing_ok=True)
 
 
-def login(platforms: list[str]) -> None:
-    """Open a visible browser on each login page; returns when the owner closes it."""
+LOGIN_MARKERS = {"bilibili": {"SESSDATA"}, "douyin": {"sessionid", "sessionid_ss"}, "x": {"auth_token"},
+                 "youtube": {"SID", "__Secure-3PSID"}}
+
+
+def _has_login(cookies: list[dict], platform: str) -> bool:
+    domains = DOMAINS.get(platform, ())
+    names = {c["name"] for c in cookies if any(c["domain"] == d or c["domain"].endswith(d) for d in domains)}
+    return bool(names & LOGIN_MARKERS.get(platform, set()))
+
+
+def login(platforms: list[str], *, timeout_s: int = 900, on_login=None) -> dict[str, bool]:
+    """Open a visible browser on each login page and wait until the owner has logged in.
+
+    The window closes by itself once every platform's login cookie appears (or when
+    the owner closes all tabs, or after timeout_s). The browser is always shut down
+    cleanly so the login is written to the profile.
+    """
+    import time
+
     from playwright.sync_api import sync_playwright
 
+    done: dict[str, bool] = {p: False for p in platforms}
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(str(profile_dir()), headless=False)
-        blank = list(context.pages)
-        for platform in platforms:
-            context.new_page().goto(LOGIN_PAGES[platform])
-        for page in blank:  # the empty start tab
-            page.close()
-        # On macOS closing the window does not quit the browser: wait until every tab is
-        # closed, then shut the browser down cleanly so the login is written to disk.
-        while True:
-            pages = [page for page in context.pages if not page.is_closed()]
-            if not pages:
-                break
-            try:
-                pages[0].wait_for_event("close", timeout=0)
-            except Exception:  # noqa: BLE001 - the browser itself went away
-                break
         try:
-            context.close()
-        except Exception:  # noqa: BLE001 - already closed by the user quitting the app
-            pass
+            blank = list(context.pages)
+            for platform in platforms:
+                context.new_page().goto(LOGIN_PAGES[platform], wait_until="domcontentloaded")
+            for page in blank:  # the empty start tab
+                page.close()
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                pages = [page for page in context.pages if not page.is_closed()]
+                if not pages:
+                    break  # the owner closed every tab
+                cookies = context.cookies()
+                for platform in platforms:
+                    if not done[platform] and _has_login(cookies, platform):
+                        done[platform] = True
+                        if on_login:
+                            on_login(platform)
+                if all(done.values()):
+                    pages[0].wait_for_timeout(1500)  # let the site finish setting its cookies
+                    break
+                pages[0].wait_for_timeout(2000)
+        finally:
+            try:
+                context.close()  # clean shutdown writes cookies to disk
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+    return done
 
 
 def logged_in(platform: str) -> bool:
-    names = {c["name"] for c in read_cookies(platform)}
-    markers = {"bilibili": {"SESSDATA"}, "douyin": {"sessionid", "sessionid_ss"}, "x": {"auth_token"},
-               "youtube": {"SID", "__Secure-3PSID"}}.get(platform, set())
-    return bool(names & markers)
+    return _has_login(read_cookies(platform), platform)
