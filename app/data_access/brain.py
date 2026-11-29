@@ -642,6 +642,18 @@ def fail_job(job_id: int, error: str, *, retry_in_s: int = 60, permanent: bool =
         return _row(row)
 
 
+def defer_job(job_id: int, seconds: int, reason: str = "") -> None:
+    """Requeue without spending an attempt (e.g. the daily model quota is used up)."""
+    _owner()
+    with write_session() as session:
+        row = session.get(BrainJob, job_id)
+        if row is not None:
+            row.status, row.lease_until = "queued", None
+            row.attempts = max(0, row.attempts - 1)
+            row.run_after = _now() + timedelta(seconds=max(1, seconds))
+            row.last_error = reason[:2000]
+
+
 def job_counts() -> dict[str, dict[str, int]]:
     _owner()
     with memory_session() as session:
