@@ -98,10 +98,25 @@ def login(platforms: list[str]) -> None:
 
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(str(profile_dir()), headless=False)
+        blank = list(context.pages)
         for platform in platforms:
-            page = context.new_page()
-            page.goto(LOGIN_PAGES[platform])
-        context.wait_for_event("close", timeout=0)
+            context.new_page().goto(LOGIN_PAGES[platform])
+        for page in blank:  # the empty start tab
+            page.close()
+        # On macOS closing the window does not quit the browser: wait until every tab is
+        # closed, then shut the browser down cleanly so the login is written to disk.
+        while True:
+            pages = [page for page in context.pages if not page.is_closed()]
+            if not pages:
+                break
+            try:
+                pages[0].wait_for_event("close", timeout=0)
+            except Exception:  # noqa: BLE001 - the browser itself went away
+                break
+        try:
+            context.close()
+        except Exception:  # noqa: BLE001 - already closed by the user quitting the app
+            pass
 
 
 def logged_in(platform: str) -> bool:
