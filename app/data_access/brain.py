@@ -1,0 +1,753 @@
+"""Second-brain content store: items, contents, insights, chunks, links, jobs.
+
+Every table is a private, owner-scoped store (see session._PRIVATE_TABLES): the
+ScopedSession filters reads and rejects forged owners on writes. All functions
+here act for current_user() and must run inside user_scope(owner).
+
+There are deliberately no database-level foreign keys between brain tables: the
+generic isolation tests insert rows independently, and cascades are handled
+explicitly in delete_item(). Vector BLOBs use the base 1024 x float32 encoding
+(app.gateway.embeddings.vector_blob).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, Iterable
+
+from sqlalchemy import (Float, Integer, LargeBinary, String, Text, UniqueConstraint, delete, func, or_,
+                        select, update)
+from sqlalchemy import DateTime as _DateTime
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.data_access import IdentityRequired, current_user
+from app.data_access.session import memory_session, write_session
+from app.db import Base
+
+CATEGORIES = (  # requirements §5: four top-level categories, edited only by the owner
+    ("ai", "AI 与技术", 1),
+    ("life", "人生观与思考", 2),
+    ("work", "工作与效率", 3),
+    ("other", "其他", 4),
+)
+STAGES = ("queued", "fetching", "transcribing", "understanding", "embedding", "linking", "done", "failed")
+RELATIONS = ("same_concept", "supports", "contradicts", "extends", "updates")
+LANES = ("realtime", "backlog")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def DateTime():  # noqa: N802 - column type factory
+    return _DateTime(timezone=True)
+
+
+def _utc(value):
+    """SQLite drops tzinfo on read; brain timestamps are always stored as UTC."""
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _owner() -> str:
+    uid = current_user()
+    if uid is None:
+        raise IdentityRequired("Second-brain stores require a user scope")
+    return uid
+
+
+class BrainItem(Base):
+    __tablename__ = "brain_items"
+    __table_args__ = (UniqueConstraint("user_id", "platform", "external_id", name="brain_item_identity"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    platform: Mapped[str] = mapped_column(String(32))
+    external_id: Mapped[str] = mapped_column(String(256))
+    canonical_url: Mapped[str] = mapped_column(Text, default="")
+    origin: Mapped[str] = mapped_column(String(16), default="collected")  # collected / my_view
+    via: Mapped[str] = mapped_column(String(32), default="share")  # share / sync / import
+    title: Mapped[str] = mapped_column(Text, default="")
+    author: Mapped[str] = mapped_column(String(256), default="")
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    collected_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
+    lang: Mapped[str] = mapped_column(String(16), default="")
+    duration_s: Mapped[float | None] = mapped_column(Float, default=None)
+    cover_url: Mapped[str] = mapped_column(Text, default="")
+    stage: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    category_code: Mapped[str] = mapped_column(String(16), default="")
+    outdated_status: Mapped[str] = mapped_column(String(16), default="")  # "" / suspect / outdated
+    outdated_reason: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, onupdate=_now)
+
+
+class BrainContent(Base):
+    """Body text or transcript, kept apart so item lists never load large fields."""
+    __tablename__ = "brain_contents"
+    __table_args__ = (UniqueConstraint("user_id", "item_id", name="brain_content_item"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    body_text: Mapped[str] = mapped_column(Text, default="")
+    transcript_json: Mapped[str] = mapped_column(Text, default="[]")  # [{start, end, text}]
+    transcript_source: Mapped[str] = mapped_column(String(32), default="none")  # platform_subtitle / asr / none
+    raw_meta_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class BrainInsight(Base):
+    __tablename__ = "brain_insights"
+    __table_args__ = (UniqueConstraint("user_id", "item_id", name="brain_insight_item"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    summary_zh: Mapped[str] = mapped_column(Text, default="")
+    points_json: Mapped[str] = mapped_column(Text, default="[]")
+    quotes_json: Mapped[str] = mapped_column(Text, default="[]")
+    concepts_json: Mapped[str] = mapped_column(Text, default="[]")
+    actions_json: Mapped[str] = mapped_column(Text, default="[]")
+    timeliness: Mapped[str] = mapped_column(String(16), default="evergreen")  # evergreen / time_sensitive
+    review_after: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    model: Mapped[str] = mapped_column(String(64), default="")
+    prompt_version: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+
+
+class BrainChunk(Base):
+    __tablename__ = "brain_chunks"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    seq: Mapped[int] = mapped_column(Integer, default=0)
+    text: Mapped[str] = mapped_column(Text, default="")
+    t_start: Mapped[float | None] = mapped_column(Float, default=None)
+    t_end: Mapped[float | None] = mapped_column(Float, default=None)
+    embedding: Mapped[bytes | None] = mapped_column(LargeBinary, default=None)
+
+
+class BrainItemVector(Base):
+    """Item-level vector (summary + points), used to find related items."""
+    __tablename__ = "brain_item_vectors"
+    __table_args__ = (UniqueConstraint("user_id", "item_id", name="brain_item_vector_item"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    embedding: Mapped[bytes | None] = mapped_column(LargeBinary, default=None)
+
+
+class BrainCategory(Base):
+    __tablename__ = "brain_categories"
+    __table_args__ = (UniqueConstraint("user_id", "code", name="brain_category_code"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    code: Mapped[str] = mapped_column(String(16))
+    name: Mapped[str] = mapped_column(String(64), default="")
+    sort: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class BrainTopic(Base):
+    __tablename__ = "brain_topics"
+    __table_args__ = (UniqueConstraint("user_id", "name", name="brain_topic_name"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    category_code: Mapped[str] = mapped_column(String(16), default="")
+    name: Mapped[str] = mapped_column(String(128), default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    page_md: Mapped[str] = mapped_column(Text, default="")
+    item_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+
+
+class BrainItemTopic(Base):
+    __tablename__ = "brain_item_topics"
+    __table_args__ = (UniqueConstraint("user_id", "item_id", "topic_id", name="brain_item_topic_pair"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    topic_id: Mapped[int] = mapped_column(Integer, index=True)
+    weight: Mapped[float] = mapped_column(Float, default=1.0)
+
+
+class BrainLink(Base):
+    __tablename__ = "brain_links"
+    __table_args__ = (UniqueConstraint("user_id", "src_item_id", "dst_item_id", name="brain_link_pair"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    src_item_id: Mapped[int] = mapped_column(Integer, index=True)  # the newer item
+    dst_item_id: Mapped[int] = mapped_column(Integer, index=True)  # the older, related item
+    relation: Mapped[str] = mapped_column(String(16), default="same_concept")
+    strength: Mapped[float] = mapped_column(Float, default=0.0)
+    rationale_zh: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    digested_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+
+
+class BrainJob(Base):
+    __tablename__ = "brain_jobs"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int | None] = mapped_column(Integer, default=None, index=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    lane: Mapped[str] = mapped_column(String(16), default="realtime")
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued/running/done/failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    run_after: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, onupdate=_now)
+
+
+class BrainDeviceToken(Base):
+    """iPhone Shortcut tokens; only the SHA-256 of the token is stored."""
+    __tablename__ = "brain_device_tokens"
+    __table_args__ = (UniqueConstraint("token_hash", name="brain_device_token_hash"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64))
+    device_name: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+
+
+class BrainPushSubscription(Base):
+    __tablename__ = "brain_push_subscriptions"
+    __table_args__ = (UniqueConstraint("user_id", "endpoint", name="brain_push_endpoint"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    endpoint: Mapped[str] = mapped_column(Text)
+    keys_json: Mapped[str] = mapped_column(Text, default="{}")
+    device_name: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+
+
+class BrainUsage(Base):
+    __tablename__ = "brain_usage"
+    __table_args__ = (UniqueConstraint("user_id", "day", "lane", "task", name="brain_usage_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    day: Mapped[str] = mapped_column(String(10))
+    lane: Mapped[str] = mapped_column(String(16), default="realtime")
+    task: Mapped[str] = mapped_column(String(32), default="")
+    calls: Mapped[int] = mapped_column(Integer, default=0)
+    est_tokens: Mapped[int] = mapped_column(Integer, default=0)
+
+
+# ---------------------------------------------------------------- helpers
+
+def _row(row) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    data = {c.name: _utc(getattr(row, c.name)) for c in row.__table__.columns}
+    for key in [k for k in data if k.endswith("_json")]:
+        try:
+            data[key[:-5]] = json.loads(data.pop(key) or "null")
+        except json.JSONDecodeError:
+            data[key[:-5]] = None
+    data.pop("embedding", None)
+    return data
+
+
+def _dumps(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- categories
+
+def ensure_categories() -> None:
+    uid = _owner()
+    with write_session() as session:
+        have = set(session.scalars(select(BrainCategory.code)).all())
+        for code, name, sort in CATEGORIES:
+            if code not in have:
+                session.add(BrainCategory(user_id=uid, code=code, name=name, sort=sort))
+
+
+def list_categories() -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainCategory).order_by(BrainCategory.sort)).all()
+        return [_row(r) for r in rows]
+
+
+# ---------------------------------------------------------------- items
+
+def upsert_item(*, platform: str, external_id: str, canonical_url: str = "", via: str = "share",
+                origin: str = "collected", **fields) -> tuple[dict, bool]:
+    """Insert a new item, or return the existing one. Returns (item, created)."""
+    uid = _owner()
+    with write_session() as session:
+        row = session.scalar(select(BrainItem).where(BrainItem.platform == platform,
+                                                     BrainItem.external_id == external_id))
+        if row is not None:
+            return _row(row), False
+        row = BrainItem(user_id=uid, platform=platform, external_id=external_id,
+                        canonical_url=canonical_url, via=via, origin=origin, **fields)
+        session.add(row)
+        session.flush()
+        return _row(row), True
+
+
+def get_item(item_id: int) -> dict | None:
+    _owner()
+    with memory_session() as session:
+        return _row(session.get(BrainItem, item_id))
+
+
+def get_items(item_ids: Iterable[int]) -> dict[int, dict]:
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return {}
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainItem).where(BrainItem.id.in_(ids))).all()
+        return {r.id: _row(r) for r in rows}
+
+
+def update_item(item_id: int, **fields) -> dict | None:
+    _owner()
+    fields.pop("user_id", None)
+    with write_session() as session:
+        row = session.get(BrainItem, item_id)
+        if row is None:
+            return None
+        for key, value in fields.items():
+            setattr(row, key, value)
+        session.flush()
+        return _row(row)
+
+
+def list_items(*, limit: int = 30, before_id: int | None = None, stage: str | None = None,
+               category: str | None = None) -> list[dict]:
+    _owner()
+    query = select(BrainItem)
+    if before_id:
+        query = query.where(BrainItem.id < before_id)
+    if stage:
+        query = query.where(BrainItem.stage == stage)
+    if category:
+        query = query.where(BrainItem.category_code == category)
+    with memory_session() as session:
+        rows = session.scalars(query.order_by(BrainItem.id.desc()).limit(max(1, min(limit, 200)))).all()
+        return [_row(r) for r in rows]
+
+
+def stage_counts() -> dict[str, int]:
+    _owner()
+    with memory_session() as session:
+        rows = session.execute(select(BrainItem.stage, func.count(BrainItem.id)).group_by(BrainItem.stage)).all()
+        return {stage: count for stage, count in rows}
+
+
+def delete_item(item_id: int) -> bool:
+    """Delete an item and everything derived from it (no DB-level cascades)."""
+    _owner()
+    from app.data_access import brain_search
+
+    with write_session() as session:
+        if session.get(BrainItem, item_id) is None:
+            return False
+        for model in (BrainContent, BrainInsight, BrainChunk, BrainItemVector, BrainItemTopic):
+            session.execute(delete(model).where(model.item_id == item_id))
+        session.execute(delete(BrainLink).where(or_(BrainLink.src_item_id == item_id,
+                                                    BrainLink.dst_item_id == item_id)))
+        session.execute(delete(BrainJob).where(BrainJob.item_id == item_id))
+        session.execute(delete(BrainItem).where(BrainItem.id == item_id))
+        brain_search.remove_item(item_id, session=session)
+        return True
+
+
+# ---------------------------------------------------------------- content & insight
+
+def save_content(item_id: int, *, body_text: str | None = None, transcript: list | None = None,
+                 transcript_source: str | None = None, raw_meta: dict | None = None) -> None:
+    uid = _owner()
+    with write_session() as session:
+        row = session.scalar(select(BrainContent).where(BrainContent.item_id == item_id))
+        if row is None:
+            row = BrainContent(user_id=uid, item_id=item_id)
+            session.add(row)
+        if body_text is not None:
+            row.body_text = body_text
+        if transcript is not None:
+            row.transcript_json = _dumps(transcript)
+        if transcript_source is not None:
+            row.transcript_source = transcript_source
+        if raw_meta is not None:
+            row.raw_meta_json = _dumps(raw_meta)
+
+
+def get_content(item_id: int) -> dict | None:
+    _owner()
+    with memory_session() as session:
+        return _row(session.scalar(select(BrainContent).where(BrainContent.item_id == item_id)))
+
+
+def save_insight(item_id: int, insight: dict, *, model: str, prompt_version: str) -> dict:
+    uid = _owner()
+    with write_session() as session:
+        row = session.scalar(select(BrainInsight).where(BrainInsight.item_id == item_id))
+        if row is None:
+            row = BrainInsight(user_id=uid, item_id=item_id)
+            session.add(row)
+        row.summary_zh = insight.get("summary_zh", "")
+        row.points_json = _dumps(insight.get("points", []))
+        row.quotes_json = _dumps(insight.get("quotes", []))
+        row.concepts_json = _dumps(insight.get("concepts", []))
+        row.actions_json = _dumps(insight.get("actions", []))
+        row.timeliness = insight.get("timeliness", "evergreen")
+        row.review_after = insight.get("review_after")
+        row.model, row.prompt_version, row.created_at = model, prompt_version, _now()
+        session.flush()
+        return _row(row)
+
+
+def get_insight(item_id: int) -> dict | None:
+    _owner()
+    with memory_session() as session:
+        return _row(session.scalar(select(BrainInsight).where(BrainInsight.item_id == item_id)))
+
+
+def get_insights(item_ids: Iterable[int]) -> dict[int, dict]:
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return {}
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainInsight).where(BrainInsight.item_id.in_(ids))).all()
+        return {r.item_id: _row(r) for r in rows}
+
+
+# ---------------------------------------------------------------- chunks & vectors
+
+def replace_chunks(item_id: int, chunks: list[dict]) -> list[int]:
+    """chunks: [{seq, text, t_start, t_end, embedding(bytes|None)}]"""
+    uid = _owner()
+    with write_session() as session:
+        session.execute(delete(BrainChunk).where(BrainChunk.item_id == item_id))
+        rows = [BrainChunk(user_id=uid, item_id=item_id, seq=c.get("seq", i), text=c["text"],
+                           t_start=c.get("t_start"), t_end=c.get("t_end"), embedding=c.get("embedding"))
+                for i, c in enumerate(chunks)]
+        session.add_all(rows)
+        session.flush()
+        return [r.id for r in rows]
+
+
+def get_chunks(chunk_ids: Iterable[int]) -> list[dict]:
+    ids = sorted({int(i) for i in chunk_ids})
+    if not ids:
+        return []
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainChunk).where(BrainChunk.id.in_(ids))).all()
+        return [_row(r) for r in rows]
+
+
+def item_chunks(item_id: int) -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainChunk).where(BrainChunk.item_id == item_id)
+                               .order_by(BrainChunk.seq)).all()
+        return [_row(r) for r in rows]
+
+
+def set_item_vector(item_id: int, blob: bytes) -> None:
+    uid = _owner()
+    with write_session() as session:
+        row = session.scalar(select(BrainItemVector).where(BrainItemVector.item_id == item_id))
+        if row is None:
+            session.add(BrainItemVector(user_id=uid, item_id=item_id, embedding=blob))
+        else:
+            row.embedding = blob
+
+
+def get_item_vector(item_id: int) -> bytes | None:
+    _owner()
+    with memory_session() as session:
+        return session.scalar(select(BrainItemVector.embedding).where(BrainItemVector.item_id == item_id))
+
+
+# ---------------------------------------------------------------- topics
+
+def assign_topics(item_id: int, category_code: str, topics: list[dict]) -> list[dict]:
+    """topics: [{name, description}] — creates topics on first use, links them to the item."""
+    uid = _owner()
+    out = []
+    with write_session() as session:
+        session.execute(delete(BrainItemTopic).where(BrainItemTopic.item_id == item_id))
+        for t in topics[:3]:
+            name = (t.get("name") or "").strip()[:128]
+            if not name:
+                continue
+            topic = session.scalar(select(BrainTopic).where(BrainTopic.name == name))
+            if topic is None:
+                topic = BrainTopic(user_id=uid, name=name, category_code=category_code,
+                                   description=(t.get("description") or "")[:500])
+                session.add(topic)
+                session.flush()
+            session.add(BrainItemTopic(user_id=uid, item_id=item_id, topic_id=topic.id))
+            out.append(topic)
+        session.flush()
+        for topic in out:
+            topic.item_count = session.scalar(select(func.count(BrainItemTopic.id))
+                                              .where(BrainItemTopic.topic_id == topic.id)) or 0
+        return [_row(t) for t in out]
+
+
+def list_topics(*, limit: int = 200) -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainTopic).order_by(BrainTopic.item_count.desc(), BrainTopic.id)
+                               .limit(limit)).all()
+        return [_row(r) for r in rows]
+
+
+def item_topics(item_ids: Iterable[int]) -> dict[int, list[dict]]:
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return {}
+    _owner()
+    out: dict[int, list[dict]] = {i: [] for i in ids}
+    with memory_session() as session:
+        rows = session.execute(select(BrainItemTopic.item_id, BrainTopic)
+                               .join(BrainTopic, BrainTopic.id == BrainItemTopic.topic_id)
+                               .where(BrainItemTopic.item_id.in_(ids))).all()
+        for item_id, topic in rows:
+            out[item_id].append({"id": topic.id, "name": topic.name, "category_code": topic.category_code})
+    return out
+
+
+# ---------------------------------------------------------------- links
+
+def save_links(src_item_id: int, links: list[dict]) -> int:
+    """links: [{dst_item_id, relation, strength, rationale_zh}]; replaces src's outgoing links."""
+    uid = _owner()
+    with write_session() as session:
+        session.execute(delete(BrainLink).where(BrainLink.src_item_id == src_item_id))
+        n = 0
+        for link in links:
+            dst = int(link["dst_item_id"])
+            if dst == src_item_id or link.get("relation") not in RELATIONS:
+                continue
+            session.add(BrainLink(user_id=uid, src_item_id=src_item_id, dst_item_id=dst,
+                                  relation=link["relation"], strength=float(link.get("strength", 0)),
+                                  rationale_zh=(link.get("rationale_zh") or "")[:500]))
+            n += 1
+        return n
+
+
+def links_for(item_id: int) -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainLink).where(or_(BrainLink.src_item_id == item_id,
+                                                           BrainLink.dst_item_id == item_id))
+                               .order_by(BrainLink.strength.desc())).all()
+        return [_row(r) for r in rows]
+
+
+def recent_links(*, limit: int = 20) -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainLink).order_by(BrainLink.id.desc()).limit(limit)).all()
+        return [_row(r) for r in rows]
+
+
+# ---------------------------------------------------------------- jobs
+
+def enqueue_job(kind: str, *, item_id: int | None = None, lane: str = "realtime", priority: int = 0,
+                payload: dict | None = None, run_after: datetime | None = None,
+                max_attempts: int = 3) -> dict:
+    """Queue a job unless the same (kind, item) is already queued or running."""
+    uid = _owner()
+    with write_session() as session:
+        existing = session.scalar(select(BrainJob).where(BrainJob.kind == kind, BrainJob.item_id == item_id,
+                                                         BrainJob.status.in_(("queued", "running"))))
+        if existing is not None:
+            return _row(existing)
+        row = BrainJob(user_id=uid, item_id=item_id, kind=kind, lane=lane, priority=priority,
+                       payload_json=_dumps(payload or {}), run_after=run_after or _now(),
+                       max_attempts=max_attempts)
+        session.add(row)
+        session.flush()
+        return _row(row)
+
+
+def claim_jobs(kinds: Iterable[str], *, limit: int = 1, lease_s: int = 600,
+               lanes: Iterable[str] = LANES) -> list[dict]:
+    """Atomically lease runnable jobs: queued and due, or running with an expired lease."""
+    _owner()
+    now = _now()
+    kinds, lanes = list(kinds), list(lanes)
+    if not kinds or limit <= 0:
+        return []
+    with write_session() as session:  # BEGIN IMMEDIATE: one claimer at a time across processes
+        rows = session.scalars(
+            select(BrainJob).where(
+                BrainJob.kind.in_(kinds), BrainJob.lane.in_(lanes),
+                or_((BrainJob.status == "queued") & (BrainJob.run_after <= now),
+                    (BrainJob.status == "running") & (BrainJob.lease_until < now)))
+            .order_by((BrainJob.lane == "realtime").desc(), BrainJob.priority.desc(), BrainJob.id)
+            .limit(limit)).all()
+        for row in rows:
+            row.status, row.attempts, row.lease_until = "running", row.attempts + 1, now + timedelta(seconds=lease_s)
+        session.flush()
+        return [_row(r) for r in rows]
+
+
+def extend_lease(job_id: int, lease_s: int = 600) -> None:
+    _owner()
+    with write_session() as session:
+        session.execute(update(BrainJob).where(BrainJob.id == job_id, BrainJob.status == "running")
+                        .values(lease_until=_now() + timedelta(seconds=lease_s)))
+
+
+def finish_job(job_id: int) -> None:
+    _owner()
+    with write_session() as session:
+        session.execute(update(BrainJob).where(BrainJob.id == job_id)
+                        .values(status="done", lease_until=None, last_error=""))
+
+
+def fail_job(job_id: int, error: str, *, retry_in_s: int = 60, permanent: bool = False) -> dict | None:
+    """Retry with backoff until max_attempts; returns the updated job."""
+    _owner()
+    with write_session() as session:
+        row = session.get(BrainJob, job_id)
+        if row is None:
+            return None
+        row.last_error, row.lease_until = error[:2000], None
+        if permanent or row.attempts >= row.max_attempts:
+            row.status = "failed"
+        else:
+            row.status = "queued"
+            row.run_after = _now() + timedelta(seconds=retry_in_s * (2 ** max(0, row.attempts - 1)))
+        session.flush()
+        return _row(row)
+
+
+def job_counts() -> dict[str, dict[str, int]]:
+    _owner()
+    with memory_session() as session:
+        rows = session.execute(select(BrainJob.kind, BrainJob.status, func.count(BrainJob.id))
+                               .group_by(BrainJob.kind, BrainJob.status)).all()
+    out: dict[str, dict[str, int]] = {}
+    for kind, status, count in rows:
+        out.setdefault(kind, {})[status] = count
+    return out
+
+
+def item_jobs(item_id: int) -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainJob).where(BrainJob.item_id == item_id).order_by(BrainJob.id)).all()
+        return [_row(r) for r in rows]
+
+
+# ---------------------------------------------------------------- device tokens
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def add_device_token(token: str, device_name: str) -> dict:
+    uid = _owner()
+    with write_session() as session:
+        row = BrainDeviceToken(user_id=uid, token_hash=token_hash(token), device_name=device_name[:64])
+        session.add(row)
+        session.flush()
+        return _row(row)
+
+
+def list_device_tokens() -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainDeviceToken).order_by(BrainDeviceToken.id)).all()
+        return [{k: v for k, v in _row(r).items() if k != "token_hash"} for r in rows]
+
+
+def revoke_device_token(token_id: int) -> bool:
+    _owner()
+    with write_session() as session:
+        return bool(session.execute(delete(BrainDeviceToken).where(BrainDeviceToken.id == token_id)).rowcount)
+
+
+def device_token_owner(token: str) -> str | None:
+    """Resolve a device token to its owner. Runs in system_scope (before identity is known)."""
+    if current_user() is not None:
+        raise PermissionError("Token lookup must run before a user identity is installed")
+    digest = token_hash(token)
+    with memory_session() as session:
+        row = session.scalar(select(BrainDeviceToken).where(BrainDeviceToken.token_hash == digest))
+        if row is None:
+            return None
+        row.last_used_at = _now()
+        return row.user_id
+
+
+# ---------------------------------------------------------------- push subscriptions
+
+def save_push_subscription(endpoint: str, keys: dict, device_name: str = "") -> dict:
+    uid = _owner()
+    with write_session() as session:
+        row = session.scalar(select(BrainPushSubscription).where(BrainPushSubscription.endpoint == endpoint))
+        if row is None:
+            row = BrainPushSubscription(user_id=uid, endpoint=endpoint)
+            session.add(row)
+        row.keys_json, row.device_name = _dumps(keys), device_name[:64]
+        session.flush()
+        return _row(row)
+
+
+def list_push_subscriptions() -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        return [_row(r) for r in session.scalars(select(BrainPushSubscription)).all()]
+
+
+def delete_push_subscription(endpoint: str) -> bool:
+    _owner()
+    with write_session() as session:
+        return bool(session.execute(delete(BrainPushSubscription)
+                                    .where(BrainPushSubscription.endpoint == endpoint)).rowcount)
+
+
+# ---------------------------------------------------------------- usage
+
+def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day: str | None = None) -> None:
+    uid = _owner()
+    day = day or _now().astimezone().strftime("%Y-%m-%d")
+    with write_session() as session:
+        row = session.scalar(select(BrainUsage).where(BrainUsage.day == day, BrainUsage.lane == lane,
+                                                      BrainUsage.task == task))
+        if row is None:
+            row = BrainUsage(user_id=uid, day=day, lane=lane, task=task)
+            session.add(row)
+        row.calls = (row.calls or 0) + 1
+        row.est_tokens = (row.est_tokens or 0) + int(est_tokens)
+
+
+def usage_for_day(day: str | None = None) -> dict[str, int]:
+    """Calls per lane for a local day."""
+    _owner()
+    day = day or _now().astimezone().strftime("%Y-%m-%d")
+    with memory_session() as session:
+        rows = session.execute(select(BrainUsage.lane, func.sum(BrainUsage.calls))
+                               .where(BrainUsage.day == day).group_by(BrainUsage.lane)).all()
+        return {lane: int(calls or 0) for lane, calls in rows}

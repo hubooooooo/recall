@@ -17,6 +17,15 @@ def _enable_sqlite_foreign_keys(connection, connection_record):
         cursor = connection.cursor()
         try:
             cursor.execute("PRAGMA foreign_keys=ON")
+            # Web server and brain worker share one SQLite file: readers must not
+            # block the writer, and a busy writer is waited for, not an error.
+            cursor.execute("PRAGMA busy_timeout=5000")
+            if cursor.execute("PRAGMA journal_mode").fetchone()[0] not in ("memory", "wal"):
+                try:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.OperationalError:
+                    pass  # another connection holds the file; a later connection switches it
+
         finally:
             cursor.close()
 
@@ -28,6 +37,10 @@ _PRIVATE_TABLES = {
     "channel_bindings", "channel_link_tokens", "user_secrets",
     "user_schedules", "user_schedule_runs", "user_schedule_proposals", "user_activity",
     "proactive_items", "proactive_runs", "memory_facts", "memory_migration_receipts", "turn_results",
+    # Second brain (app.data_access.brain); SQLite-only, see brain_search.py.
+    "brain_items", "brain_contents", "brain_insights", "brain_chunks", "brain_item_vectors",
+    "brain_categories", "brain_topics", "brain_item_topics", "brain_links", "brain_jobs",
+    "brain_device_tokens", "brain_push_subscriptions", "brain_usage",
 }
 
 

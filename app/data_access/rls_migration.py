@@ -32,6 +32,7 @@ def private_metadata():
         "app.secrets_vault", "app.agent.memory.episodic", "app.agent.proactive.store",
         "app.agent.schedules.models",
         "app.data_access.memory_facts", "app.data_access.memory_migration", "app.turn_results",
+        "app.data_access.brain",
         "app.admin.models", "app.agent.harness.admin",
     ):
         importlib.import_module(module)

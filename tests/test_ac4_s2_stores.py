@@ -16,6 +16,7 @@ MODULES = (
     "app.agent.proactive.store", "app.agent.memory.episodic", "app.confirm_store",
     "app.agent.schedules.models", "app.data_access.memory_facts",
     "app.data_access.memory_migration", "app.turn_results", "app.secrets_vault",
+    "app.data_access.brain",
 )
 for module in MODULES:
     importlib.import_module(module)
