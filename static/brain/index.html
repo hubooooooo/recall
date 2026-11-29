@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light" />
+  <meta name="theme-color" content="#FCFCFC" />
+  <meta name="app-version" content="__APP_VERSION__" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="Recall" />
+  <title>Recall · 第二大脑</title>
+  <link rel="manifest" href="/static/brain/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/static/brain/icon-180.png" />
+  <link rel="icon" href="/static/brain/icon-180.png" />
+  <link rel="preload" href="/static/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="stylesheet" href="/static/design.css?v=__APP_VERSION__" />
+  <link rel="stylesheet" href="/static/brain/brain.css?v=__APP_VERSION__" />
+  <script type="module" src="/static/brain/app.js?v=__APP_VERSION__"></script>
+</head>
+<body class="brain">
+  <header class="b-header">
+    <a class="b-brand" href="#/"><span class="b-mark" aria-hidden="true">R</span><span>Recall</span></a>
+    <nav class="b-nav" aria-label="主导航">
+      <a href="#/" data-nav="home">首页</a>
+      <a href="#/ask" data-nav="ask">提问</a>
+      <a href="#/settings" data-nav="settings">设置</a>
+    </nav>
+  </header>
+  <main id="view" class="b-main" tabindex="-1" aria-live="polite"></main>
+  <div id="toast" class="b-toast" role="status" hidden></div>
+</body>
+</html>

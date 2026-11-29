@@ -248,3 +248,27 @@ def ask(body: AskBody):
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ------------------------------------------------------------ dashboard helpers
+
+@router.get("/links/recent")
+def recent_links(limit: int = 12):
+    owner_mod.require_owner()
+    links = brain.recent_links(limit=max(1, min(limit, 50)))
+    items = brain.get_items({l["src_item_id"] for l in links} | {l["dst_item_id"] for l in links})
+    return ok([{**l, "src": items.get(l["src_item_id"]), "dst": items.get(l["dst_item_id"])}
+               for l in links if l["src_item_id"] in items and l["dst_item_id"] in items])
+
+
+@router.get("/topics")
+def topics():
+    owner_mod.require_owner()
+    return ok({"topics": brain.list_topics(), "categories": brain.list_categories()})
+
+
+@router.post("/pair-link")
+def pair_link():
+    """A paired device creates a 10-minute link for another device (e.g. Mac → iPhone)."""
+    owner_mod.require_owner()
+    return ok({"url": owner_mod.pairing_url(), "expires_in_s": owner_mod.PAIR_TTL_S})

@@ -90,3 +90,29 @@ def test_items_list_detail_and_confirmed_delete(client, auth, owner):
     assert client.delete(f"/api/brain/items/{item_id}", headers=h).status_code == 400
     assert client.delete(f"/api/brain/items/{item_id}?confirm=true", headers=h).status_code == 200
     assert client.get(f"/api/brain/items/{item_id}", headers=h).status_code == 404
+
+
+def test_brain_pages_and_service_worker(client):
+    page = client.get("/brain")
+    assert page.status_code == 200 and "Recall" in page.text and "__APP_VERSION__" not in page.text
+    sw = client.get("/brain-sw.js")
+    assert sw.status_code == 200 and sw.headers["service-worker-allowed"] == "/"
+    assert client.get("/static/brain/manifest.webmanifest").json()["start_url"] == "/brain"
+    assert client.get("/static/brain/icon-180.png").content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_dashboard_helpers_and_pair_link(client, auth, owner, monkeypatch):
+    monkeypatch.setenv("RECALL_PUBLIC_URL", "https://mac.example.ts.net")
+    h = auth(owner)
+    url = client.post("/api/brain/pair-link", headers=h).json()["data"]["url"]
+    assert url.startswith("https://mac.example.ts.net/brain#pair=v1.")
+    assert client.get("/api/brain/links/recent", headers=h).json()["data"] == []
+    assert client.get("/api/brain/topics", headers=h).status_code == 200
+    assert client.post("/api/brain/pair-link", headers=auth("intruder")).status_code == 403
+
+
+def test_frontend_never_uses_innerhtml():
+    """Saved content and AI output are untrusted: the page inserts text only."""
+    from pathlib import Path
+    source = (Path(__file__).resolve().parents[1] / "static" / "brain" / "app.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in source and "insertAdjacentHTML" not in source and "outerHTML" not in source
