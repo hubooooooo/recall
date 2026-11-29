@@ -1,0 +1,206 @@
+"""Media access: yt-dlp metadata, platform subtitles, audio download, whisper.cpp.
+
+Subtitles come first (design §6.3): a manual or platform AI subtitle skips
+transcription. Audio is downloaded only when needed, converted to 16 kHz mono
+WAV with ffmpeg and transcribed by whisper.cpp in a subprocess (V2 winner);
+temporary files are always deleted.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from app.brain import config
+
+SUB_EXT_ORDER = ("json3", "srv3", "vtt", "srt", "json")
+PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "ai-zh", "en", "en-US", "en-GB", "ja")
+
+
+class MediaError(RuntimeError):
+    def __init__(self, message: str, *, permanent: bool = False, needs_login: bool = False):
+        super().__init__(message)
+        self.permanent = permanent
+        self.needs_login = needs_login
+
+
+def _ydl_opts(cookies: Optional[str]) -> dict[str, Any]:
+    opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
+                            "socket_timeout": 30, "retries": 3}
+    if cookies:
+        opts["cookiefile"] = cookies
+    return opts
+
+
+def _classify(exc: Exception) -> MediaError:
+    text = str(exc)
+    lowered = text.lower()
+    if "not a bot" in lowered:  # YouTube bot check: a login helps, and it often clears later
+        return MediaError("平台要求验证不是机器人：建议运行 python scripts/recall_login.py 登录后重试")
+    if "cookies" in lowered or "login" in lowered or "sign in" in lowered or "http error 567" in lowered:
+        return MediaError("需要登录态：请运行 python scripts/recall_login.py 登录该平台", needs_login=True)
+    if any(k in lowered for k in ("private video", "video unavailable", "has been removed", "not available",
+                                  "unsupported url", "404")):
+        return MediaError(f"内容不可用：{text[:200]}", permanent=True)
+    return MediaError(text[:300])
+
+
+def probe(url: str, *, cookies: Optional[str] = None) -> dict[str, Any]:
+    import yt_dlp
+
+    try:
+        with yt_dlp.YoutubeDL({**_ydl_opts(cookies), "skip_download": True}) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:  # yt-dlp raises DownloadError/ExtractorError with readable text
+        raise _classify(exc) from None
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next(e for e in info["entries"] if e)
+    return info
+
+
+def metadata(info: dict[str, Any]) -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    published = None
+    if info.get("timestamp"):
+        published = datetime.fromtimestamp(int(info["timestamp"]), tz=timezone.utc)
+    elif re.fullmatch(r"\d{8}", str(info.get("upload_date") or "")):
+        published = datetime.strptime(info["upload_date"], "%Y%m%d").replace(tzinfo=timezone.utc)
+    return {
+        "title": (info.get("title") or "")[:500],
+        "author": (info.get("uploader") or info.get("channel") or info.get("creator") or "")[:256],
+        "duration_s": float(info["duration"]) if info.get("duration") else None,
+        "published_at": published,
+        "cover_url": info.get("thumbnail") or "",
+        "description": (info.get("description") or "")[:5000],
+        "lang": (info.get("language") or "")[:16],
+    }
+
+
+def pick_subtitle(info: dict[str, Any]) -> Optional[tuple[str, dict[str, Any], str]]:
+    """Best subtitle track: (lang, format, source) or None. Manual tracks beat automatic ones."""
+    original = (info.get("language") or "").split("-")[0]
+
+    def choose(tracks: dict[str, list], automatic: bool):
+        tracks = {k: v for k, v in (tracks or {}).items() if k != "danmaku" and v}
+        if automatic:  # YouTube lists machine translations of every language; keep the original only
+            tracks = {k: v for k, v in tracks.items() if k.endswith("-orig") or (original and k.split("-")[0] == original)}
+        order = sorted(tracks, key=lambda k: (PREFERRED_LANGS.index(k) if k in PREFERRED_LANGS else 99, k))
+        for lang in order:
+            formats = sorted(tracks[lang], key=lambda f: SUB_EXT_ORDER.index(f.get("ext"))
+                             if f.get("ext") in SUB_EXT_ORDER else 99)
+            if formats and formats[0].get("ext") in SUB_EXT_ORDER and formats[0].get("url"):
+                return lang.replace("-orig", ""), formats[0]
+        return None
+
+    manual = choose(info.get("subtitles"), automatic=False)
+    if manual:
+        return manual[0], manual[1], "platform_subtitle"
+    auto = choose(info.get("automatic_captions"), automatic=True)
+    if auto:
+        return auto[0], auto[1], "platform_auto_subtitle"
+    return None
+
+
+def _ts(value: str) -> float:
+    h, m, s = ([0] + value.replace(",", ".").split(":"))[-3:]
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def parse_subtitle(text: str, ext: str) -> list[dict]:
+    """vtt / srt / json3 / bilibili json -> [{start, end, text}], deduplicating rolling captions."""
+    segments: list[dict] = []
+    if ext in ("json3", "srv3", "json"):
+        data = json.loads(text)
+        if "events" in data:  # YouTube json3
+            for ev in data["events"]:
+                line = "".join(s.get("utf8", "") for s in ev.get("segs") or []).strip()
+                if line and line != "\n":
+                    start = ev.get("tStartMs", 0) / 1000
+                    segments.append({"start": start, "end": start + ev.get("dDurationMs", 0) / 1000, "text": line})
+        elif "body" in data:  # Bilibili {"body": [{from, to, content}]}
+            segments = [{"start": float(b["from"]), "end": float(b["to"]), "text": b["content"].strip()}
+                        for b in data["body"] if b.get("content")]
+    else:
+        blocks = re.split(r"\n\s*\n", text.replace("\r", ""))
+        for block in blocks:
+            m = re.search(r"(\d{1,2}:?\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}[.,]\d{3}) --> "
+                          r"(\d{1,2}:?\d{2}:\d{2}[.,]\d{3}|\d{2}:\d{2}[.,]\d{3})", block)
+            if not m:
+                continue
+            body = block[m.end():].strip()
+            line = re.sub(r"<[^>]+>", "", " ".join(l.strip() for l in body.split("\n") if l.strip())).strip()
+            if line:
+                segments.append({"start": _ts(m.group(1)), "end": _ts(m.group(2)), "text": line})
+    out: list[dict] = []
+    for seg in segments:  # auto captions repeat the previous line while scrolling
+        if out and (seg["text"] == out[-1]["text"] or out[-1]["text"].endswith(seg["text"])):
+            out[-1]["end"] = max(out[-1]["end"], seg["end"])
+            continue
+        if out and seg["text"].startswith(out[-1]["text"]):
+            seg = {**seg, "text": seg["text"][len(out[-1]["text"]):].strip()} if len(seg["text"]) > len(out[-1]["text"]) else seg
+            if not seg["text"]:
+                continue
+        out.append({"start": round(seg["start"], 2), "end": round(seg["end"], 2), "text": seg["text"]})
+    return out
+
+
+def download_subtitle(fmt: dict[str, Any], *, cookies: Optional[str] = None) -> list[dict]:
+    import yt_dlp
+
+    with yt_dlp.YoutubeDL(_ydl_opts(cookies)) as ydl:
+        raw = ydl.urlopen(fmt["url"]).read().decode("utf-8", errors="replace")
+    return parse_subtitle(raw, fmt.get("ext", "vtt"))
+
+
+def download_audio_wav(url: str, *, cookies: Optional[str] = None) -> Path:
+    """Best audio as 16 kHz mono WAV in the temp dir. Caller deletes it."""
+    import yt_dlp
+
+    base = config.tmp_dir() / f"audio_{uuid.uuid4().hex}"
+    opts = {**_ydl_opts(cookies), "format": "bestaudio/best", "outtmpl": str(base) + ".%(ext)s"}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        for leftover in base.parent.glob(base.name + ".*"):
+            leftover.unlink(missing_ok=True)
+        raise _classify(exc) from None
+    sources = [p for p in base.parent.glob(base.name + ".*") if p.suffix not in (".wav", ".part")]
+    if not sources:
+        raise MediaError("音频下载后找不到文件")
+    wav = base.with_suffix(".wav")
+    try:
+        subprocess.run([config.bin_path("ffmpeg"), "-y", "-loglevel", "error", "-i", str(sources[0]),
+                        "-ar", "16000", "-ac", "1", str(wav)], check=True, capture_output=True, timeout=1800)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        wav.unlink(missing_ok=True)
+        raise MediaError(f"ffmpeg 转码失败：{type(exc).__name__}") from None
+    finally:
+        for src in sources:
+            src.unlink(missing_ok=True)
+    return wav
+
+
+def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
+    """whisper.cpp large-v3-turbo (Metal). Returns (segments, detected language)."""
+    model = config.whisper_model()
+    cli = config.bin_path("whisper-cli")
+    if not model.exists() or not (shutil.which(cli) or Path(cli).exists()):
+        raise MediaError("本地转写没有安装：需要 ~/RecallData/bin/whisper-cli 和 whisper 模型", permanent=False)
+    out_base = wav.with_suffix("")
+    try:
+        subprocess.run([cli, "-m", str(model), "-f", str(wav), "-l", "auto", "-oj", "-of", str(out_base), "-np"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4 * 3600)
+        data = json.loads(out_base.with_suffix(".json").read_text(encoding="utf-8"))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
+        raise MediaError(f"转写失败：{type(exc).__name__}") from None
+    finally:
+        out_base.with_suffix(".json").unlink(missing_ok=True)
+    segments = [{"start": round(s["offsets"]["from"] / 1000, 2), "end": round(s["offsets"]["to"] / 1000, 2),
+                 "text": s["text"].strip()} for s in data.get("transcription", []) if s.get("text", "").strip()]
+    return segments, str((data.get("result") or {}).get("language") or "")

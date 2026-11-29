@@ -110,6 +110,8 @@ class BrainInsight(Base):
     quotes_json: Mapped[str] = mapped_column(Text, default="[]")
     concepts_json: Mapped[str] = mapped_column(Text, default="[]")
     actions_json: Mapped[str] = mapped_column(Text, default="[]")
+    recall_note_zh: Mapped[str] = mapped_column(Text, default="")  # "you saw this before in …"
+    injection_seen: Mapped[int] = mapped_column(Integer, default=0)
     timeliness: Mapped[str] = mapped_column(String(16), default="evergreen")  # evergreen / time_sensitive
     review_after: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
     model: Mapped[str] = mapped_column(String(64), default="")
@@ -412,11 +414,19 @@ def save_insight(item_id: int, insight: dict, *, model: str, prompt_version: str
         row.quotes_json = _dumps(insight.get("quotes", []))
         row.concepts_json = _dumps(insight.get("concepts", []))
         row.actions_json = _dumps(insight.get("actions", []))
+        row.injection_seen = int(bool(insight.get("injection_seen")))
         row.timeliness = insight.get("timeliness", "evergreen")
         row.review_after = insight.get("review_after")
         row.model, row.prompt_version, row.created_at = model, prompt_version, _now()
         session.flush()
         return _row(row)
+
+
+def set_recall_note(item_id: int, note: str) -> None:
+    _owner()
+    with write_session() as session:
+        session.execute(update(BrainInsight).where(BrainInsight.item_id == item_id)
+                        .values(recall_note_zh=(note or "")[:500]))
 
 
 def get_insight(item_id: int) -> dict | None:

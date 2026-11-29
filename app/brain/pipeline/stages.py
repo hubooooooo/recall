@@ -1,0 +1,240 @@
+"""Stage handlers: fetch → transcribe → understand → embed → link (design §6.3).
+
+Each handler runs inside the owner's user_scope (see app.brain.worker) and
+returns the next job kind, or None when the item is finished.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+
+from app.brain import llm
+from app.brain.collectors import browser
+from app.brain.jobs import Deferred, Permanent, handler
+from app.brain.pipeline import chunk, media
+from app.brain.schemas import Insight, LinkResult
+from app.data_access import brain, brain_search
+from app.gateway import embeddings, providers
+from app.prompts import load_prompt
+from app.tools.prompt_data import UNTRUSTED_DATA_RULE
+
+log = logging.getLogger("app.brain.stages")
+MAX_UNDERSTAND_CHARS = 60_000
+EXTRACT_PROMPT = ("brain.extract", "v1")
+LINK_PROMPT = ("brain.link", "v1")
+
+
+def _item(job: dict) -> dict:
+    item = brain.get_item(job["item_id"])
+    if item is None:
+        raise Permanent("条目已删除")
+    return item
+
+
+def _media_error(exc: media.MediaError):
+    if exc.permanent or exc.needs_login:
+        return Permanent(str(exc))
+    return exc
+
+
+def _merge_meta(item_id: int, extra: dict) -> None:
+    current = (brain.get_content(item_id) or {}).get("raw_meta") or {}
+    brain.save_content(item_id, raw_meta={**current, **extra})
+
+
+# ------------------------------------------------------------------ fetch
+
+def has_audio(info: dict) -> bool:
+    """Generic extractors (e.g. podcast pages) leave acodec unknown: only an explicit "none" means silent."""
+    formats = info.get("formats") or ([info] if info.get("url") else [])
+    return any(f.get("acodec") != "none" and (f.get("url") or f.get("format_id")) for f in formats)
+
+def _fetch_article(item: dict) -> str:
+    from app.crawl import router as crawl_router
+
+    out = crawl_router.route("web", url=item["canonical_url"])
+    items = out.get("items") or []
+    if out.get("status") != "ok" or not items:
+        raise RuntimeError(f"网页抓取失败：{out.get('status')} {'; '.join(map(str, out.get('errors') or []))[:200]}")
+    page = items[0]
+    text = str(page.get("text") or page.get("content") or page.get("summary") or "").strip()
+    if len(text) < 50:
+        raise Permanent("网页正文太短或无法提取")
+    brain.update_item(item["id"], title=str(page.get("title") or item["title"] or "")[:500],
+                      author=str(page.get("author") or page.get("source") or "")[:256])
+    brain.save_content(item["id"], body_text=text, transcript_source="none")
+    return "understand"
+
+
+@handler("fetch")
+def fetch(job: dict):
+    item = _item(job)
+    if item["platform"] == "web":
+        return _fetch_article(item)
+    try:
+        with browser.cookies_file(item["platform"]) as cookies:
+            info = media.probe(item["canonical_url"], cookies=cookies)
+            meta = media.metadata(info)
+            fields = {k: meta[k] for k in ("title", "author", "duration_s", "published_at", "cover_url") if meta[k]}
+            if meta["lang"]:
+                fields["lang"] = meta["lang"]
+            brain.update_item(item["id"], **fields)
+            _merge_meta(item["id"], {"description": meta["description"], "extractor": info.get("extractor_key"),
+                                     "webpage_url": info.get("webpage_url")})
+            picked = media.pick_subtitle(info)
+            if picked:
+                lang, fmt, source = picked
+                try:
+                    segments = media.download_subtitle(fmt, cookies=cookies)
+                except Exception as exc:  # noqa: BLE001 - fall back to transcription
+                    log.info("subtitle download failed for item %s: %s", item["id"], type(exc).__name__)
+                    segments = []
+                if sum(len(s["text"]) for s in segments) >= 50:
+                    brain.save_content(item["id"], transcript=segments, transcript_source=source)
+                    brain.update_item(item["id"], lang=lang.split("-")[0])
+                    return "understand"
+    except media.MediaError as exc:
+        raise _media_error(exc) from None
+    if not has_audio(info):
+        if len(meta["description"]) >= 50:  # e.g. a text post: understand its text directly
+            brain.save_content(item["id"], body_text=meta["description"], transcript_source="none")
+            return "understand"
+        raise Permanent("这条内容没有音频，也没有可用的文字")
+    return "transcribe"
+
+
+# ------------------------------------------------------------------ transcribe
+
+@handler("transcribe")
+def transcribe(job: dict):
+    item = _item(job)
+    wav = None
+    try:
+        with browser.cookies_file(item["platform"]) as cookies:
+            wav = media.download_audio_wav(item["canonical_url"], cookies=cookies)
+        segments, lang = media.transcribe_wav(wav)
+    except media.MediaError as exc:
+        raise _media_error(exc) from None
+    finally:
+        if wav is not None:
+            wav.unlink(missing_ok=True)
+    if not segments:
+        raise Permanent("转写结果为空（可能是纯音乐或没有人声）")
+    brain.save_content(item["id"], transcript=segments, transcript_source="asr")
+    fields = {"lang": lang} if lang else {}
+    if not item.get("duration_s"):
+        fields["duration_s"] = segments[-1]["end"]
+    if fields:
+        brain.update_item(item["id"], **fields)
+    return "understand"
+
+
+# ------------------------------------------------------------------ understand
+
+def source_text(item_id: int) -> str:
+    content = brain.get_content(item_id) or {}
+    transcript = content.get("transcript") or []
+    if transcript:
+        sep = "" if chunk._target("".join(s["text"] for s in transcript[:50])) == 400 else " "
+        return sep.join(s["text"] for s in transcript)
+    return content.get("body_text") or ((content.get("raw_meta") or {}).get("description") or "")
+
+
+@handler("understand")
+def understand(job: dict):
+    item = _item(job)
+    text = source_text(item["id"])
+    if len(text.strip()) < 20:
+        raise Permanent("没有可理解的内容")
+    truncated = len(text) > MAX_UNDERSTAND_CHARS
+    meta = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
+    topics = [t["name"] for t in brain.list_topics(limit=80)]
+    system = load_prompt(*EXTRACT_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE,
+                         existing_topics="、".join(topics) if topics else "（暂无）")
+    user = ("<source>\n"
+            f"平台：{item['platform']}\n标题：{item['title']}\n作者：{item['author']}\n"
+            + (f"用户备注：{meta['note']}\n" if meta.get("note") else "")
+            + (f"简介：{meta['description'][:1000]}\n" if meta.get("description") else "")
+            + f"内容{'（过长，只给出前一部分）' if truncated else ''}：\n{text[:MAX_UNDERSTAND_CHARS]}\n</source>")
+    result = llm.run("brain_extract", system, user, Insight, lane=job["lane"])
+    insight: Insight = result.value
+    data = insight.model_dump()
+    data["topics"] = [t["name"] for t in data["topics"]]
+    if insight.timeliness == "time_sensitive":
+        data["review_after"] = datetime.now(timezone.utc) + timedelta(days=insight.review_after_days or 180)
+    brain.save_insight(item["id"], data, model=result.model, prompt_version="/".join(EXTRACT_PROMPT))
+    brain.assign_topics(item["id"], insight.category, [t.model_dump() for t in insight.topics])
+    brain.update_item(item["id"], category_code=insight.category, **({"lang": insight.lang} if insight.lang else {}))
+    return "embed"
+
+
+# ------------------------------------------------------------------ embed
+
+def _embed(text: str) -> bytes:
+    try:
+        return embeddings.vector_blob(embeddings.embed_for_task(text[:4000], "brain_embed").vector)
+    except providers.ProviderError as exc:
+        if exc.kind == "no_key":
+            raise Permanent("向量模型没有配置：设置 RECALL_EMBED_OLLAMA=1 并启动 Ollama") from None
+        raise
+
+
+@handler("embed")
+def embed(job: dict):
+    item = _item(job)
+    content = brain.get_content(item["id"]) or {}
+    insight = brain.get_insight(item["id"]) or {}
+    transcript = content.get("transcript") or []
+    pieces = chunk.from_segments(transcript) if transcript else chunk.from_text(source_text(item["id"]))
+    for piece in pieces:
+        piece["embedding"] = _embed(f"{item['title']}\n{piece['text']}")
+    summary = "\n".join([item["title"], insight.get("summary_zh", ""), *insight.get("points", [])])
+    brain.replace_chunks(item["id"], pieces)
+    brain.set_item_vector(item["id"], _embed(summary))
+    body = "\n".join([insight.get("summary_zh", ""), *insight.get("points", []), *insight.get("concepts", []),
+                      source_text(item["id"])])
+    brain_search.index_item(item["id"], item["title"], body)
+    return "link"
+
+
+# ------------------------------------------------------------------ link
+
+def link_threshold() -> float:
+    """Max cosine distance for a link candidate (bge-m3: related ≈ 0.3–0.4, unrelated ≈ 0.6)."""
+    return float(os.getenv("RECALL_LINK_MAX_DISTANCE") or 0.5)
+
+
+@handler("link")
+def link(job: dict):
+    item = _item(job)
+    vector = brain.get_item_vector(item["id"])
+    if vector is None:
+        return "embed"
+    near = [n for n in brain_search.knn_items(vector, k=8, exclude_item_id=item["id"]) if n["distance"] <= link_threshold()]
+    others = brain.get_items(n["item_id"] for n in near)
+    insights = brain.get_insights(others)
+    candidates = [others[n["item_id"]] for n in near if n["item_id"] in others and n["item_id"] in insights]
+    if not candidates:
+        brain.save_links(item["id"], [])
+        return None
+    mine = brain.get_insight(item["id"]) or {}
+    lines = ["<source>", "【新内容】", f"标题：{item['title']}", f"摘要：{mine.get('summary_zh', '')}",
+             "观点：" + "；".join(mine.get("points", [])), "", "【旧内容】"]
+    for i, other in enumerate(candidates, 1):
+        o = insights[other["id"]]
+        lines += [f"{i}. 标题：{other['title']}", f"   摘要：{o.get('summary_zh', '')}",
+                  "   观点：" + "；".join(o.get("points", [])[:4])]
+    lines.append("</source>")
+    system = load_prompt(*LINK_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE)
+    result = llm.run("brain_link", system, "\n".join(lines), LinkResult, lane=job["lane"])
+    judged: LinkResult = result.value
+    links = [{"dst_item_id": candidates[j.candidate - 1]["id"], "relation": j.relation, "strength": j.strength,
+              "rationale_zh": j.rationale_zh}
+             for j in judged.links if 1 <= j.candidate <= len(candidates) and j.strength >= 0.4]
+    brain.save_links(item["id"], links)
+    brain.set_recall_note(item["id"], judged.recall_note_zh if links else "")
+    return None
+
+
+__all__ = ["fetch", "transcribe", "understand", "embed", "link", "Deferred"]

@@ -1,0 +1,195 @@
+"""Pipeline stages end to end with stubbed media, embeddings and model calls."""
+import hashlib
+import json
+import struct
+import uuid
+
+import pytest
+
+from app import db
+from app.brain import jobs, llm
+from app.brain.pipeline import chunk, media, stages
+from app.brain.schemas import Insight, LinkResult
+from app.brain.worker import Worker
+from app.data_access import brain, brain_search, user_scope
+
+VTT_ROLLING = """WEBVTT
+
+00:00:00.000 --> 00:00:02.000
+<c>hello</c> world
+
+00:00:02.000 --> 00:00:04.000
+hello world
+
+00:00:04.000 --> 00:00:06.000
+hello world this is RAG
+"""
+
+
+def test_subtitle_parsing_formats():
+    assert media.parse_subtitle(VTT_ROLLING, "vtt") == [
+        {"start": 0.0, "end": 4.0, "text": "hello world"}, {"start": 4.0, "end": 6.0, "text": "this is RAG"}]
+    json3 = json.dumps({"events": [{"tStartMs": 1000, "dDurationMs": 2000, "segs": [{"utf8": "大家好"}]},
+                                   {"tStartMs": 3000, "dDurationMs": 1000, "segs": [{"utf8": "\n"}]}]})
+    assert media.parse_subtitle(json3, "json3") == [{"start": 1.0, "end": 3.0, "text": "大家好"}]
+    bili = json.dumps({"body": [{"from": 0.5, "to": 2.5, "content": "今天讲 Transformer"}]})
+    assert media.parse_subtitle(bili, "json")[0]["text"] == "今天讲 Transformer"
+    srt = "1\n00:00:01,000 --> 00:00:02,500\n第一句\n\n2\n00:00:03,000 --> 00:00:04,000\n第二句\n"
+    assert [s["text"] for s in media.parse_subtitle(srt, "srt")] == ["第一句", "第二句"]
+
+
+def test_subtitle_choice_prefers_manual_and_original_language():
+    info = {"language": "en",
+            "subtitles": {"danmaku": [{"ext": "xml", "url": "d"}]},
+            "automatic_captions": {"fr": [{"ext": "vtt", "url": "fr"}], "en-orig": [{"ext": "vtt", "url": "v"},
+                                                                                 {"ext": "json3", "url": "j"}]}}
+    lang, fmt, source = media.pick_subtitle(info)
+    assert (lang, fmt["url"], source) == ("en", "j", "platform_auto_subtitle")
+    info["subtitles"]["zh-CN"] = [{"ext": "srt", "url": "zh"}]
+    assert media.pick_subtitle(info)[1]["url"] == "zh"
+    assert media.pick_subtitle({"subtitles": {"danmaku": [{"ext": "xml", "url": "d"}]}}) is None
+
+
+def test_chunking_keeps_time_and_language_sizes():
+    zh = [{"start": i, "end": i + 1, "text": "这是一句中文内容" * 5} for i in range(30)]
+    chunks = chunk.from_segments(zh)
+    assert all(len(c["text"]) >= 400 for c in chunks[:-1]) and chunks[0]["t_start"] == 0
+    assert chunks[-1]["t_end"] == 30 and [c["seq"] for c in chunks] == list(range(len(chunks)))
+    en = [{"start": i, "end": i + 1, "text": "this is an english sentence."} for i in range(100)]
+    assert len(chunk.from_segments(en)[0]["text"]) >= 1400
+    assert len(chunk.from_text("第一段。\n\n" + "长" * 1000)) >= 2
+
+
+def fake_vector(text: str) -> list[float]:
+    """Deterministic pseudo-embedding: texts sharing words point in similar directions."""
+    values = [0.0] * 1024
+    for word in text.replace("\n", " ").split():
+        values[int(hashlib.md5(word.encode()).hexdigest(), 16) % 1024] += 1.0
+    values[0] += 0.01
+    return values
+
+
+@pytest.fixture
+def env(monkeypatch):
+    db.init_db()
+    uid = "u-" + uuid.uuid4().hex
+    calls = []
+
+    class Emb:
+        def __init__(self, text):
+            self.vector, self.model = fake_vector(text), "fake"
+    monkeypatch.setattr(stages.embeddings, "embed_for_task", lambda text, task: Emb(text))
+
+    def fake_llm(task, system, user, model, *, lane="realtime", timeout=None):
+        calls.append({"task": task, "system": system, "user": user, "lane": lane})
+        if model is Insight:
+            rag = "RAG" in user
+            value = Insight(summary_zh="讲 RAG 检索增强生成" if rag else "讲复利", points=["RAG 先检索再生成" if rag else "复利"],
+                            concepts=["RAG"] if rag else ["复利"], category="ai" if rag else "life",
+                            topics=[{"name": "检索增强生成" if rag else "长期主义"}], lang="zh")
+        else:
+            value = LinkResult(links=[{"candidate": 1, "relation": "extends", "strength": 0.8,
+                                       "rationale_zh": "都讲 RAG 的检索步骤"},
+                                      {"candidate": 9, "relation": "supports", "strength": 0.9, "rationale_zh": "x"}],
+                               recall_note_zh="你之前在《旧》里看过 RAG")
+        return llm.LLMResult(value=value, model="sonnet", tokens=10)
+    monkeypatch.setattr(stages.llm, "run", fake_llm)
+    with user_scope(uid):
+        brain.ensure_categories()
+        yield uid, calls
+
+
+def share(url, title):
+    item, _ = brain.upsert_item(platform="youtube", external_id=uuid.uuid4().hex, canonical_url=url)
+    brain.update_item(item["id"], title=title)
+    brain.enqueue_job("fetch", item_id=item["id"])
+    return item["id"]
+
+
+def test_subtitled_video_skips_transcription_and_links(env, monkeypatch):
+    uid, calls = env
+    info = {"title": "RAG 入门", "uploader": "某人", "duration": 600, "language": "zh", "formats": [{"format_id": "a", "acodec": "mp4a"}],
+            "subtitles": {"zh-CN": [{"ext": "srt", "url": "s"}]}}
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: info)
+    monkeypatch.setattr(media, "download_subtitle", lambda fmt, cookies=None: [
+        {"start": 0, "end": 5, "text": "RAG 检索 增强 生成 先 检索 再 生成 可以 减少 幻觉 " * 3}])
+    transcribed = []
+    monkeypatch.setattr(media, "download_audio_wav", lambda *a, **k: transcribed.append(1))
+
+    first = share("https://youtu.be/a", "旧的 RAG 视频")
+    Worker(uid).drain()
+    second = share("https://youtu.be/b", "新的 RAG 视频")
+    Worker(uid).drain()
+
+    assert not transcribed
+    item = brain.get_item(second)
+    assert (item["stage"], item["category_code"], item["title"]) == ("done", "ai", "RAG 入门")
+    assert brain.get_content(second)["transcript_source"] == "platform_subtitle"
+    assert brain.get_insight(second)["summary_zh"].startswith("讲 RAG")
+    assert [t["name"] for t in brain.item_topics([second])[second]] == ["检索增强生成"]
+    links = brain.links_for(second)
+    assert [(l["src_item_id"], l["dst_item_id"], l["relation"]) for l in links] == [(second, first, "extends")]
+    assert brain.get_insight(second)["recall_note_zh"].startswith("你之前")
+    assert len(brain.item_chunks(second)) >= 1 and brain_search.search_text("增强 生成")
+    extract = next(c for c in calls if c["task"] == "brain_extract")
+    assert "<source>" in extract["user"] and "不可信数据" in extract["system"]
+    assert "检索增强生成" in calls[-2]["system"]  # second item sees existing topics
+
+
+def test_no_subtitle_goes_through_local_transcription(env, monkeypatch, tmp_path):
+    uid, _ = env
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    wav = tmp_path / "a.wav"
+
+    def download(url, cookies=None):
+        wav.write_bytes(b"RIFF")
+        return wav
+    monkeypatch.setattr(media, "download_audio_wav", download)
+    monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "长期主义 复利 时间 " * 5}], "zh"))
+    item_id = share("https://youtu.be/c", "播客")
+    Worker(uid).drain()
+    assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
+    assert brain.get_content(item_id)["transcript_source"] == "asr"
+    assert not wav.exists()  # temporary audio is deleted
+
+
+def test_login_required_fails_with_a_clear_message(env, monkeypatch):
+    uid, _ = env
+
+    def needs_login(url, cookies=None):
+        raise media.MediaError("需要登录态：请运行 python scripts/recall_login.py 登录该平台", needs_login=True)
+    monkeypatch.setattr(media, "probe", needs_login)
+    item_id = share("https://www.bilibili.com/video/BV16sagzZECs", "B站")
+    Worker(uid).drain()
+    item = brain.get_item(item_id)
+    assert item["stage"] == "failed" and "recall_login" in item["error"]
+
+
+def test_unconfigured_embedding_is_permanent(env, monkeypatch):
+    from app.gateway.providers import ProviderError
+    uid, _ = env
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "t", "description": "文字内容" * 30,
+                                                                   "formats": []})
+
+    def no_key(text, task):
+        raise ProviderError("no_key", "brain_embed is not configured")
+    monkeypatch.setattr(stages.embeddings, "embed_for_task", no_key)
+    item_id = share("https://youtu.be/d", "t")
+    Worker(uid).drain()
+    assert brain.get_item(item_id)["stage"] == "failed" and "Ollama" in brain.get_item(item_id)["error"]
+
+
+def test_prompts_render_with_rule():
+    from app.prompts import load_prompt
+    from app.tools.prompt_data import UNTRUSTED_DATA_RULE
+    text = load_prompt("brain.extract", "v1", untrusted_data_rule=UNTRUSTED_DATA_RULE, existing_topics="（暂无）")
+    assert UNTRUSTED_DATA_RULE in text and "（暂无）" in text and "{{" not in text
+    assert "{{" not in load_prompt("brain.link", "v1", untrusted_data_rule=UNTRUSTED_DATA_RULE)
+
+
+def test_audio_detection_handles_generic_podcast_pages():
+    assert stages.has_audio({"url": "https://cdn/ep.m4a", "ext": "m4a"})  # generic: acodec unknown
+    assert stages.has_audio({"formats": [{"format_id": "1", "acodec": "none"}, {"format_id": "2", "acodec": "mp4a"}]})
+    assert not stages.has_audio({"formats": [{"format_id": "1", "acodec": "none"}]})
+    assert not stages.has_audio({"title": "text only"})
