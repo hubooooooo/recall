@@ -83,7 +83,7 @@ class BrainItem(Base):
     stage: Mapped[str] = mapped_column(String(16), default="queued", index=True)
     error: Mapped[str] = mapped_column(Text, default="")
     category_code: Mapped[str] = mapped_column(String(16), default="")
-    outdated_status: Mapped[str] = mapped_column(String(16), default="")  # "" / suspect / outdated
+    outdated_status: Mapped[str] = mapped_column(String(32), default="")  # "" / suspect / outdated
     outdated_reason: Mapped[str] = mapped_column(Text, default="")
     outdated_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
     superseded_by: Mapped[int | None] = mapped_column(Integer, default=None)  # the newer item

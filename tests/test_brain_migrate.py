@@ -24,3 +24,16 @@ def test_missing_columns_are_added_and_data_is_kept(tmp_path):
     with sqlite3.connect(path) as raw:
         assert raw.execute("SELECT name, item_count, page_stale, page_json, embedding FROM brain_topics").fetchall() == [
             ("RAG", 3, 0, "", None)]
+
+
+def test_string_columns_fit_the_postgres_isolation_samples():
+    """tests/test_pg_rls.py writes "<owner>-<column>" into every column; Postgres enforces
+    VARCHAR lengths that SQLite ignores, so check them here too."""
+    from sqlalchemy import String
+
+    from app.data_access import brain  # noqa: F401
+
+    short = [f"{name}.{c.name}" for name, table in Base.metadata.tables.items() if name.startswith("brain_")
+             for c in table.columns
+             if isinstance(c.type, String) and c.type.length and len(f"A-{c.name}") > c.type.length]
+    assert short == []
