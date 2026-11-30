@@ -47,3 +47,15 @@ def test_collection_browser_never_opens_the_profile_with_the_headless_shell():
     source = (ROOT / "app" / "brain" / "collectors" / "browser.py").read_text(encoding="utf-8")
     launches = re.findall(r"launch_persistent_context\((.*)$", source, flags=re.M)
     assert launches and all("headless=False" in call or 'channel="chromium"' in call for call in launches)
+
+
+def test_pair_init_ignores_commented_owner_line(monkeypatch, tmp_path):
+    pair = load("recall_pair")
+    monkeypatch.setattr(pair, "ROOT", tmp_path)
+    monkeypatch.delenv("RECALL_OWNER_USER_ID", raising=False)
+    env = tmp_path / ".env"
+    env.write_text("# RECALL_OWNER_USER_ID=\nAUTH_SECRET=x\n", encoding="utf-8")
+    owner = pair._init_owner()  # a copied .env.example only has the commented line
+    assert owner.startswith("owner_") and f"\nRECALL_OWNER_USER_ID={owner}\n" in env.read_text()
+    monkeypatch.delenv("RECALL_OWNER_USER_ID")
+    assert pair._init_owner() == owner  # second run reuses it

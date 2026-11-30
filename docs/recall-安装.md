@@ -14,6 +14,8 @@ python scripts/recall_launchd.py install     # 注册为登录后自动运行、
 tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 用 https://…ts.net 访问
 ```
 
+官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`。
+
 之后：
 
 1. 在 Mac 上打开配对链接（`python scripts/recall_pair.py` 可随时重新生成）。
@@ -33,6 +35,7 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 | `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |
 | `RECALL_LINK_MAX_DISTANCE` | 关联召回的最大余弦距离，默认 0.5，越小越严格 |
 | `RECALL_DATA_ROOT` | 大文件目录，默认 `~/RecallData` |
+| `DATA_DIR` | 内容库目录，默认 `./data`；建议设为 `~/RecallData/data`（写绝对路径），让数据不放在代码目录里 |
 
 内容库在 `DATA_DIR/profiles.db`（默认 `./data`），SQLite WAL 模式，网页和工作进程共用。
 

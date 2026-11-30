@@ -10,6 +10,7 @@ days and renews itself on every visit. Needs AUTH_SECRET and RECALL_PUBLIC_URL
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import sys
 from pathlib import Path
@@ -29,8 +30,10 @@ def _load_env() -> None:
 def _init_owner() -> str:
     env = ROOT / ".env"
     text = env.read_text(encoding="utf-8") if env.exists() else ""
-    if "RECALL_OWNER_USER_ID=" in text:
-        return os.environ["RECALL_OWNER_USER_ID"]
+    found = re.search(r"^\s*RECALL_OWNER_USER_ID=(\S+)", text, re.M)  # commented-out lines do not count
+    if found:
+        os.environ["RECALL_OWNER_USER_ID"] = found.group(1)
+        return found.group(1)
     owner = "owner_" + secrets.token_hex(8)
     env.write_text(text.rstrip("\n") + ("\n" if text else "") + f"RECALL_OWNER_USER_ID={owner}\n", encoding="utf-8")
     os.environ["RECALL_OWNER_USER_ID"] = owner
