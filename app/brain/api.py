@@ -13,7 +13,7 @@ import secrets
 from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.auth import SESSION_COOKIE, mint_user_token
@@ -85,6 +85,20 @@ def delete_device(token_id: int):
     return ok({"deleted": True})
 
 
+SHORTCUT_NAME = "存到 Recall.shortcut"
+
+
+@router.get("/shortcut")
+def shortcut():
+    """The signed «存到 Recall» Shortcut (scripts/recall_shortcut.py), for the iPhone to import."""
+    owner_mod.require_owner()
+    path = config.data_root() / SHORTCUT_NAME
+    if not path.is_file():
+        raise HTTPException(404, detail={"code": "shortcut_missing",
+                                         "message": "还没有生成快捷指令：在 Mac 上运行 python scripts/recall_shortcut.py"})
+    return FileResponse(path, media_type="application/octet-stream", filename=SHORTCUT_NAME)
+
+
 class InboxBody(BaseModel):
     text: str = Field(min_length=1, max_length=4000)  # shared text or URL
     note: str = Field(default="", max_length=2000)
@@ -131,15 +145,21 @@ def _device_owner(request: Request) -> str:
 
 @router.post("/inbox")
 def inbox(body: InboxBody, request: Request):
-    uid = _device_owner(request)
+    # Every answer carries a top-level "message" so the Shortcut can show it as is.
+    try:
+        uid = _device_owner(request)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail, "message": exc.detail["message"]}, status_code=exc.status_code)
     lane = body.lane if body.lane in brain.LANES else "realtime"
     with user_scope(uid):
         try:
             item, created = intake.submit(body.text, via="share", lane=lane, note=body.note)
         except intake.NotALink as exc:
-            raise HTTPException(422, detail={"code": "no_link", "message": str(exc)}) from None
+            detail = {"code": "no_link", "message": str(exc)}
+            return JSONResponse({"detail": detail, "message": detail["message"]}, status_code=422)
     message = "已收到，正在处理" if created else "这条之前已经收藏过了"
-    return ok({"item_id": item["id"], "created": created, "message": message, "title": item.get("title", "")})
+    return {**ok({"item_id": item["id"], "created": created, "message": message, "title": item.get("title", "")}),
+            "message": message}
 
 
 # ------------------------------------------------------------ items

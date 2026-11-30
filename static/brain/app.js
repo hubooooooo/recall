@@ -331,9 +331,13 @@ async function settingsView() {
         pairBox.replaceChildren(h("div", { class: "b-code" }, data.url),
           h("p", { class: "b-muted" }, "可以用隔空投送发到 iPhone。链接 10 分钟后失效，不要发给别人。"));
       } }, "生成配对链接"), pairBox),
-    h("div", { class: "b-section" }, h("h2", {}, "快捷指令设备令牌")),
+    h("div", { class: "b-section" }, h("h2", {}, "安装快捷指令")),
     h("div", { class: "b-block" },
-      h("p", { style: "margin-top:0" }, "iPhone 的「分享到 Recall」快捷指令用它把链接发过来。令牌只显示一次，丢了就撤销后重新生成。"),
+      h("p", { style: "margin-top:0" }, "在 iPhone 上点下面的按钮，下载后点「添加快捷指令」。以后在 B 站、小宇宙等 App 里点「分享」，选「存到 Recall」就行。不需要令牌，Tailscale 开着即可。"),
+      h("a", { class: "b-btn small", href: "/api/brain/shortcut" }, "安装「存到 Recall」")),
+    h("div", { class: "b-section" }, h("h2", {}, "快捷指令设备令牌（可选）")),
+    h("div", { class: "b-block" },
+      h("p", { style: "margin-top:0" }, "只有在不经过 Tailscale 发送时才需要。令牌只显示一次，丢了就撤销后重新生成。"),
       h("div", { class: "b-row" }, nameInput, h("button", { class: "b-btn small", onclick: async () => {
         const data = await api("/devices", { method: "POST", body: { device_name: nameInput.value.trim() || "iPhone" } });
         tokenBox.replaceChildren(h("p", {}, "新令牌（现在复制，之后不会再显示）："), h("div", { class: "b-code" }, data.token),

@@ -56,7 +56,7 @@ def test_shortcut_inbox_with_device_token(client, auth, owner, monkeypatch):
 
     share = "【Intro to LLMs】 https://youtu.be/zjkBMFhNj_g?si=abc"
     r = client.post("/api/brain/inbox", json={"text": share}, headers={"Authorization": f"Bearer {token}"})
-    assert r.status_code == 200 and r.json()["data"]["created"] is True
+    assert r.status_code == 200 and r.json()["data"]["created"] is True and r.json()["message"] == "已收到，正在处理"
     again = client.post("/api/brain/inbox", json={"text": share}, headers={"Authorization": f"Bearer {token}"})
     assert again.json()["data"]["created"] is False and "收藏过" in again.json()["data"]["message"]
 
@@ -66,11 +66,11 @@ def test_shortcut_inbox_with_device_token(client, auth, owner, monkeypatch):
         assert brain.job_counts() == {"fetch": {"queued": 1}}
 
     bad = client.post("/api/brain/inbox", json={"text": share}, headers={"Authorization": "Bearer rcl_wrong"})
-    assert bad.status_code == 401
+    assert bad.status_code == 401 and bad.json()["message"] == "设备令牌无效或已撤销"
     session_token = client.post("/api/brain/inbox", json={"text": share}, headers=auth(owner))
     assert session_token.status_code == 401  # a session token is not a device token
     no_link = client.post("/api/brain/inbox", json={"text": "没有链接"}, headers={"Authorization": f"Bearer {token}"})
-    assert no_link.status_code == 422
+    assert no_link.status_code == 422 and "链接" in no_link.json()["message"]
 
     device_id = created["data"]["id"]
     assert client.delete(f"/api/brain/devices/{device_id}", headers=auth(owner)).status_code == 200
@@ -144,3 +144,12 @@ def test_shortcut_inbox_accepts_the_owners_tailscale_login(client, owner, monkey
     assert api._tailnet_owner(Req("")) is None
     Peer.host = "203.0.113.9"  # not from the tailnet
     assert api._tailnet_owner(Req("me@example.com")) is None
+
+
+def test_shortcut_download_is_owner_only(client, auth, owner, monkeypatch, tmp_path):
+    monkeypatch.setenv("RECALL_DATA_ROOT", str(tmp_path))
+    assert client.get("/api/brain/shortcut", headers=auth(owner)).status_code == 404
+    (tmp_path / "存到 Recall.shortcut").write_bytes(b"signed")
+    r = client.get("/api/brain/shortcut", headers=auth(owner))
+    assert r.status_code == 200 and r.content == b"signed" and "attachment" in r.headers["content-disposition"]
+    assert client.get("/api/brain/shortcut", headers=auth("someone-else")).status_code == 403

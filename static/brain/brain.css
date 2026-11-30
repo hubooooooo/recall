@@ -21,6 +21,7 @@ body.brain { margin: 0; background: var(--bg); color: var(--text); font-family: 
   color: var(--text-inverse); font: inherit; font-size: 15px; cursor: pointer; white-space: nowrap; }
 .b-btn:hover { background: var(--accent-hover); }
 .b-btn[disabled] { opacity: .5; cursor: default; }
+a.b-btn { display: inline-flex; align-items: center; text-decoration: none; }
 .b-btn.quiet { background: var(--surface); color: var(--text); border: 1px solid var(--border); }
 .b-btn.small { height: 32px; padding: 0 12px; font-size: 13px; }
 .b-btn.danger { background: var(--surface); color: var(--error-text); border: 1px solid var(--border); }
