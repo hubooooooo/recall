@@ -145,7 +145,8 @@ def test_collectors_are_read_only():
         text = path.read_text(encoding="utf-8")
         for pattern in forbidden:
             assert not re.search(pattern, text), f"{path.name}: {pattern}"
-    assert sorted(base.collectors()) == [("bilibili", "favorites"), ("x", "own_posts"), ("youtube", "likes")]
+    assert sorted(base.collectors()) == [("bilibili", "favorites"), ("douyin", "favorites"), ("x", "own_posts"),
+                                         ("youtube", "likes")]
 
 
 def test_response_shapes_keep_no_values():
@@ -176,13 +177,15 @@ def test_ego_is_opt_out_and_scripts_close_their_space(monkeypatch):
 
     monkeypatch.setattr(ego, "binary", lambda: "/usr/local/bin/ego-browser")
     monkeypatch.delenv("RECALL_EGO_PLATFORMS", raising=False)  # the default, not the test suite's ""
-    assert ego.enabled_for("youtube") and ego.enabled_for("x") and not ego.enabled_for("bilibili")
+    assert ego.enabled_for("youtube") and ego.enabled_for("x") and ego.enabled_for("douyin")
+    assert not ego.enabled_for("bilibili")
     monkeypatch.setenv("RECALL_EGO_PLATFORMS", "")
     assert not ego.enabled_for("youtube")
     monkeypatch.setattr(ego, "binary", lambda: None)
     monkeypatch.setenv("RECALL_EGO_PLATFORMS", "youtube,x")
     assert not ego.enabled_for("x")  # ego lite not installed
-    for script in (ego._LIKES, ego._COOKIES, ego._X_TIMELINE, ego._YT_CAPTIONS):
+    for script in (ego._LIKES, ego._LIKES_ALL, ego._COOKIES, ego._X_TIMELINE, ego._YT_CAPTIONS, ego._DY_FAVS,
+                   ego._DY_AUDIO):
         assert "finish({ keep: [] })" in script and "click(" not in script and "fill(" not in script
 
 
@@ -198,3 +201,24 @@ def test_x_reposts_tab_and_posts_tab_together():
     with pytest.raises(base.CollectorError) as exc:
         x.from_payloads([], {}, since=NOW, owner="1")
     assert exc.value.kind == "schema_changed"
+
+
+def test_douyin_favourites_sync_and_import():
+    from app.brain.collectors import douyin
+
+    def fav(i, images=0):
+        return {"id": f"7{i:03d}", "desc": f"第一行标题{i}\n#话题", "created": 1790000000, "author": "作者",
+                "duration": 61000, "cover": "c", "images": images, "type": 0}
+    data = {"signedIn": True, "hasMore": True, "items": [fav(i) for i in range(5)] + [fav(9, images=3)]}
+    first = douyin.collect(data, {}, now=NOW)
+    assert first.items == [] and first.cursor["seen"][:2] == ["7000", "7001"]  # no favourite times: baseline
+    later = douyin.collect({**data, "items": [fav(100), fav(101)] + data["items"]}, {"cursor": first.cursor}, now=NOW)
+    assert [i.external_id for i in later.items] == ["7100", "7101"]
+    item = later.items[0]
+    assert (item.title, item.duration_s, item.media, item.url) == ("第一行标题100", 61.0, "video",
+                                                                     "https://www.douyin.com/video/7100")
+    batch = douyin.backfill_batch(data, {"depth": 2}, now=NOW)
+    assert [i.external_id for i in batch.items] == ["7002", "7003", "7004", "7009"] and not batch.done
+    assert batch.items[-1].media == "text" and batch.cursor == {"depth": 6}
+    assert batch.items[0].collected_at > batch.items[1].collected_at
+    assert douyin.backfill_batch({**data, "hasMore": False}, {"depth": 0}, now=NOW).done

@@ -301,3 +301,31 @@ def test_youtube_is_understood_from_the_captions_its_player_loads(env, monkeypat
     for vid in ("none", "gone"):
         with pytest.raises(jobs.Permanent):
             stages.fetch({"item_id": ids[vid], "lane": "realtime"})
+
+
+def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
+    from app.brain.collectors import ego
+
+    uid, _ = env
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: platform == "douyin")
+    item, _ = brain.upsert_item(platform="douyin", external_id="7001", canonical_url="https://www.douyin.com/video/7001")
+    brain.save_content(item["id"], raw_meta={"description": "这条抖音讲的是如何用 AI 做视频剪辑的一些经验"})
+    assert stages.fetch({"item_id": item["id"], "lane": "realtime"}) == "transcribe"
+
+    def fake_audio(video_id, dest):
+        open(dest, "wb").write(b"mp4")
+        return {"found": True, "saved": "audio", "desc": "AI 剪辑经验", "duration": 61000}
+    monkeypatch.setattr(ego, "douyin_audio", fake_audio)
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"wav")
+    monkeypatch.setattr(media, "to_wav", lambda src: wav)
+    monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "大家好今天讲剪辑"}], "zh"))
+    assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"
+    assert brain.get_content(item["id"])["transcript_source"] == "asr"
+    assert (brain.get_item(item["id"])["title"], brain.get_item(item["id"])["duration_s"]) == ("AI 剪辑经验", 61.0)
+
+    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": True, "saved": None, "desc": ""})
+    assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"  # no audio: the text
+    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": False})
+    with pytest.raises(jobs.Permanent):
+        stages.transcribe({"item_id": item["id"], "lane": "realtime"})

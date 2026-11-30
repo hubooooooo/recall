@@ -73,7 +73,7 @@ def register(collector: Collector) -> Collector:
 
 
 def collectors() -> dict[tuple[str, str], Collector]:
-    from app.brain.collectors import bilibili, x, youtube  # noqa: F401  (importing registers them)
+    from app.brain.collectors import bilibili, douyin, x, youtube  # noqa: F401  (importing registers them)
     return dict(_REGISTRY)
 
 

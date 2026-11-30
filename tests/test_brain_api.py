@@ -212,7 +212,7 @@ def test_sources_and_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
         bili = next(s for s in brain_sync.list_sources() if s["platform"] == "bilibili")
         brain_sync.update_source(bili["id"], config={"folders": {"11": {"title": "默认收藏夹", "enabled": True}}})
     listed = client.get("/api/brain/sources", headers=h).json()["data"]["sources"]
-    assert {s["platform"] for s in listed} == {"bilibili", "youtube", "x"}
+    assert {s["platform"] for s in listed} == {"bilibili", "youtube", "x", "douyin"}
     view = next(s for s in listed if s["platform"] == "bilibili")
     assert view["name"] == "B 站收藏夹" and view["login_command"].endswith("recall_login.py bilibili")
     assert "cursor" not in view

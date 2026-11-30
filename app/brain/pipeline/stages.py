@@ -112,6 +112,12 @@ def fetch(job: dict):
         return _fetch_article(item)
     if item["platform"] == "youtube" and ego.enabled_for("youtube"):
         return _fetch_youtube_page(item)
+    if item["platform"] == "douyin" and ego.enabled_for("douyin"):
+        synced = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
+        if synced.get("prefetched_text"):  # an image post: its text is what there is
+            brain.save_content(item["id"], body_text=synced["prefetched_text"], transcript_source="none")
+            return "understand"
+        return "transcribe"  # the video page gives metadata and audio together (ego lite)
     synced = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
     if synced.get("prefetched_text"):  # a text post read by a collector (e.g. X): nothing to download
         brain.save_content(item["id"], body_text=synced["prefetched_text"], transcript_source="none")
@@ -163,12 +169,55 @@ def _page_audio(item: dict):
     except page_media.PageMediaError as exc:
         raise (Permanent(str(exc)) if exc.needs_login else media.MediaError(str(exc))) from None
 
+def _douyin_audio(item: dict):
+    """Audio of a Douyin video through the owner's ego lite (design §13.5); None if none."""
+    import uuid
+
+    from app.brain import config
+
+    dest = config.tmp_dir() / f"douyin_{uuid.uuid4().hex}.mp4"
+    try:
+        got = ego.douyin_audio(item["external_id"], str(dest))
+    except ego.EgoError as exc:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(f"ego lite：{exc}") from None  # retried with backoff
+    if not got.get("found"):
+        dest.unlink(missing_ok=True)
+        raise Permanent("抖音视频页没有给出这条内容（可能已删除或设为私密）")
+    fields = {}
+    if got.get("desc") and not item.get("title"):
+        fields["title"] = got["desc"].split("\n")[0][:80]
+    if got.get("duration") and not item.get("duration_s"):
+        fields["duration_s"] = float(got["duration"]) / 1000
+    if fields:
+        brain.update_item(item["id"], **fields)
+    known = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
+    if len(got.get("desc") or "") > len(known):  # keep the fuller text
+        _merge_meta(item["id"], {"description": got["desc"][:5000]})
+    if not got.get("saved") or not dest.exists():
+        dest.unlink(missing_ok=True)
+        return None
+    return media.to_wav(dest)
+
+
+def _understand_text_instead(item: dict, why: str):
+    text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
+    if len(text.strip()) >= 20:
+        brain.save_content(item["id"], body_text=text, transcript_source="none")
+        return "understand"
+    raise Permanent(f"{why}，文字也太短")
+
+
 @handler("transcribe")
 def transcribe(job: dict):
     item = _item(job)
     wav = None
     try:
-        if item["platform"] in PAGE_AUDIO:
+        if item["platform"] == "douyin" and ego.enabled_for("douyin"):
+            wav = _douyin_audio(item)
+            if wav is None:
+                return _understand_text_instead(item, "抖音没有给出这个视频的音频")
+        elif item["platform"] in PAGE_AUDIO:
             wav = media.to_wav(_page_audio(item))
         else:
             with browser.cookies_file(item["platform"]) as cookies:
@@ -189,7 +238,7 @@ def transcribe(job: dict):
         raise Permanent("转写结果为空（可能是纯音乐或没有人声）")
     brain.save_content(item["id"], transcript=segments, transcript_source="asr")
     fields = {"lang": lang} if lang else {}
-    if not item.get("duration_s"):
+    if not (brain.get_item(item["id"]) or {}).get("duration_s"):  # re-read: the audio step may have set it
         fields["duration_s"] = segments[-1]["end"]
     if fields:
         brain.update_item(item["id"], **fields)

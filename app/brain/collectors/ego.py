@@ -21,7 +21,12 @@ CC does), and the captions the player then loads are read from the network log. 
 caption URLs in the page only answer the player itself, so Recall never requests them
 on its own and never runs YouTube's checks.
 
-Choose platforms with RECALL_EGO_PLATFORMS (default "youtube,x"; "" turns it off).
+Douyin (phase 4) is read the same way: the favourites tab of the owner's own profile,
+whose list requests carry Douyin's own signatures; Recall only reaches the end of the
+list so the page loads its next part, and reads what it loaded. A video's audio comes
+from the address the video page itself loads, downloaded inside that page.
+
+Choose platforms with RECALL_EGO_PLATFORMS (default "youtube,x,douyin"; "" turns it off).
 """
 from __future__ import annotations
 
@@ -46,7 +51,7 @@ def binary() -> str | None:
 
 
 def enabled_for(platform: str) -> bool:
-    platforms = {p.strip() for p in os.getenv("RECALL_EGO_PLATFORMS", "youtube,x").split(",") if p.strip()}
+    platforms = {p.strip() for p in os.getenv("RECALL_EGO_PLATFORMS", "youtube,x,douyin").split(",") if p.strip()}
     return platform in platforms and binary() is not None
 
 
@@ -370,7 +375,124 @@ def youtube_captions(video_id: str) -> dict:
     return run(script, timeout=150)
 
 
-COOKIE_URLS = {"x": ["https://x.com", "https://twitter.com"], "youtube": ["https://www.youtube.com", "https://youtube.com", "https://accounts.google.com",
+# Douyin favourites: the page's own list responses (they carry Douyin's signatures, which
+# Recall never computes), reaching the end of the list slowly so the page loads more.
+_DY_FAVS = """
+const task = await taskSpace("Recall 读取抖音收藏");
+try {
+  const page = task.page("p1");
+  await page.cdp("Network.enable", {});
+  const { cookies } = await page.cdp("Network.getCookies", { urls: ["https://www.douyin.com"] });
+  if (!cookies.some((c) => c.name === "sessionid" || c.name === "sessionid_ss")) { await save({ signedIn: false }); }
+  else {
+    await page.goto("https://www.douyin.com/user/self?showTab=favorite_collection", { timeout: 45000 });
+    const known = new Set(__KNOWN__);
+    const want = __WANT__;           // stop once this many favourites were read
+    const items = [];
+    let hasMore = true, limited = false;
+    const pending = new Map();
+    const toItem = (a) => {
+      const audio = (a.video?.bit_rate_audio || [])[0]?.audio_meta;
+      return { id: a.aweme_id, desc: a.desc || "", created: a.create_time || 0, author: a.author?.nickname || "",
+               duration: a.video?.duration || 0, cover: a.video?.cover?.url_list?.[0] || "",
+               images: (a.images || []).length, type: a.aweme_type, audio: !!audio };
+    };
+    const collect = async () => {
+      for (const e of await page.events()) {
+        if (e.method === "Network.responseReceived" && e.params.response.url.includes("/aweme/v1/web/aweme/listcollection/")) {
+          if (e.params.response.status === 429) limited = true; else pending.set(e.params.requestId, 0);
+        }
+      }
+      let added = 0;
+      for (const [id, tries] of [...pending]) {
+        try {
+          const body = JSON.parse((await page.cdp("Network.getResponseBody", { requestId: id })).body);
+          pending.delete(id);
+          for (const a of body.aweme_list || []) { items.push(toItem(a)); added++; }
+          hasMore = !!body.has_more;
+        } catch (err) { if (tries >= 8) pending.delete(id); else pending.set(id, tries + 1); }
+      }
+      return added;
+    };
+    for (let wait = 0; wait < 12 && !items.length; wait++) { await page.waitForTimeout(1000); await collect(); }
+    let idle = 0;
+    const view = await page.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+    while (items.length && hasMore && !limited && items.length < want && !items.some((i) => known.has(i.id)) && idle < 3) {
+      // The list scrolls inside its own container: reach its end (and the window's), like a person would.
+      await page.evaluate(() => {
+        for (const el of document.querySelectorAll("*")) {
+          if (el.scrollHeight > el.clientHeight + 200 && /(auto|scroll)/.test(getComputedStyle(el).overflowY)) el.scrollTop = el.scrollHeight;
+        }
+        window.scrollTo(0, document.scrollingElement.scrollHeight);
+      });
+      await page.mouse.move(Math.floor(view.w / 2), Math.floor(view.h * 0.7));
+      await page.mouse.wheel(0, 1500, { label: "scroll favourites" });
+      let added = 0;
+      for (let wait = 0; wait < 8 && !added; wait++) {
+        await page.waitForTimeout(1500 + Math.floor(Math.random() * 2500));
+        added = await collect();
+      }
+      idle = added ? 0 : idle + 1;
+    }
+    await save({ signedIn: true, items, hasMore, rateLimited: limited });
+  }
+} finally {
+  await task.finish({ keep: [] });
+}
+"""
+
+# One video's audio: the address the video page itself loads, downloaded inside the page.
+_DY_AUDIO = """
+const task = await taskSpace("Recall 读取抖音音频");
+try {
+  const page = task.page("p1");
+  await page.cdp("Network.enable", {});
+  await page.cdp("Page.addScriptToEvaluateOnNewDocument", {
+    source: "document.addEventListener('play', (e) => { try { e.target.muted = true; } catch (x) {} }, true);" });
+  await page.goto("https://www.douyin.com/video/" + __VIDEO__, { timeout: 45000 });
+  let detail = null;
+  for (let wait = 0; wait < 15 && !detail; wait++) {
+    await page.waitForTimeout(1000);
+    for (const e of await page.events()) {
+      if (e.method !== "Network.responseReceived" || !e.params.response.url.includes("/aweme/v1/web/aweme/detail/")) continue;
+      for (let tries = 0; tries < 6 && !detail; tries++) {
+        try { detail = JSON.parse((await page.cdp("Network.getResponseBody", { requestId: e.params.requestId })).body).aweme_detail; }
+        catch (err) { await page.waitForTimeout(500); }
+      }
+    }
+  }
+  await page.evaluate(() => { for (const m of document.querySelectorAll("video, audio")) { try { m.pause(); } catch (e) {} } });
+  if (!detail) { await save({ found: false }); }
+  else {
+    const meta = (detail.video?.bit_rate_audio || [])[0]?.audio_meta || {};
+    const urls = [meta.url_list?.main_url, meta.url_list?.backup_url, meta.url_list?.fallback_url,
+                  ...(detail.video?.play_addr?.url_list || [])].filter(Boolean);
+    let saved = null;
+    for (const url of urls) {
+      try {
+        const r = await page.fetch(url, { saveAs: __DEST__, timeout: 120000 });
+        if (r.ok) { saved = url.includes("/play/") || !meta.url_list ? "video" : "audio"; break; }
+      } catch (err) { /* try the next address */ }
+    }
+    await save({ found: true, saved, desc: detail.desc || "", duration: detail.video?.duration || 0 });
+  }
+} finally {
+  await task.finish({ keep: [] });
+}
+"""
+
+
+def douyin_favorites(known: list[str], want: int) -> dict:
+    """Favourites from the top of the list until a known id, `want` items, or the end."""
+    script = _DY_FAVS.replace("__KNOWN__", json.dumps(known[:200])).replace("__WANT__", str(int(want)))
+    return run(script, timeout=max(240, want // 10 * 12))
+
+
+def douyin_audio(video_id: str, dest: str) -> dict:
+    return run(_DY_AUDIO.replace("__VIDEO__", json.dumps(video_id)).replace("__DEST__", json.dumps(dest)), timeout=240)
+
+
+COOKIE_URLS = {"douyin": ["https://www.douyin.com"], "x": ["https://x.com", "https://twitter.com"], "youtube": ["https://www.youtube.com", "https://youtube.com", "https://accounts.google.com",
                            "https://www.google.com"]}
 
 
