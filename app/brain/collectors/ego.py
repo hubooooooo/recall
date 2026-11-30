@@ -125,7 +125,7 @@ const ytItem = (i) => {
 
 # One task space per run, always closed again; the page's own data, no clicks.
 _LIKES = _YT_ITEM + """
-const task = await taskSpace("Recall 同步 YouTube 点赞");
+const task = await taskSpace("Recall 同步 YouTube 点赞 " + Date.now());
 try {
   const page = task.page("p1");
   await page.goto("https://www.youtube.com/playlist?list=LL", { timeout: 45000 });
@@ -151,7 +151,7 @@ try {
 # The whole likes list for the import: the first part comes with the page, the rest is what
 # the page itself loads while reaching the end of the list (read from the network log).
 _LIKES_ALL = _YT_ITEM + """
-const task = await taskSpace("Recall 导入 YouTube 点赞");
+const task = await taskSpace("Recall 导入 YouTube 点赞 " + Date.now());
 try {
   const page = task.page("p1");
   await page.cdp("Network.enable", {});
@@ -201,7 +201,7 @@ try {
 """
 
 _COOKIES = """
-const task = await taskSpace("Recall 读取登录状态");
+const task = await taskSpace("Recall 读取登录状态 " + Date.now());
 try {
   const page = task.page("p1");
   await page.goto(__HOME__, { timeout: 30000 });
@@ -213,7 +213,7 @@ try {
 """
 
 _X_TIMELINE = """
-const task = await taskSpace("Recall 同步 X 发帖");
+const task = await taskSpace("Recall 同步 X 发帖 " + Date.now());
 try {
   const page = task.page("p1");
   await page.cdp("Network.enable", {});
@@ -311,7 +311,7 @@ def x_timeline(floor_iso: str, pattern: str, screens: int = 10, tabs: tuple[str,
 
 
 _YT_CAPTIONS = """
-const task = await taskSpace("Recall 读取 YouTube 字幕");
+const task = await taskSpace("Recall 读取 YouTube 字幕 " + Date.now());
 try {
   const page = task.page("p1");
   await page.cdp("Network.enable", {});
@@ -384,7 +384,7 @@ def youtube_captions(video_id: str) -> dict:
 # Douyin favourites: the page's own list responses (they carry Douyin's signatures, which
 # Recall never computes), reaching the end of the list slowly so the page loads more.
 _DY_FAVS = """
-const task = await taskSpace("Recall 读取抖音收藏");
+const task = await taskSpace("Recall 读取抖音收藏 " + Date.now());
 try {
   const page = task.page("p1");
   await page.cdp("Network.enable", {});
@@ -449,7 +449,7 @@ try {
 
 # One video's audio: the address the video page itself loads, downloaded inside the page.
 _DY_AUDIO = """
-const task = await taskSpace("Recall 读取抖音音频");
+const task = await taskSpace("Recall 读取抖音音频 " + Date.now());
 try {
   const page = task.page("p1");
   await page.cdp("Network.enable", {});

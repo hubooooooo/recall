@@ -94,6 +94,8 @@ def import_batch(job: dict):
     new = ingest_coarse(result.items)
     imported = int(source.get("imported") or 0) + new
     fields = {"import_cursor": result.cursor, "imported": imported}
+    if (source.get("last_error") or "").startswith("导入暂停"):
+        fields["last_error"] = ""  # this batch worked
     if result.config is not None:
         fields["config"] = result.config
     if result.done:
