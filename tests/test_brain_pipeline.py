@@ -269,3 +269,35 @@ def test_ffmpeg_reports_a_missing_sound_track(monkeypatch, tmp_path):
     with pytest.raises(media.MediaError) as exc:
         media.to_wav(src)
     assert exc.value.no_audio and not src.exists()
+
+
+def test_youtube_is_understood_from_the_captions_its_player_loads(env, monkeypatch):
+    from app.brain.collectors import ego
+
+    uid, _ = env
+    json3 = json.dumps({"events": [{"tStartMs": 3500, "dDurationMs": 2000, "segs": [{"utf8": "今天讲大模型的训练流程，" * 3}]},
+                                   {"tStartMs": 6000, "dDurationMs": 2000, "segs": [{"utf8": "先预训练再微调，最后做对齐。" * 2}]}]})
+    pages = {"cap": {"status": "OK", "title": "大模型训练", "author": "频道", "seconds": 600, "description": "简介",
+                     "published": "2026-11-22", "thumb": "https://i.ytimg.com/a.jpg", "tracks": 2,
+                     "chosen": {"lang": "zh-Hans", "kind": "manual"}, "body": json3},
+             "desc": {"status": "OK", "title": "没有字幕", "seconds": 60, "description": "这是一段足够长的视频简介，" * 5,
+                      "tracks": 0, "chosen": None, "body": ""},
+             "none": {"status": "OK", "title": "x", "description": "短", "tracks": 0, "chosen": None, "body": ""},
+             "gone": {"status": "ERROR", "reason": "视频已删除"}}
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: platform == "youtube")
+    monkeypatch.setattr(ego, "youtube_captions", lambda vid: pages[vid])
+    ids = {}
+    for vid in pages:
+        item, _ = brain.upsert_item(platform="youtube", external_id=vid, canonical_url=f"https://www.youtube.com/watch?v={vid}")
+        ids[vid] = item["id"]
+    assert stages.fetch({"item_id": ids["cap"], "lane": "realtime"}) == "understand"
+    content = brain.get_content(ids["cap"])
+    assert content["transcript_source"] == "platform_subtitle" and content["transcript"][0]["start"] == 3.5
+    item = brain.get_item(ids["cap"])
+    assert (item["title"], item["author"], item["duration_s"], item["lang"]) == ("大模型训练", "频道", 600.0, "zh")
+    assert item["published_at"].year == 2026 and content["raw_meta"]["caption_track"]["lang"] == "zh-Hans"
+    assert stages.fetch({"item_id": ids["desc"], "lane": "realtime"}) == "understand"
+    assert brain.get_content(ids["desc"])["body_text"].startswith("这是一段")
+    for vid in ("none", "gone"):
+        with pytest.raises(jobs.Permanent):
+            stages.fetch({"item_id": ids[vid], "lane": "realtime"})

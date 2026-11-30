@@ -15,6 +15,12 @@ X works the same way: the owner's own profile page, scrolled slowly, with the
 timeline responses the page itself loads read back through the browser's network
 log (no request of our own, no click, no typing).
 
+YouTube videos are understood from their captions: the watch page is opened muted and
+paused, the page's own player is asked to show the best caption track (what pressing
+CC does), and the captions the player then loads are read from the network log. The
+caption URLs in the page only answer the player itself, so Recall never requests them
+on its own and never runs YouTube's checks.
+
 Choose platforms with RECALL_EGO_PLATFORMS (default "youtube,x"; "" turns it off).
 """
 from __future__ import annotations
@@ -210,6 +216,77 @@ def x_timeline(floor_iso: str, pattern: str, screens: int = 10) -> dict:
     script = (_X_TIMELINE.replace("__FLOOR__", json.dumps(floor_iso)).replace("__PATTERN__", json.dumps(pattern))
               .replace("__SCREENS__", str(int(screens))))
     return run(script, timeout=240)
+
+
+_YT_CAPTIONS = """
+const task = await taskSpace("Recall 读取 YouTube 字幕");
+try {
+  const page = task.page("p1");
+  await page.cdp("Network.enable", {});
+  // Never make a sound on the owner's Mac: mute any media the moment it starts.
+  await page.cdp("Page.addScriptToEvaluateOnNewDocument", {
+    source: "document.addEventListener('play', (e) => { try { e.target.muted = true; } catch (x) {} }, true);" });
+  await page.goto("https://www.youtube.com/watch?v=" + __VIDEO__, { timeout: 45000 });
+  await page.waitForFunction(() => !!window.ytInitialPlayerResponse && !!document.getElementById("movie_player")?.setOption,
+                             undefined, { timeout: 25000 });
+  const meta = await page.evaluate((prefs) => {
+    const player = document.getElementById("movie_player");
+    try { player.mute(); player.pauseVideo(); } catch (e) { /* not ready: muted below */ }
+    const p = window.ytInitialPlayerResponse || {};
+    const d = p.videoDetails || {};
+    const micro = p.microformat?.playerMicroformatRenderer || {};
+    const tracks = (p.captions?.playerCaptionsTracklistRenderer?.captionTracks || [])
+      .map((t) => ({ lang: t.languageCode, kind: t.kind || "manual" }));
+    const spoken = (tracks.find((t) => t.kind === "asr") || {}).lang || "";
+    const rank = (t) => {
+      const pref = prefs.indexOf(t.lang);
+      if (t.kind !== "asr" && pref >= 0) return pref;                       // manual Chinese first
+      if (t.kind !== "asr" && spoken && t.lang.split("-")[0] === spoken.split("-")[0]) return 50;
+      if (t.kind === "asr") return 60;                                     // automatic, spoken language
+      if (t.lang.startsWith("en")) return 70;
+      return 90;
+    };
+    const chosen = tracks.slice().sort((a, b) => rank(a) - rank(b))[0] || null;
+    return { status: p.playabilityStatus?.status || "", reason: p.playabilityStatus?.reason || "",
+             title: d.title || "", author: d.author || "", seconds: Number(d.lengthSeconds || 0),
+             description: d.shortDescription || "", published: micro.publishDate || micro.uploadDate || "",
+             thumb: (d.thumbnail?.thumbnails || []).slice(-1)[0]?.url || "", tracks: tracks.length, chosen };
+  }, __PREFS__);
+  let body = "";
+  if (meta.chosen) {
+    await page.events();
+    await page.evaluate((track) => {
+      const player = document.getElementById("movie_player");
+      try { player.mute(); player.pauseVideo(); } catch (e) {}
+      player.loadModule?.("captions");
+      player.setOption("captions", "track", track.kind === "asr" ? { languageCode: track.lang, kind: "asr" }
+                                                                 : { languageCode: track.lang });
+    }, meta.chosen);
+    for (let i = 0; i < 12 && !body; i++) {
+      await page.waitForTimeout(1000);
+      for (const e of await page.events()) {
+        if (e.method !== "Network.responseReceived" || !e.params.response.url.includes("/api/timedtext")) continue;
+        for (let tries = 0; tries < 6 && !body; tries++) {
+          try { body = (await page.cdp("Network.getResponseBody", { requestId: e.params.requestId })).body || ""; }
+          catch (err) { await page.waitForTimeout(500); }
+        }
+      }
+    }
+    await page.evaluate(() => { try { document.getElementById("movie_player").pauseVideo(); } catch (e) {} });
+  }
+  await save({ ...meta, body });
+} finally {
+  await task.finish({ keep: [] });
+}
+"""
+
+CAPTION_PREFS = ["zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "zh-HK"]
+
+
+def youtube_captions(video_id: str) -> dict:
+    """Metadata of one video and the captions its player loads (json3 text, or "")."""
+    script = _YT_CAPTIONS.replace("__VIDEO__", json.dumps(video_id)).replace("__PREFS__", json.dumps(CAPTION_PREFS))
+    return run(script, timeout=150)
 
 
 COOKIE_URLS = {"x": ["https://x.com", "https://twitter.com"], "youtube": ["https://www.youtube.com", "https://youtube.com", "https://accounts.google.com",

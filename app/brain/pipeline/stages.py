@@ -10,7 +10,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from app.brain import knowledge, llm
-from app.brain.collectors import browser
+from app.brain.collectors import browser, ego
 from app.brain.jobs import Deferred, Permanent, handler
 from app.brain.pipeline import chunk, media
 from app.brain.schemas import Insight, LinkResult
@@ -67,11 +67,51 @@ def _fetch_article(item: dict) -> str:
     return "understand"
 
 
+def _fetch_youtube_page(item: dict):
+    """YouTube through the owner's ego lite: metadata and the captions the page's player loads
+    (design §13.4). Without captions the description is understood; YouTube's own checks are
+    never run by Recall."""
+    from datetime import datetime, timezone
+
+    try:
+        page = ego.youtube_captions(item["external_id"])
+    except ego.EgoError as exc:
+        raise RuntimeError(f"ego lite：{exc}") from None  # retried with backoff
+    if page.get("status") not in ("", "OK"):
+        raise Permanent(f"YouTube 不让播放这个视频：{page.get('reason') or page.get('status')}")
+    fields = {k: v for k, v in dict(title=(page.get("title") or "")[:500], author=(page.get("author") or "")[:256],
+                                     duration_s=float(page["seconds"]) if page.get("seconds") else None,
+                                     cover_url=page.get("thumb") or "").items() if v}
+    if page.get("published"):
+        try:
+            fields["published_at"] = datetime.fromisoformat(page["published"][:10]).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    if fields:
+        brain.update_item(item["id"], **fields)
+    chosen = page.get("chosen") or {}
+    _merge_meta(item["id"], {"description": (page.get("description") or "")[:5000], "extractor": "ego_youtube",
+                             "caption_track": chosen})
+    segments = media.parse_subtitle(page["body"], "json3") if page.get("body") else []
+    if sum(len(s["text"]) for s in segments) >= 50:
+        source = "platform_auto_subtitle" if chosen.get("kind") == "asr" else "platform_subtitle"
+        brain.save_content(item["id"], transcript=segments, transcript_source=source)
+        if chosen.get("lang"):
+            brain.update_item(item["id"], lang=chosen["lang"].split("-")[0])
+        return "understand"
+    if len((page.get("description") or "").strip()) >= 50:
+        brain.save_content(item["id"], body_text=page["description"], transcript_source="none")
+        return "understand"
+    raise Permanent("这个 YouTube 视频没有字幕，简介也太短，暂时没法理解")
+
+
 @handler("fetch")
 def fetch(job: dict):
     item = _item(job)
     if item["platform"] == "web":
         return _fetch_article(item)
+    if item["platform"] == "youtube" and ego.enabled_for("youtube"):
+        return _fetch_youtube_page(item)
     synced = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
     if synced.get("prefetched_text"):  # a text post read by a collector (e.g. X): nothing to download
         brain.save_content(item["id"], body_text=synced["prefetched_text"], transcript_source="none")

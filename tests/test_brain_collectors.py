@@ -175,13 +175,14 @@ def test_ego_is_opt_out_and_scripts_close_their_space(monkeypatch):
     from app.brain.collectors import ego
 
     monkeypatch.setattr(ego, "binary", lambda: "/usr/local/bin/ego-browser")
+    monkeypatch.delenv("RECALL_EGO_PLATFORMS", raising=False)  # the default, not the test suite's ""
     assert ego.enabled_for("youtube") and ego.enabled_for("x") and not ego.enabled_for("bilibili")
     monkeypatch.setenv("RECALL_EGO_PLATFORMS", "")
     assert not ego.enabled_for("youtube")
     monkeypatch.setattr(ego, "binary", lambda: None)
     monkeypatch.setenv("RECALL_EGO_PLATFORMS", "youtube,x")
     assert not ego.enabled_for("x")  # ego lite not installed
-    for script in (ego._LIKES, ego._COOKIES, ego._X_TIMELINE):
+    for script in (ego._LIKES, ego._COOKIES, ego._X_TIMELINE, ego._YT_CAPTIONS):
         assert "finish({ keep: [] })" in script and "click(" not in script and "fill(" not in script
 
 
