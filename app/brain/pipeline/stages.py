@@ -106,13 +106,29 @@ def fetch(job: dict):
 
 # ------------------------------------------------------------------ transcribe
 
+# Platforms whose audio comes through the collection browser's own player requests
+# (Bilibili's CDN refuses tool downloads even with the owner's login, 2026-11-29).
+PAGE_AUDIO = {"bilibili"}
+
+
+def _page_audio(item: dict):
+    from app.brain.collectors import page_media
+
+    try:
+        return page_media.bilibili_audio(item["canonical_url"])
+    except page_media.PageMediaError as exc:
+        raise (Permanent(str(exc)) if exc.needs_login else media.MediaError(str(exc))) from None
+
 @handler("transcribe")
 def transcribe(job: dict):
     item = _item(job)
     wav = None
     try:
-        with browser.cookies_file(item["platform"]) as cookies:
-            wav = media.download_audio_wav(item["canonical_url"], cookies=cookies)
+        if item["platform"] in PAGE_AUDIO:
+            wav = media.to_wav(_page_audio(item))
+        else:
+            with browser.cookies_file(item["platform"]) as cookies:
+                wav = media.download_audio_wav(item["canonical_url"], cookies=cookies)
         segments, lang = media.transcribe_wav(wav)
     except media.MediaError as exc:
         raise _media_error(exc) from None

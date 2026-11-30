@@ -173,16 +173,22 @@ def download_audio_wav(url: str, *, cookies: Optional[str] = None) -> Path:
     sources = [p for p in base.parent.glob(base.name + ".*") if p.suffix not in (".wav", ".part")]
     if not sources:
         raise MediaError("音频下载后找不到文件")
-    wav = base.with_suffix(".wav")
+    for extra in sources[1:]:
+        extra.unlink(missing_ok=True)
+    return to_wav(sources[0])
+
+
+def to_wav(src: Path) -> Path:
+    """Convert any audio/video file to 16 kHz mono WAV for whisper.cpp; deletes the source."""
+    wav = src.with_suffix(".wav")
     try:
-        subprocess.run([config.bin_path("ffmpeg"), "-y", "-loglevel", "error", "-i", str(sources[0]),
+        subprocess.run([config.bin_path("ffmpeg"), "-y", "-loglevel", "error", "-i", str(src),
                         "-ar", "16000", "-ac", "1", str(wav)], check=True, capture_output=True, timeout=1800)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
         wav.unlink(missing_ok=True)
         raise MediaError(f"ffmpeg 转码失败：{type(exc).__name__}") from None
     finally:
-        for src in sources:
-            src.unlink(missing_ok=True)
+        src.unlink(missing_ok=True)
     return wav
 
 
