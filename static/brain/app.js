@@ -113,9 +113,22 @@ function itemCard(item) {
       h("div", { class: "b-meta" },
         h("span", { class: "b-chip" }, PLATFORM[item.platform] || item.platform),
         stageChip(item),
+        item.outdated_status ? h("span", { class: "b-chip warn", title: item.outdated_reason || "" }, "可能已过时") : null,
         (item.topics || []).map((t) => h("span", { class: "b-chip topic" }, t.name)),
         h("span", {}, when(item.collected_at))),
       item.summary_zh ? h("p", { class: "b-summary" }, item.summary_zh) : null));
+}
+
+function topicChip(t) {
+  return h("a", { class: "b-chip topic", href: `#/topic/${t.id}` }, t.name);
+}
+
+function outdatedBanner(item, newer, onValid) {
+  if (!item.outdated_status) return null;
+  return h("div", { class: "b-block b-note" },
+    h("strong", {}, "这条可能已过时："), item.outdated_reason || "有更新的内容",
+    newer ? [" 更新的内容见 ", h("a", { href: `#/item/${newer.id}` }, `《${newer.title}》`), "。"] : null,
+    onValid ? h("div", { style: "margin-top:8px" }, h("button", { class: "b-btn quiet small", onclick: onValid }, "仍然有效")) : null);
 }
 
 function linkRow(link) {
@@ -142,7 +155,9 @@ async function home() {
     } catch (err) { toast(err.message); }
   } }, linkInput, h("button", { class: "b-btn quiet", type: "submit" }, "添加"));
 
-  const [status, list, links] = await Promise.all([api("/status"), api("/items?limit=20"), api("/links/recent?limit=8")]);
+  const [status, list, links, map] = await Promise.all([api("/status"), api("/items?limit=20"),
+    api("/links/recent?limit=8"), api("/map")]);
+  const hot = map.hot || [];
   const stages = status.stages || {};
   const busy = Object.entries(stages).filter(([k]) => !["done", "failed"].includes(k)).reduce((n, [, v]) => n + v, 0);
   const usage = status.usage_today || {};
@@ -166,6 +181,9 @@ async function home() {
   render(
     askBox((q) => { location.hash = `#/ask?q=${encodeURIComponent(q)}`; }),
     add, stats,
+    hot.length ? [h("div", { class: "b-section" }, h("h2", {}, "本周热门主题"), h("a", { class: "b-muted", href: "#/map" }, "知识地图 →")),
+      h("div", { class: "b-meta b-hot" }, hot.map((t) => h("a", { class: "b-chip topic", href: `#/topic/${t.id}` },
+        `${t.name} +${t.new_7d}`)))] : [],
     links.length ? [h("div", { class: "b-section" }, h("h2", {}, "新发现的关联")), links.map(linkRow)] : [],
     h("div", { class: "b-section" }, h("h2", {}, "最近收录"), busy ? h("span", { class: "b-muted" }, "处理中的内容会自动刷新") : null),
     listEl, more);
@@ -175,7 +193,7 @@ async function home() {
 async function itemView(id) {
   setNav("");
   const data = await api(`/items/${id}`);
-  const { item, insight, topics, links } = data;
+  const { item, insight, topics, links, concepts = [] } = data;
   const header = h("div", {},
     h("div", { class: "b-meta" }, h("span", { class: "b-chip" }, PLATFORM[item.platform] || item.platform), stageChip(item),
       item.author ? h("span", {}, item.author) : null, item.duration_s ? h("span", {}, clock(item.duration_s)) : null,
@@ -191,19 +209,25 @@ async function itemView(id) {
         if (!confirm("从第二大脑删除这条内容？摘要、转写和关联都会一起删除，不能恢复。")) return;
         await api(`/items/${id}?confirm=true`, { method: "DELETE" }); toast("已删除"); location.hash = "#/";
       } }, "删除")),
-    item.stage === "failed" && item.error ? h("div", { class: "b-block b-note" }, item.error) : null);
+    item.stage === "failed" && item.error ? h("div", { class: "b-block b-note" }, item.error) : null,
+    outdatedBanner(item, data.superseded_by, async () => {
+      await api(`/items/${id}/still-valid`, { method: "POST" }); toast("已取消过时标记"); itemView(id);
+    }));
 
   const blocks = [];
   if (insight) {
-    if (insight.recall_note_zh) blocks.push(h("div", { class: "b-block b-note" }, insight.recall_note_zh));
+    if (insight.recall_note_zh) blocks.push(h("div", { class: "b-block b-recall" }, h("h3", {}, "你已经知道的"), insight.recall_note_zh));
     blocks.push(h("div", { class: "b-block" }, h("h3", {}, "摘要"), insight.summary_zh,
-      topics.length ? h("div", { class: "b-meta", style: "margin-top:10px" }, topics.map((t) => h("span", { class: "b-chip topic" }, t.name))) : null,
+      topics.length ? h("div", { class: "b-meta", style: "margin-top:10px" }, topics.map(topicChip)) : null,
       insight.timeliness === "time_sensitive" ? h("div", { class: "b-meta", style: "margin-top:8px" },
         h("span", { class: "b-chip warn" }, "有时效性"), insight.review_after ? `建议 ${new Date(insight.review_after).toLocaleDateString("zh-CN")} 复查` : "") : null));
     if (insight.points?.length) blocks.push(h("div", { class: "b-block" }, h("h3", {}, "关键观点"), h("ul", {}, insight.points.map((p) => h("li", {}, p)))));
     if (insight.quotes?.length) blocks.push(h("div", { class: "b-block" }, h("h3", {}, "金句"), insight.quotes.map((q) => h("p", { class: "b-quote" }, q))));
     if (insight.actions?.length) blocks.push(h("div", { class: "b-block" }, h("h3", {}, "可以去做"), h("ul", {}, insight.actions.map((a) => h("li", {}, a)))));
-    if (insight.concepts?.length) blocks.push(h("div", { class: "b-block" }, h("h3", {}, "概念"), h("div", { class: "b-meta" }, insight.concepts.map((c) => h("span", { class: "b-chip" }, c)))));
+    const names = concepts.length ? concepts : (insight.concepts || []).map((name) => ({ name }));
+    if (names.length) blocks.push(h("div", { class: "b-block" }, h("h3", {}, "概念"), h("div", { class: "b-meta" },
+      names.map((c) => h("span", { class: "b-chip", title: c.item_count > 1 ? `你收藏的 ${c.item_count} 条内容讲到它` : "" },
+        c.item_count > 1 ? `${c.name} · ${c.item_count}` : c.name)))));
   } else if (item.stage !== "failed") {
     blocks.push(h("div", { class: "b-block" }, `正在处理（${STAGE[item.stage] || item.stage}），完成后这里会出现摘要和关联。`));
     schedule(() => itemView(id), 6000);
@@ -298,6 +322,7 @@ function showAnswer(answer, target) {
       h("a", { href: `#/item/${c.item_id}` }, `《${c.title}》`), " ",
       h("span", { class: "b-muted" }, `${PLATFORM[c.platform] || c.platform}${c.kind === "summary" ? " · AI 摘要" : ""}`),
       c.clock ? [" ", h("a", { class: "b-time", href: c.url, target: "_blank", rel: "noopener noreferrer" }, `▶ ${c.clock}`)] : null,
+      c.outdated ? [" ", h("span", { class: "b-chip warn", title: c.outdated_reason || "" }, "可能已过时")] : null,
       c.quote ? h("div", { class: "b-quote" }, c.quote) : null))) : null);
   target.replaceChildren(body);
 }
@@ -316,13 +341,93 @@ function askView(params) {
   if (q) runAsk(q, answerEl);
 }
 
+// ---------------------------------------------------------------- knowledge map & topics
+async function mapView() {
+  setNav("map");
+  const data = await api("/map");
+  const total = data.categories.reduce((n, c) => n + c.topics.length, 0);
+  const sections = data.categories.map((cat) => h("section", { class: "b-cat" },
+    h("div", { class: "b-section" }, h("h2", {}, cat.name),
+      h("span", { class: "b-muted" }, cat.topics.length ? `${cat.topics.length} 个主题 · ${cat.item_count} 条` : "")),
+    cat.topics.length ? cat.topics.map((t) => h("a", { class: "b-topic-row", href: `#/topic/${t.id}` },
+      h("div", { class: "b-topic-head" },
+        h("span", { class: "b-title" }, t.name),
+        h("span", { class: "b-meta" },
+          t.hot ? h("span", { class: "b-chip warn" }, "在变热") : t.new ? h("span", { class: "b-chip busy" }, "新主题") : null,
+          h("span", {}, `${t.item_count} 条`),
+          t.new_7d ? h("span", {}, `近 7 天 +${t.new_7d}`) : null)),
+      t.description ? h("div", { class: "b-muted" }, t.description) : null,
+      t.concepts.length ? h("div", { class: "b-meta", style: "margin-top:6px" },
+        t.concepts.map((c) => h("span", { class: "b-chip" }, c.name))) : null))
+      : h("p", { class: "b-muted", style: "margin:0 0 8px" }, "还没有内容")));
+  render(h("div", { class: "b-section" }, h("h2", {}, "知识地图"),
+    h("span", { class: "b-muted" }, "大类 → 主题 → 概念")),
+    total ? null : h("div", { class: "b-empty" }, "还没有主题。收藏几条内容后，这里会长出你的知识结构。"),
+    sections);
+}
+
+function pageCites(itemIds, numberOf) {
+  return itemIds.filter((id) => numberOf.has(id)).map((id) =>
+    h("sup", {}, h("a", { href: `#/item/${id}` }, String(numberOf.get(id)))));
+}
+
+async function topicView(id) {
+  setNav("map");
+  const data = await api(`/topics/${id}`);
+  const { topic, page, items } = data;
+  const numberOf = new Map(items.map((item, n) => [item.id, n + 1]));
+  const point = (p) => h("li", {}, p.when ? h("strong", {}, `${p.when} `) : null, p.text, pageCites(p.items || [], numberOf));
+  const section = (title, points) => points?.length ? h("div", { class: "b-block b-answer" }, h("h3", {}, title),
+    h("ul", {}, points.map(point))) : null;
+  const done = items.filter((i) => i.stage === "done").length;
+  let body;
+  if (page) {
+    body = [h("div", { class: "b-block b-recall" }, page.one_liner),
+      section("核心观点", page.consensus), section("分歧与争议", page.disputes), section("时间线", page.timeline),
+      section("我的观点", page.my_views), section("可能已过时的内容", page.outdated)];
+  } else if (done < 2) {
+    body = h("div", { class: "b-block b-muted" }, "这个主题目前只有一条内容，收藏到第二条时会生成主题页。");
+  } else {
+    body = h("div", { class: "b-block b-muted" }, "主题页正在生成，大约一分钟，完成后会自动出现。");
+  }
+  if (!page && data.generating) schedule(() => topicView(id), 8000);
+  render(h("article", { class: "b-detail" },
+    h("div", { class: "b-meta" }, data.category ? h("a", { class: "b-chip", href: "#/map" }, data.category.name) : null,
+      h("span", {}, `${topic.item_count} 条内容`),
+      topic.page_updated_at ? h("span", {}, `主题页更新于${when(topic.page_updated_at)}`) : null,
+      data.generating && page ? h("span", { class: "b-chip busy" }, "正在更新") : null),
+    h("h1", {}, topic.name),
+    topic.description ? h("p", { class: "b-muted", style: "margin-top:0" }, topic.description) : null,
+    body,
+    h("div", { class: "b-section" }, h("h2", {}, "这个主题下的内容"),
+      page && done >= 2 ? h("button", { class: "b-btn quiet small", onclick: async () => {
+        await api(`/topics/${id}/refresh`, { method: "POST" }); toast("已开始重写主题页"); topicView(id);
+      } }, "重写主题页") : null),
+    h("ol", { class: "b-topic-items" }, items.map((item) => h("li", {}, itemCard(item)))),
+    data.related.length ? [h("div", { class: "b-section" }, h("h2", {}, "相关主题")),
+      h("div", { class: "b-meta" }, data.related.map(topicChip))] : null));
+}
+
 async function settingsView() {
   setNav("settings");
   const devices = await api("/devices");
   const tokenBox = h("div");
   const pairBox = h("div");
   const nameInput = h("input", { class: "b-input", value: "iPhone", "aria-label": "设备名称", style: "max-width:220px" });
+  const categories = (await api("/topics")).categories || [];
+  const catRows = categories.map((c) => {
+    const input = h("input", { class: "b-input", value: c.name, maxlength: 64, "aria-label": `大类名称：${c.name}` });
+    return h("form", { class: "b-ask", style: "margin:0 0 8px", onsubmit: async (e) => {
+      e.preventDefault();
+      try { await api(`/categories/${c.code}`, { method: "PATCH", body: { name: input.value.trim() } }); toast("已保存"); }
+      catch (err) { toast(err.message); }
+    } }, input, h("button", { class: "b-btn quiet small", type: "submit", style: "height:46px" }, "保存"));
+  });
   render(
+    h("div", { class: "b-section" }, h("h2", {}, "四个大类")),
+    h("div", { class: "b-block" },
+      h("p", { style: "margin-top:0" }, "新内容会被归到这四个大类之一，下面再自动分出细分主题。改名后，之后的整理会用新名字。"),
+      catRows),
     h("div", { class: "b-section" }, h("h2", {}, "配对其他设备")),
     h("div", { class: "b-block" },
       h("p", { style: "margin-top:0" }, "生成一个 10 分钟有效的链接，在另一台设备（比如 iPhone 的 Safari）上打开，它就能看到同一个第二大脑。"),
@@ -386,6 +491,8 @@ async function route() {
   const params = new URLSearchParams(query || "");
   try {
     if (path.startsWith("/item/")) await itemView(path.split("/")[2]);
+    else if (path.startsWith("/topic/")) await topicView(path.split("/")[2]);
+    else if (path === "/map") await mapView();
     else if (path === "/ask") askView(params);
     else if (path === "/settings") await settingsView();
     else await home();

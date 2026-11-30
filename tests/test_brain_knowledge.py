@@ -53,6 +53,14 @@ def test_near_synonym_topics_merge_within_a_category(owner):
     topic = kn.get_topic(first[0])
     assert topic["item_count"] == 2 and topic["page_stale"] == 1 and topic["last_item_at"]
     assert [t["id"] for t in kn.stale_topics()] == first  # one-item topics are not paged
+    kn.save_topic_page(first[0], {"one_liner": "x"}, item_count=2, full=True)
+    assert kn.stale_topics() == []
+    from app.data_access.brain import BrainTopic
+    from app.data_access.session import write_session
+    from sqlalchemy import update
+    with write_session() as session:  # a phase-1 topic: never paged, not flagged stale
+        session.execute(update(BrainTopic).where(BrainTopic.id == first[0]).values(page_json="", page_stale=0))
+    assert [t["id"] for t in kn.stale_topics()] == first
 
 
 def test_concepts_match_by_alias_then_vector(owner):
@@ -121,7 +129,7 @@ def test_knowledge_map_counts_growth_and_concepts(owner):
     tree = kn.knowledge_map(now=now)
     assert [c["code"] for c in tree] == ["ai", "life", "growth", "edu"]
     t = tree[0]["topics"][0]
-    assert (t["item_count"], t["new_7d"], t["new_30d"], t["hot"]) == (5, 3, 4, True)
+    assert (t["item_count"], t["new_7d"], t["new_30d"], t["hot"], t["new"]) == (5, 3, 4, True, True)
     assert [c["name"] for c in t["concepts"]] == ["Agent", "MCP"]
     assert tree[0]["item_count"] == 5 and tree[1]["topics"] == []
     assert kn.hot_topics(now=now)[0]["name"] == "智能体"
@@ -139,3 +147,12 @@ def test_scheduler_bookkeeping(owner):
     kn.set_last_run("nightly", when)
     kn.set_last_run("nightly", when + timedelta(days=1))
     assert kn.last_run("nightly") == when + timedelta(days=1)
+
+
+def test_a_brand_new_topic_is_new_not_heating_up(owner):
+    ids = [item() for _ in range(3)]
+    topic = knowledge.resolve_topics("ai", [{"name": "全新主题"}])
+    for i in ids:
+        kn.set_item_topics(i, topic)
+    t = kn.knowledge_map()[0]["topics"][0]
+    assert (t["new_7d"], t["hot"], t["new"]) == (3, False, True)

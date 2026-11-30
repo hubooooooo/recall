@@ -94,3 +94,16 @@ def test_worker_never_runs_another_owners_jobs(owner):
     other = "u-" + uuid.uuid4().hex
     Worker(other).drain()
     assert brain.get_item(item_id)["stage"] == "queued"
+
+
+def test_every_job_kind_has_a_handler_in_a_fresh_process():
+    """The worker imports knowledge first (start-up backfill); every kind must still resolve."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = ("from app.brain import knowledge, jobs; missing = set(jobs.ALL_KINDS) - set(jobs.handlers()); "
+            "print(sorted(missing))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],
+                         capture_output=True, text=True, env={"PYTHON_DOTENV_DISABLED": "1", "PATH": "/usr/bin:/bin"})
+    assert out.stdout.strip() == "[]", out.stderr[-800:]

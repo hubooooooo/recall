@@ -43,7 +43,8 @@ def _norm(text: str) -> str:
 
 
 def build_context(found: retrieval.Retrieved) -> str:
-    lines = ["<source>"]
+    count = len({p.item_id for p in found.passages})
+    lines = [f"<source>\n（以下 {len(found.passages)} 段资料来自 {count} 条收藏）"]
     for n, p in enumerate(found.passages, 1):
         item = found.items[p.item_id]
         where = f"，{_clock(p.t_start)}" if p.t_start is not None else ""

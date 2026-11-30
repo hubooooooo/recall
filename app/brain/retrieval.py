@@ -14,7 +14,9 @@ from app.data_access import brain, brain_knowledge, brain_search
 from app.gateway import embeddings, providers
 
 RRF_K = 60
-TOPIC_MATCH_DISTANCE = 0.35  # a question this close to a topic vector pulls in that topic's items
+# A question this close to a topic vector pulls in that topic's items. Calibrated 2026-11-30:
+# questions about a topic measure 0.30–0.37, unrelated topics 0.42 and more.
+TOPIC_MATCH_DISTANCE = 0.40
 # "我对 X 知道些什么", "我收藏过哪些讲 X 的", "我了解多少" … (design §13.3-8)
 RECALL_QUESTION = re.compile(r"我.{0,8}(知道|了解|收藏|看过|学过|记得|积累)")
 

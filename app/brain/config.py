@@ -62,12 +62,18 @@ def _float(name: str, default: float) -> float:
 
 
 def topic_merge_distance() -> float:
-    """A new topic joins an existing one in its category within this cosine distance (bge-m3)."""
-    return _float("RECALL_TOPIC_MERGE_DISTANCE", 0.2)
+    """A new topic joins an existing one in its category within this cosine distance (bge-m3).
+
+    Calibrated 2026-11-30: synonyms (长期主义 / 长期思维, 检索增强生成 / RAG) measure 0.15–0.21,
+    related but distinct topics (大模型底层原理 / 大语言模型局限) 0.33 and more."""
+    return _float("RECALL_TOPIC_MERGE_DISTANCE", 0.22)
 
 
 def concept_merge_distance() -> float:
-    """A new concept becomes an alias of an existing one within this cosine distance."""
+    """A new concept becomes an alias of an existing one within this cosine distance.
+
+    Kept tight: GPT / ChatGPT measure 0.29 and must stay apart; abbreviations and full names
+    (RAG / 检索增强生成: 0.70) are matched through the aliases the model gives, not vectors."""
     return _float("RECALL_CONCEPT_MERGE_DISTANCE", 0.15)
 
 

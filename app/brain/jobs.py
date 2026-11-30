@@ -37,21 +37,24 @@ class Permanent(Exception):
 
 
 Handler = Callable[[dict], Optional[str]]
-_HANDLERS: dict[str, Handler] = {}
+_REGISTRY: dict[str, Handler] = {}  # filled by @handler when a module is imported
+_HANDLERS: dict[str, Handler] = {}  # overrides on top of the registry (tests stub stages here)
 
 
 def handler(kind: str):
     def register(fn: Handler) -> Handler:
-        _HANDLERS[kind] = fn
+        _REGISTRY[kind] = fn
         return fn
     return register
 
 
 def handlers() -> dict[str, Handler]:
-    if not _HANDLERS:  # importing the modules registers their handlers
-        from app.brain import knowledge, topics  # noqa: F401
-        from app.brain.pipeline import stages  # noqa: F401
-    return _HANDLERS
+    # Importing the modules registers their handlers. Always import all of them: one
+    # module may already be loaded (e.g. knowledge, for the start-up backfill) while
+    # the others are not.
+    from app.brain import knowledge, topics  # noqa: F401
+    from app.brain.pipeline import stages  # noqa: F401
+    return {**_REGISTRY, **_HANDLERS}
 
 
 def seconds_until_tomorrow() -> int:

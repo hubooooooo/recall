@@ -235,10 +235,11 @@ def mark_topics_stale(topic_ids: Iterable[int]) -> None:
 
 
 def stale_topics(limit: int = 40, *, min_items: int = 2) -> list[dict]:
-    """Topics whose page needs writing, most new items since the last page first."""
+    """Topics whose page needs writing (stale, or never written), most new items since the last page first."""
     _owner()
     with memory_session() as session:
-        rows = session.scalars(select(BrainTopic).where(BrainTopic.page_stale == 1, BrainTopic.item_count >= min_items)
+        needs_page = (BrainTopic.page_stale == 1) | (BrainTopic.page_json == "") | BrainTopic.page_json.is_(None)
+        rows = session.scalars(select(BrainTopic).where(needs_page, BrainTopic.item_count >= min_items)
                                .order_by((BrainTopic.item_count - BrainTopic.page_item_count).desc(), BrainTopic.id)
                                .limit(limit)).all()
         return [_row(r) for r in rows]
@@ -377,7 +378,9 @@ def knowledge_map(*, now: datetime | None = None, concepts_per_topic: int = 5) -
             top = sorted(concepts.get(t["id"], []))[:concepts_per_topic]
             rows.append({"id": t["id"], "name": t["name"], "description": t["description"],
                          "item_count": t["item_count"], "new_7d": new7, "new_30d": new30,
-                         "hot": new7 >= 2 and new7 > prev7, "last_item_at": t["last_item_at"],
+                         # heating up: an established topic growing faster than the week before
+                         "hot": new7 >= 2 and new7 > prev7 and t["item_count"] > new7,
+                         "new": bool(t["created_at"] and t["created_at"] >= d7), "last_item_at": t["last_item_at"],
                          "has_page": bool(t.get("page")),
                          "concepts": [{"id": cid, "name": name, "item_count": -neg} for neg, cid, name in top]})
         rows.sort(key=lambda r: (-r["new_7d"], -r["item_count"], r["name"]))
