@@ -22,10 +22,11 @@ PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "ai-zh", "en", 
 
 
 class MediaError(RuntimeError):
-    def __init__(self, message: str, *, permanent: bool = False, needs_login: bool = False):
+    def __init__(self, message: str, *, permanent: bool = False, needs_login: bool = False, no_audio: bool = False):
         super().__init__(message)
         self.permanent = permanent
         self.needs_login = needs_login
+        self.no_audio = no_audio  # the media has no sound track (e.g. a silent screen recording)
 
 
 def _ydl_opts(cookies: Optional[str]) -> dict[str, Any]:
@@ -184,7 +185,13 @@ def to_wav(src: Path) -> Path:
     try:
         subprocess.run([config.bin_path("ffmpeg"), "-y", "-loglevel", "error", "-i", str(src),
                         "-ar", "16000", "-ac", "1", str(wav)], check=True, capture_output=True, timeout=1800)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+    except subprocess.CalledProcessError as exc:
+        wav.unlink(missing_ok=True)
+        stderr = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        if "does not contain any stream" in stderr or "matches no streams" in stderr:
+            raise MediaError("这段视频没有声音", no_audio=True) from None
+        raise MediaError(f"ffmpeg 转码失败：{stderr.strip()[-200:] or 'CalledProcessError'}") from None
+    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
         wav.unlink(missing_ok=True)
         raise MediaError(f"ffmpeg 转码失败：{type(exc).__name__}") from None
     finally:

@@ -239,3 +239,33 @@ def test_audio_detection_handles_generic_podcast_pages():
     assert stages.has_audio({"formats": [{"format_id": "1", "acodec": "none"}, {"format_id": "2", "acodec": "mp4a"}]})
     assert not stages.has_audio({"formats": [{"format_id": "1", "acodec": "none"}]})
     assert not stages.has_audio({"title": "text only"})
+
+
+def test_silent_video_falls_back_to_its_text(env, monkeypatch, tmp_path):
+    uid, _ = env
+    item, _ = brain.upsert_item(platform="x", external_id="silent", canonical_url="https://x.com/i/status/1", via="sync")
+    brain.save_content(item["id"], raw_meta={"description": "一段没有声音的演示视频，配文讲了它是怎么做出来的"})
+    monkeypatch.setattr(stages.browser, "cookies_file", lambda platform: __import__("contextlib").nullcontext(None))
+
+    def silent(url, cookies=None):
+        raise media.MediaError("这段视频没有声音", no_audio=True)
+    monkeypatch.setattr(media, "download_audio_wav", silent)
+    assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"
+    assert brain.get_content(item["id"])["body_text"].startswith("一段没有声音")
+    brain.save_content(item["id"], raw_meta={"description": "短"})
+    with pytest.raises(jobs.Permanent):
+        stages.transcribe({"item_id": item["id"], "lane": "realtime"})
+
+
+def test_ffmpeg_reports_a_missing_sound_track(monkeypatch, tmp_path):
+    import subprocess
+
+    src = tmp_path / "v.mp4"
+    src.write_bytes(b"x")
+
+    def fail(*a, **k):
+        raise subprocess.CalledProcessError(234, "ffmpeg", stderr=b"Output file does not contain any stream")
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(media.MediaError) as exc:
+        media.to_wav(src)
+    assert exc.value.no_audio and not src.exists()

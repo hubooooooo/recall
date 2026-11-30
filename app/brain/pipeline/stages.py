@@ -135,6 +135,12 @@ def transcribe(job: dict):
                 wav = media.download_audio_wav(item["canonical_url"], cookies=cookies)
         segments, lang = media.transcribe_wav(wav)
     except media.MediaError as exc:
+        if exc.no_audio:  # a silent video: understand the post text or description instead
+            text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
+            if len(text.strip()) >= 20:
+                brain.save_content(item["id"], body_text=text, transcript_source="none")
+                return "understand"
+            raise Permanent("这段视频没有声音，也没有可用的文字") from None
         raise _media_error(exc) from None
     finally:
         if wav is not None:
