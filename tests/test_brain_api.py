@@ -222,7 +222,16 @@ def test_sources_and_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
     assert client.patch(f"/api/brain/sources/{bili['id']}", json={"enabled": False}, headers=h).json()["data"]["enabled"] == 0
     assert client.post(f"/api/brain/sources/{bili['id']}/sync", headers=h).status_code == 200
     assert client.post("/api/brain/sources/9999/sync", headers=h).status_code == 404
+    assert client.get("/api/brain/sources", headers=auth("someone-else")).status_code == 403
 
+
+def test_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
+    pytest.importorskip("py_vapid")  # Web Push needs requirements-brain.txt (not installed in CI)
+    from app.brain import push
+
+    monkeypatch.setenv("RECALL_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(push, "send", lambda payload: (1, []))
+    h = auth(owner)
     assert len(client.get("/api/brain/push/key", headers=h).json()["data"]["public_key"]) > 80
     sub = {"endpoint": "https://web.push.apple.com/abc123", "keys": {"p256dh": "k", "auth": "a"}, "device_name": "iPhone"}
     assert client.post("/api/brain/push/subscribe", json=sub, headers=h).json()["data"]["devices"][0]["service"] == "web.push.apple.com"
@@ -231,4 +240,3 @@ def test_sources_and_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
     assert client.get("/api/brain/notifications", headers=h).json()["data"][0]["kind"] == "test"
     assert client.request("DELETE", "/api/brain/push/subscribe", json={"endpoint": sub["endpoint"]},
                           headers=h).json()["data"]["devices"] == []
-    assert client.get("/api/brain/sources", headers=auth("someone-else")).status_code == 403

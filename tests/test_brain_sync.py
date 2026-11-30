@@ -165,7 +165,8 @@ def test_busy_browser_defers_without_counting_a_failure(env):
 
 
 def test_web_push_cleans_up_gone_devices(env, monkeypatch, tmp_path):
-    import pywebpush
+    pywebpush = pytest.importorskip("pywebpush")  # requirements-brain.txt (not installed in CI)
+    pytest.importorskip("py_vapid")
 
     monkeypatch.setenv("RECALL_DATA_ROOT", str(tmp_path))
     monkeypatch.setenv("RECALL_PUBLIC_URL", "https://mac.tailnet.ts.net")
