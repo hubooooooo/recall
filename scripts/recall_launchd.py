@@ -15,6 +15,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,14 +55,27 @@ def launchctl(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["launchctl", *args], capture_output=True, text=True)
 
 
+def _stop(domain: str, label: str) -> None:
+    """Boot the service out and wait until launchd has really let go of it."""
+    launchctl("bootout", f"{domain}/{label}")
+    for _ in range(20):
+        if launchctl("print", f"{domain}/{label}").returncode != 0:
+            return
+        time.sleep(0.5)
+
+
 def install() -> int:
     AGENTS.mkdir(parents=True, exist_ok=True)
     domain = f"gui/{os.getuid()}"
     for label, spec in services().items():
         path = AGENTS / f"{label}.plist"
-        launchctl("bootout", f"{domain}/{label}")
+        _stop(domain, label)
         path.write_bytes(plist(label, spec))
-        result = launchctl("bootstrap", domain, str(path))
+        for _ in range(5):  # bootstrap right after bootout can fail with "5: Input/output error"
+            result = launchctl("bootstrap", domain, str(path))
+            if result.returncode == 0:
+                break
+            time.sleep(2)
         print(f"{label}: {'已启动' if result.returncode == 0 else '启动失败 ' + result.stderr.strip()}")
     print(f"日志在 {DATA / 'logs'}；用 python scripts/recall_doctor.py 检查。")
     return 0
@@ -70,7 +84,7 @@ def install() -> int:
 def uninstall() -> int:
     domain = f"gui/{os.getuid()}"
     for label in services():
-        launchctl("bootout", f"{domain}/{label}")
+        _stop(domain, label)
         (AGENTS / f"{label}.plist").unlink(missing_ok=True)
         print(f"{label}: 已停止并移除")
     return 0

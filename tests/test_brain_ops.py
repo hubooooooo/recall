@@ -59,3 +59,19 @@ def test_pair_init_ignores_commented_owner_line(monkeypatch, tmp_path):
     assert owner.startswith("owner_") and f"\nRECALL_OWNER_USER_ID={owner}\n" in env.read_text()
     monkeypatch.delenv("RECALL_OWNER_USER_ID")
     assert pair._init_owner() == owner  # second run reuses it
+
+
+def test_dotenv_is_loaded_before_data_dir_is_resolved(tmp_path):
+    """Services (launchd: cwd = repo, no DATA_DIR in env) must honour DATA_DIR from .env."""
+    import os
+    import sys
+
+    env = {k: v for k, v in os.environ.items() if k not in ("DATA_DIR", "PYTHON_DOTENV_DISABLED")}
+    env["PYTHONPATH"] = str(ROOT)
+    code = ("import app, pathlib, sys; from dotenv import dotenv_values; "
+            "want = dotenv_values(pathlib.Path(app.__file__).parent.parent / '.env').get('DATA_DIR'); "
+            "from app import db; print(want is None or db.DATA_DIR == pathlib.Path(want).resolve())")
+    if not (ROOT / ".env").exists():
+        return
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.stdout.strip().endswith("True"), out.stderr[-500:]
