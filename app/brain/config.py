@@ -17,6 +17,12 @@ def owner_id() -> str | None:
     return (os.getenv("RECALL_OWNER_USER_ID") or "").strip() or None
 
 
+def tailscale_login() -> str | None:
+    """The owner's Tailscale login (e.g. you@gmail.com). Requests that ``tailscale serve``
+    forwards from this login may use the Shortcut inbox without a device token."""
+    return (os.getenv("RECALL_TAILSCALE_LOGIN") or "").strip().lower() or None
+
+
 def data_root() -> Path:
     """Large local files (models, temporary audio); outside the repository."""
     return Path(os.getenv("RECALL_DATA_ROOT") or Path.home() / "RecallData").expanduser()

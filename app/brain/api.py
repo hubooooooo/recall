@@ -1,12 +1,14 @@
 """/api/brain: owner-only endpoints, plus two that carry their own credential.
 
 * /api/brain/pair  — a short-lived pairing code turns this browser into the owner.
-* /api/brain/inbox — the iPhone Shortcut posts shared links with a device token.
+* /api/brain/inbox — the iPhone Shortcut posts shared links, authenticated by a device
+  token or, without one, by the Tailscale identity ``tailscale serve`` attaches.
 Both are exempt from SessionIdentityMiddleware (app.session_identity.EXEMPT_EXACT);
 every other route requires the session user to be the configured owner.
 """
 from __future__ import annotations
 
+import ipaddress
 import secrets
 from typing import Optional
 
@@ -15,7 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.auth import SESSION_COOKIE, mint_user_token
-from app.brain import intake, owner as owner_mod
+from app.brain import config, intake, owner as owner_mod
 from app.data_access import brain, system_scope, user_scope
 
 def _no_store(response: Response) -> None:
@@ -89,9 +91,35 @@ class InboxBody(BaseModel):
     lane: str = "realtime"
 
 
+# tailscale serve forwards from loopback; uvicorn --proxy-headers then reports the
+# tailnet peer (100.64.0.0/10 or fd7a:115c:a1e0::/48) as the client.
+_TAILNET = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+
+
+def _tailnet_owner(request: Request) -> Optional[str]:
+    """The owner, when this request came through tailscale serve from the owner's own login.
+
+    The web service listens on 127.0.0.1 only, so the one way in from another device is
+    tailscale serve, which sets Tailscale-User-Login to the verified tailnet user.
+    """
+    login, owner = config.tailscale_login(), config.owner_id()
+    claimed = (request.headers.get("tailscale-user-login") or "").strip().lower()
+    if not (login and owner and claimed == login and request.client):
+        return None
+    try:
+        peer = ipaddress.ip_address(request.client.host)
+    except ValueError:
+        return None
+    return owner if any(peer in net for net in _TAILNET) else None
+
+
 def _device_owner(request: Request) -> str:
     raw = request.headers.get("authorization") or ""
     token = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
+    if not token:
+        tailnet = _tailnet_owner(request)
+        if tailnet:
+            return tailnet
     if not token.startswith("rcl_"):
         raise HTTPException(401, detail={"code": "device_token_required", "message": "需要设备令牌"})
     with system_scope():

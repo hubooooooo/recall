@@ -28,6 +28,7 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 |---|---|
 | `AUTH_SECRET` | 必填，网页会话签名用的随机长字符串 |
 | `RECALL_OWNER_USER_ID` | 主人身份，`recall_pair.py --init` 自动写入 |
+| `RECALL_TAILSCALE_LOGIN` | 你的 Tailscale 登录名（如 `you@gmail.com`）。设置后，从你自己的设备经 Tailscale 发来的分享不需要设备令牌 |
 | `RECALL_PUBLIC_URL` | 本机的 Tailscale 地址，例如 `https://mac.tailnet.ts.net`，配对链接用它 |
 | `RECALL_LLM_CLAUDE_CLI=1` | AI 理解、串联、问答走本机 Claude Code（订阅额度） |
 | `RECALL_EMBED_OLLAMA=1` | 向量走本机 Ollama 的 bge-m3 |

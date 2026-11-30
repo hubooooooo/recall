@@ -17,6 +17,8 @@ sys.modules.setdefault("conftest", sys.modules[__name__])
 # Isolated data dir + vault key must be in place before app modules import (DATA_DIR is read at import).
 _TMP = Path(tempfile.mkdtemp(prefix="personal-agent-tests-"))
 os.environ["DATA_DIR"] = str(_TMP)
+# Recall's large-file root (temp audio, browser profile) must not be the real ~/RecallData.
+os.environ["RECALL_DATA_ROOT"] = str(_TMP / "recall-data")
 # A filled .env must never leak real model keys into the suite: app.llm calls
 # load_dotenv() at import, which would re-add the keys scrubbed below.
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"

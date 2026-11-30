@@ -117,3 +117,30 @@ def test_frontend_never_uses_innerhtml():
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1] / "static" / "brain" / "app.js").read_text(encoding="utf-8")
     assert "innerHTML" not in source and "insertAdjacentHTML" not in source and "outerHTML" not in source
+
+
+def test_shortcut_inbox_accepts_the_owners_tailscale_login(client, owner, monkeypatch):
+    from app.brain import api
+
+    share = {"text": "https://www.xiaoyuzhoufm.com/episode/669628d78fcadceb90ad6796"}
+    me = {"Tailscale-User-Login": "Me@Example.com"}
+    # Not configured: the Tailscale header alone is not enough.
+    assert client.post("/api/brain/inbox", json=share, headers=me).status_code == 401
+    monkeypatch.setenv("RECALL_TAILSCALE_LOGIN", "me@example.com")
+    # The test client is not a tailnet/loopback peer, so the header is still ignored.
+    assert client.post("/api/brain/inbox", json=share, headers=me).status_code == 401
+
+    class Peer:
+        host = "100.64.249.68"
+
+    class Req:
+        def __init__(self, login):
+            self.headers = {"tailscale-user-login": login}
+            self.client = Peer()
+
+    assert api._tailnet_owner(Req("me@example.com")) == owner
+    assert api._tailnet_owner(Req("ME@example.com")) == owner
+    assert api._tailnet_owner(Req("someone@else.com")) is None
+    assert api._tailnet_owner(Req("")) is None
+    Peer.host = "203.0.113.9"  # not from the tailnet
+    assert api._tailnet_owner(Req("me@example.com")) is None
