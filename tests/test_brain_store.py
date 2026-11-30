@@ -45,7 +45,32 @@ def test_upsert_dedupes_per_owner(owner):
 
 def test_categories_seeded_once(owner):
     brain.ensure_categories()
-    assert [c["code"] for c in brain.list_categories()] == ["ai", "life", "work", "other"]
+    assert [c["code"] for c in brain.list_categories()] == ["ai", "life", "growth", "edu"]
+    assert [c["name"] for c in brain.list_categories()][1:] == ["人生观点与思维", "商业与个人成长", "教育与内容创作"]
+
+
+def test_phase1_categories_move_to_the_requirement_set(owner):
+    from app.data_access.brain import BrainCategory, BrainTopic
+    from app.data_access.session import write_session
+
+    from sqlalchemy import delete
+
+    with write_session() as session:  # the phase-1 seed
+        session.execute(delete(BrainCategory))
+        for code, name, sort in (("ai", "AI 与技术", 1), ("life", "人生观与思考", 2), ("work", "工作与效率", 3),
+                                 ("other", "其他", 4)):
+            session.add(BrainCategory(user_id=owner, code=code, name=name, sort=sort))
+        session.add(BrainTopic(user_id=owner, name="效率", category_code="work"))
+    item, _ = brain.upsert_item(platform="web", external_id="w1", category_code="work")
+    brain.ensure_categories()
+    assert [(c["code"], c["name"]) for c in brain.list_categories()] == [
+        ("ai", "AI 与技术"), ("life", "人生观点与思维"), ("growth", "商业与个人成长"), ("edu", "教育与内容创作")]
+    assert brain.get_item(item["id"])["category_code"] == "growth"
+    assert brain.list_topics()[0]["category_code"] == "growth"
+    brain.rename_category("life", "人生与思考")
+    brain.ensure_categories()  # an owner's name survives
+    assert brain.list_categories()[1]["name"] == "人生与思考"
+    assert brain.rename_category("work", "x") is None and brain.rename_category("ai", " ") is None
 
 
 def test_content_insight_and_json_fields(owner):

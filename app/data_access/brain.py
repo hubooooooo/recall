@@ -25,12 +25,16 @@ from app.data_access import IdentityRequired, current_user
 from app.data_access.session import memory_session, write_session
 from app.db import Base
 
-CATEGORIES = (  # requirements §5: four top-level categories, edited only by the owner
+CATEGORIES = (  # requirements §5.3: four top-level categories; the owner may rename them
     ("ai", "AI 与技术", 1),
-    ("life", "人生观与思考", 2),
-    ("work", "工作与效率", 3),
-    ("other", "其他", 4),
+    ("life", "人生观点与思维", 2),
+    ("growth", "商业与个人成长", 3),
+    ("edu", "教育与内容创作", 4),
 )
+CATEGORY_CODES = tuple(code for code, _, _ in CATEGORIES)
+# Phase 1 shipped other codes and names; ensure_categories() moves them over.
+LEGACY_CATEGORY_CODES = {"work": "growth", "other": "life"}
+LEGACY_CATEGORY_NAMES = {"life": "人生观与思考"}
 STAGES = ("queued", "fetching", "transcribing", "understanding", "embedding", "linking", "done", "failed")
 RELATIONS = ("same_concept", "supports", "contradicts", "extends", "updates")
 LANES = ("realtime", "backlog")
@@ -81,6 +85,8 @@ class BrainItem(Base):
     category_code: Mapped[str] = mapped_column(String(16), default="")
     outdated_status: Mapped[str] = mapped_column(String(16), default="")  # "" / suspect / outdated
     outdated_reason: Mapped[str] = mapped_column(Text, default="")
+    outdated_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    superseded_by: Mapped[int | None] = mapped_column(Integer, default=None)  # the newer item
     updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, onupdate=_now)
 
 
@@ -163,9 +169,16 @@ class BrainTopic(Base):
     category_code: Mapped[str] = mapped_column(String(16), default="")
     name: Mapped[str] = mapped_column(String(128), default="")
     description: Mapped[str] = mapped_column(Text, default="")
-    page_md: Mapped[str] = mapped_column(Text, default="")
+    page_md: Mapped[str] = mapped_column(Text, default="")  # unused since phase 2 (page_json)
     item_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    embedding: Mapped[bytes | None] = mapped_column(LargeBinary, default=None)  # "name：description"
+    page_json: Mapped[str] = mapped_column(Text, default="")  # structured topic page (design §13.3-5)
+    page_updated_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    page_full_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    page_item_count: Mapped[int] = mapped_column(Integer, default=0)  # items when the page was last written
+    page_stale: Mapped[int] = mapped_column(Integer, default=0)
+    last_item_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
 
 
 class BrainItemTopic(Base):
@@ -177,6 +190,44 @@ class BrainItemTopic(Base):
     item_id: Mapped[int] = mapped_column(Integer, index=True)
     topic_id: Mapped[int] = mapped_column(Integer, index=True)
     weight: Mapped[float] = mapped_column(Float, default=1.0)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(), default=_now)
+
+
+class BrainConcept(Base):
+    """A key concept (e.g. RAG, 复利): the third level of the knowledge map."""
+
+    __tablename__ = "brain_concepts"
+    __table_args__ = (UniqueConstraint("user_id", "norm", name="uq_brain_concept"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    norm: Mapped[str] = mapped_column(String(128), default="")  # normalised name, see normalise_concept()
+    aliases_json: Mapped[str] = mapped_column(Text, default="[]")  # normalised aliases
+    embedding: Mapped[bytes | None] = mapped_column(LargeBinary, default=None)
+    item_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+
+
+class BrainItemConcept(Base):
+    __tablename__ = "brain_item_concepts"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    concept_id: Mapped[int] = mapped_column(Integer, index=True)
+
+
+class BrainSchedule(Base):
+    """Last run of each periodic task (app.brain.scheduler)."""
+
+    __tablename__ = "brain_schedule"
+    __table_args__ = (UniqueConstraint("user_id", "key", name="uq_brain_schedule"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    key: Mapped[str] = mapped_column(String(64))
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
 
 
 class BrainLink(Base):
@@ -274,12 +325,37 @@ def _dumps(value) -> str:
 # ---------------------------------------------------------------- categories
 
 def ensure_categories() -> None:
+    """Create the four categories; move phase-1 codes and default names to the requirement's set."""
     uid = _owner()
     with write_session() as session:
-        have = set(session.scalars(select(BrainCategory.code)).all())
+        rows = {r.code: r for r in session.scalars(select(BrainCategory)).all()}
+        for legacy, target in LEGACY_CATEGORY_CODES.items():
+            if legacy not in rows:
+                continue
+            for model in (BrainItem, BrainTopic):
+                session.execute(update(model).where(model.category_code == legacy).values(category_code=target))
+            session.delete(rows.pop(legacy))
+        defaults = {code: name for code, name, _ in CATEGORIES}
+        for code, old_name in LEGACY_CATEGORY_NAMES.items():
+            if code in rows and rows[code].name == old_name:  # never overwrite a name the owner chose
+                rows[code].name = defaults[code]
         for code, name, sort in CATEGORIES:
-            if code not in have:
+            if code not in rows:
                 session.add(BrainCategory(user_id=uid, code=code, name=name, sort=sort))
+
+
+def rename_category(code: str, name: str) -> dict | None:
+    _owner()
+    name = (name or "").strip()[:64]
+    if code not in CATEGORY_CODES or not name:
+        return None
+    with write_session() as session:
+        row = session.scalar(select(BrainCategory).where(BrainCategory.code == code))
+        if row is None:
+            return None
+        row.name = name
+        session.flush()
+        return _row(row)
 
 
 def list_categories() -> list[dict]:
@@ -366,7 +442,7 @@ def delete_item(item_id: int) -> bool:
     with write_session() as session:
         if session.get(BrainItem, item_id) is None:
             return False
-        for model in (BrainContent, BrainInsight, BrainChunk, BrainItemVector, BrainItemTopic):
+        for model in (BrainContent, BrainInsight, BrainChunk, BrainItemVector, BrainItemTopic, BrainItemConcept):
             session.execute(delete(model).where(model.item_id == item_id))
         session.execute(delete(BrainLink).where(or_(BrainLink.src_item_id == item_id,
                                                     BrainLink.dst_item_id == item_id)))
@@ -497,28 +573,22 @@ def get_item_vector(item_id: int) -> bytes | None:
 # ---------------------------------------------------------------- topics
 
 def assign_topics(item_id: int, category_code: str, topics: list[dict]) -> list[dict]:
-    """topics: [{name, description}] — creates topics on first use, links them to the item."""
-    uid = _owner()
-    out = []
-    with write_session() as session:
-        session.execute(delete(BrainItemTopic).where(BrainItemTopic.item_id == item_id))
-        for t in topics[:3]:
-            name = (t.get("name") or "").strip()[:128]
-            if not name:
-                continue
-            topic = session.scalar(select(BrainTopic).where(BrainTopic.name == name))
-            if topic is None:
-                topic = BrainTopic(user_id=uid, name=name, category_code=category_code,
-                                   description=(t.get("description") or "")[:500])
-                session.add(topic)
-                session.flush()
-            session.add(BrainItemTopic(user_id=uid, item_id=item_id, topic_id=topic.id))
-            out.append(topic)
-        session.flush()
-        for topic in out:
-            topic.item_count = session.scalar(select(func.count(BrainItemTopic.id))
-                                              .where(BrainItemTopic.topic_id == topic.id)) or 0
-        return [_row(t) for t in out]
+    """topics: [{name, description}] matched by exact name (or created), then linked to the item.
+
+    The pipeline resolves near-synonyms with topic vectors first (app.brain.knowledge);
+    this exact-name path is for callers without embeddings.
+    """
+    from app.data_access import brain_knowledge as knowledge
+
+    ids = []
+    for t in topics[:3]:
+        name = (t.get("name") or "").strip()[:128]
+        if not name:
+            continue
+        found = knowledge.find_topic(name) or knowledge.create_topic(name, category_code,
+                                                                     description=t.get("description") or "")
+        ids.append(found["id"])
+    return knowledge.set_item_topics(item_id, ids)
 
 
 def list_topics(*, limit: int = 200) -> list[dict]:
@@ -584,10 +654,16 @@ def recent_links(*, limit: int = 20) -> list[dict]:
 def enqueue_job(kind: str, *, item_id: int | None = None, lane: str = "realtime", priority: int = 0,
                 payload: dict | None = None, run_after: datetime | None = None,
                 max_attempts: int = 3) -> dict:
-    """Queue a job unless the same (kind, item) is already queued or running."""
+    """Queue a job unless the same one is already queued or running.
+
+    "The same" is (kind, item) for item jobs and (kind, payload) for item-less jobs,
+    e.g. one topic_page job per topic.
+    """
     uid = _owner()
+    same = (BrainJob.item_id == item_id) if item_id is not None else (
+        BrainJob.item_id.is_(None) & (BrainJob.payload_json == _dumps(payload or {})))
     with write_session() as session:
-        existing = session.scalar(select(BrainJob).where(BrainJob.kind == kind, BrainJob.item_id == item_id,
+        existing = session.scalar(select(BrainJob).where(BrainJob.kind == kind, same,
                                                          BrainJob.status.in_(("queued", "running"))))
         if existing is not None:
             return _row(existing)

@@ -54,6 +54,27 @@ def daily_quota(lane: str) -> int:
     return _int("RECALL_QUOTA_REALTIME", 300) if lane == "realtime" else _int("RECALL_QUOTA_BACKLOG", 200)
 
 
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+
+
+def topic_merge_distance() -> float:
+    """A new topic joins an existing one in its category within this cosine distance (bge-m3)."""
+    return _float("RECALL_TOPIC_MERGE_DISTANCE", 0.2)
+
+
+def concept_merge_distance() -> float:
+    """A new concept becomes an alias of an existing one within this cosine distance."""
+    return _float("RECALL_CONCEPT_MERGE_DISTANCE", 0.15)
+
+
+def topic_pages_per_night() -> int:
+    return _int("RECALL_TOPIC_PAGES_PER_NIGHT", 40)
+
+
 def worker_poll_s() -> float:
     return float(os.getenv("RECALL_WORKER_POLL_S") or 2.0)
 

@@ -41,6 +41,7 @@ _PRIVATE_TABLES = {
     "brain_items", "brain_contents", "brain_insights", "brain_chunks", "brain_item_vectors",
     "brain_categories", "brain_topics", "brain_item_topics", "brain_links", "brain_jobs",
     "brain_device_tokens", "brain_push_subscriptions", "brain_usage",
+    "brain_concepts", "brain_item_concepts", "brain_schedule",
 }
 
 

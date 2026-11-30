@@ -9,19 +9,19 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
-from app.brain import llm
+from app.brain import knowledge, llm
 from app.brain.collectors import browser
 from app.brain.jobs import Deferred, Permanent, handler
 from app.brain.pipeline import chunk, media
 from app.brain.schemas import Insight, LinkResult
 from app.data_access import brain, brain_search
-from app.gateway import embeddings, providers
+from app.gateway import embeddings  # noqa: F401 - tests patch stages.embeddings
 from app.prompts import load_prompt
 from app.tools.prompt_data import UNTRUSTED_DATA_RULE
 
 log = logging.getLogger("app.brain.stages")
 MAX_UNDERSTAND_CHARS = 60_000
-EXTRACT_PROMPT = ("brain.extract", "v1")
+EXTRACT_PROMPT = ("brain.extract", "v2")
 LINK_PROMPT = ("brain.link", "v1")
 
 
@@ -165,9 +165,15 @@ def understand(job: dict):
         raise Permanent("没有可理解的内容")
     truncated = len(text) > MAX_UNDERSTAND_CHARS
     meta = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
-    topics = [t["name"] for t in brain.list_topics(limit=80)]
+    categories = brain.list_categories()
+    names = {c["code"]: c["name"] for c in categories}
+    by_category: dict[str, list[str]] = {}
+    for t in brain.list_topics(limit=120):
+        by_category.setdefault(t["category_code"], []).append(t["name"])
+    existing = "；".join(f"{names.get(code, code)}：{'、'.join(ts)}" for code, ts in by_category.items())
     system = load_prompt(*EXTRACT_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE,
-                         existing_topics="、".join(topics) if topics else "（暂无）")
+                         categories="、".join(f"{c['code']}（{c['name']}）" for c in categories),
+                         existing_topics=existing or "（暂无）")
     user = ("<source>\n"
             f"平台：{item['platform']}\n标题：{item['title']}\n作者：{item['author']}\n"
             + (f"用户备注：{meta['note']}\n" if meta.get("note") else "")
@@ -177,23 +183,19 @@ def understand(job: dict):
     insight: Insight = result.value
     data = insight.model_dump()
     data["topics"] = [t["name"] for t in data["topics"]]
+    data["concepts"] = [c["name"] for c in data["concepts"]]
     if insight.timeliness == "time_sensitive":
         data["review_after"] = datetime.now(timezone.utc) + timedelta(days=insight.review_after_days or 180)
     brain.save_insight(item["id"], data, model=result.model, prompt_version="/".join(EXTRACT_PROMPT))
-    brain.assign_topics(item["id"], insight.category, [t.model_dump() for t in insight.topics])
+    knowledge.organise(item["id"], insight.category, [t.model_dump() for t in insight.topics],
+                       [c.model_dump() for c in insight.concepts])
     brain.update_item(item["id"], category_code=insight.category, **({"lang": insight.lang} if insight.lang else {}))
     return "embed"
 
 
 # ------------------------------------------------------------------ embed
 
-def _embed(text: str) -> bytes:
-    try:
-        return embeddings.vector_blob(embeddings.embed_for_task(text[:4000], "brain_embed").vector)
-    except providers.ProviderError as exc:
-        if exc.kind == "no_key":
-            raise Permanent("向量模型没有配置：设置 RECALL_EMBED_OLLAMA=1 并启动 Ollama") from None
-        raise
+_embed = knowledge.embed
 
 
 @handler("embed")

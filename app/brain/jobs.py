@@ -45,8 +45,9 @@ def handler(kind: str):
 
 
 def handlers() -> dict[str, Handler]:
-    if not _HANDLERS:
-        from app.brain.pipeline import stages  # noqa: F401  (registers the stage handlers)
+    if not _HANDLERS:  # importing the modules registers their handlers
+        from app.brain import knowledge, topics  # noqa: F401
+        from app.brain.pipeline import stages  # noqa: F401
     return _HANDLERS
 
 

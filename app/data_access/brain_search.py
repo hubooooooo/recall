@@ -15,7 +15,7 @@ import struct
 from sqlalchemy import func, select, text
 
 from app.data_access import IdentityRequired, current_user
-from app.data_access.brain import BrainChunk, BrainItem, BrainItemVector
+from app.data_access.brain import BrainChunk, BrainConcept, BrainItem, BrainItemVector, BrainTopic
 from app.data_access.memory_facts import _has_sqlite_vec
 from app.data_access.session import memory_session
 
@@ -123,6 +123,34 @@ def knn_items(blob: bytes, k: int = 20, *, exclude_item_id: int | None = None) -
     with memory_session() as session:
         rows = _knn(session, BrainItemVector, blob, k, extra)
         return [{"item_id": r.item_id, "distance": float(d)} for r, d in rows]
+
+
+def knn_topics(blob: bytes, k: int = 5, *, category_code: str | None = None) -> list[dict]:
+    """Nearest topics by their "name：description" vector: [{topic_id, distance}]."""
+    _owner()
+    extra = (BrainTopic.category_code == category_code,) if category_code else ()
+    with memory_session() as session:
+        rows = _knn(session, BrainTopic, blob, k, extra)
+        return [{"topic_id": r.id, "distance": float(d)} for r, d in rows]
+
+
+def knn_concepts(blob: bytes, k: int = 5) -> list[dict]:
+    """Nearest concepts by name vector: [{concept_id, distance}]."""
+    _owner()
+    with memory_session() as session:
+        rows = _knn(session, BrainConcept, blob, k)
+        return [{"concept_id": r.id, "distance": float(d)} for r, d in rows]
+
+
+def item_distances(blob: bytes, item_ids) -> dict[int, float]:
+    """Cosine distance from blob to each listed item's vector (items without one are left out)."""
+    _owner()
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return {}
+    with memory_session() as session:
+        rows = _knn(session, BrainItemVector, blob, len(ids), (BrainItemVector.item_id.in_(ids),))
+        return {r.item_id: float(d) for r, d in rows}
 
 
 def done_item_count() -> int:
