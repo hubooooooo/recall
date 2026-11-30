@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import SESSION_COOKIE, mint_user_token
 from app.brain import config, intake, owner as owner_mod
-from app.data_access import brain, brain_knowledge as knowledge, brain_sync, system_scope, user_scope
+from app.data_access import brain, brain_backlog, brain_knowledge as knowledge, brain_sync, system_scope, user_scope
 
 def _no_store(response: Response) -> None:
     # Private, changing data: the home-screen app must never show a cached copy.
@@ -228,6 +228,17 @@ def retry_item(item_id: int):
     return ok({"queued": True})
 
 
+@router.post("/items/{item_id}/deepen")
+def deepen_item(item_id: int):
+    """Read an imported old favourite now (realtime lane, outside the daily number)."""
+    from app.brain import backlog
+
+    owner_mod.require_owner()
+    if brain.get_item(item_id) is None:
+        raise HTTPException(404, "没有这条内容")
+    return ok({"queued": backlog.promote(item_id, lane="realtime", priority=9)})
+
+
 @router.post("/items/{item_id}/still-valid")
 def item_still_valid(item_id: int):
     """The owner overrules a "possibly outdated" mark."""
@@ -253,7 +264,10 @@ def delete_item(item_id: int, confirm: bool = False):
 @router.get("/status")
 def status():
     owner_mod.require_owner()
-    return ok({"stages": brain.stage_counts(), "jobs": brain.job_counts(), "usage_today": brain.usage_for_day()})
+    depth = brain_backlog.depth_counts()
+    totals = {k: sum(v.get(k, 0) for v in depth.values()) for k in ("deep", "coarse", "reading", "failed")}
+    return ok({"stages": brain.stage_counts(), "jobs": brain.job_counts(), "usage_today": brain.usage_for_day(),
+               "depth": totals})
 
 
 # ------------------------------------------------------------ questions
@@ -392,14 +406,21 @@ def rename_category(code: str, body: CategoryBody):
 
 # ------------------------------------------------------------ sources (phase 3)
 
-def _source_view(source: dict) -> dict:
-    from app.brain import sync
+def _source_view(source: dict, depth: dict | None = None) -> dict:
+    from app.brain import config, sync
+    from app.brain.collectors import base
 
     runs = brain_sync.recent_runs(source["id"], limit=8)
+    collector = base.collectors().get((source["platform"], source["kind"]))
+    counts = (depth if depth is not None else brain_backlog.depth_counts()).get(source["platform"], {})
+    waiting = counts.get("coarse", 0) + counts.get("reading", 0)
     diagnosis = next((r.get("diagnosis") for r in runs if not r["ok"] and r.get("diagnosis")), None)
     hint = sync.login_hint(source["platform"])
-    return {**{k: v for k, v in source.items() if k not in ("cursor",)}, "name": sync.describe(source),
+    return {**{k: v for k, v in source.items() if k not in ("cursor", "import_cursor")}, "name": sync.describe(source),
             "login_command": hint["command"], "login_text": hint["text"], "diagnosis": diagnosis,
+            "can_import": bool(collector and hasattr(collector, "backfill")), "depth": counts,
+            "deep_per_day": config.deep_reads_per_day(),
+            "days_left": -(-waiting // max(1, config.deep_reads_per_day())) if waiting else 0,
             "runs": [{k: r[k] for k in ("id", "started_at", "finished_at", "ok", "found", "new", "error_kind",
                                          "error_detail")} for r in runs]}
 
@@ -407,7 +428,33 @@ def _source_view(source: dict) -> dict:
 @router.get("/sources")
 def sources():
     owner_mod.require_owner()
-    return ok({"sources": [_source_view(s) for s in brain_sync.list_sources()]})
+    depth = brain_backlog.depth_counts()
+    return ok({"sources": [_source_view(s, depth) for s in brain_sync.list_sources()]})
+
+
+class ImportBody(BaseModel):
+    action: str = Field(pattern="^(start|pause)$")
+
+
+@router.post("/sources/{source_id}/import")
+def source_import(source_id: int, body: ImportBody):
+    from app.brain import backlog
+    from app.brain.collectors import base
+
+    owner_mod.require_owner()
+    source = brain_sync.get_source(source_id)
+    if source is None:
+        raise HTTPException(404, "没有这个采集位置")
+    collector = base.collectors().get((source["platform"], source["kind"]))
+    if not (collector and hasattr(collector, "backfill")):
+        raise HTTPException(400, detail={"code": "no_import", "message": "这个平台还不支持导入旧收藏"})
+    if body.action == "start":
+        if source.get("import_status") == "done":
+            raise HTTPException(409, detail={"code": "import_done", "message": "旧收藏已经导入完了"})
+        backlog.start_import(source_id)
+    else:
+        backlog.pause_import(source_id)
+    return ok(_source_view(brain_sync.get_source(source_id)))
 
 
 @router.post("/sources/{source_id}/sync")

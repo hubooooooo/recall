@@ -4,7 +4,7 @@
 const view = document.getElementById("view");
 const PLATFORM = { youtube: "YouTube", bilibili: "B 站", douyin: "抖音", xiaoyuzhou: "小宇宙", x: "X", web: "网页" };
 const STAGE = { queued: "排队中", fetching: "获取中", transcribing: "转写中", understanding: "理解中",
-  embedding: "索引中", linking: "串联中", done: "已完成", failed: "失败" };
+  embedding: "索引中", linking: "串联中", done: "已完成", failed: "失败", coarse: "未精读" };
 const RELATION = { same_concept: "同一概念", supports: "相互印证", contradicts: "观点相反", extends: "补充延伸", updates: "有新进展" };
 const RELATION_CLASS = { contradicts: "bad", updates: "warn" };
 
@@ -79,6 +79,7 @@ function timeLink(item, t) {
 
 function stageChip(item) {
   if (item.stage === "done") return null;
+  if (item.stage === "coarse") return h("span", { class: "b-chip", title: "导入的旧收藏，目前只有标题和简介" }, "未精读");
   const cls = item.stage === "failed" ? "b-chip bad" : "b-chip busy";
   return h("span", { class: cls, title: item.error || "" }, STAGE[item.stage] || item.stage);
 }
@@ -160,12 +161,16 @@ async function home() {
   const broken = (srcs.sources || []).filter((s) => s.enabled && s.ever_ok && ["needs_login", "failing", "backoff"].includes(s.status));
   const hot = map.hot || [];
   const stages = status.stages || {};
-  const busy = Object.entries(stages).filter(([k]) => !["done", "failed"].includes(k)).reduce((n, [, v]) => n + v, 0);
+  const busy = Object.entries(stages).filter(([k]) => !["done", "failed", "coarse"].includes(k)).reduce((n, [, v]) => n + v, 0);
+  const depth = status.depth || {};
   const usage = status.usage_today || {};
   const stats = h("div", { class: "b-stats" },
     h("div", { class: "b-stat" }, h("b", {}, stages.done || 0), h("span", {}, "已收录")),
     h("div", { class: "b-stat" }, h("b", {}, busy), h("span", {}, "处理中")),
-    h("div", { class: "b-stat" }, h("b", {}, stages.failed || 0), h("span", {}, "失败")),
+    depth.coarse || depth.reading
+      ? h("a", { class: "b-stat", href: "#/sources", style: "color:inherit;text-decoration:none" },
+          h("b", {}, (depth.coarse || 0) + (depth.reading || 0)), h("span", {}, "旧收藏未精读"))
+      : h("div", { class: "b-stat" }, h("b", {}, stages.failed || 0), h("span", {}, "失败")),
     h("div", { class: "b-stat" }, h("b", {}, (usage.realtime || 0) + (usage.backlog || 0)), h("span", {}, "今日模型调用")));
 
   const items = list.items || [];
@@ -234,6 +239,12 @@ async function itemView(id) {
     if (names.length) blocks.push(h("div", { class: "b-block" }, h("h3", {}, "概念"), h("div", { class: "b-meta" },
       names.map((c) => h("span", { class: "b-chip", title: c.item_count > 1 ? `你收藏的 ${c.item_count} 条内容讲到它` : "" },
         c.item_count > 1 ? `${c.name} · ${c.item_count}` : c.name)))));
+  } else if (item.stage === "coarse") {
+    blocks.push(h("div", { class: "b-block" },
+      "这是导入的旧收藏，目前只有标题和简介，已经能被搜到。每天会按顺序精读一批；想现在就看摘要和关联，可以立即精读。",
+      h("div", { style: "margin-top:10px" }, h("button", { class: "b-btn small", onclick: async () => {
+        await api(`/items/${id}/deepen`, { method: "POST" }); toast("已开始精读，几分钟后回来看"); itemView(id);
+      } }, "现在精读"))));
   } else if (item.stage !== "failed") {
     blocks.push(h("div", { class: "b-block" }, `正在处理（${STAGE[item.stage] || item.stage}），完成后这里会出现摘要和关联。`));
     schedule(() => itemView(id), 6000);
@@ -460,6 +471,7 @@ function sourceCard(src, reload) {
           await api(`/sources/${src.id}`, { method: "PATCH", body: { folders: { [fid]: e.target.checked } } });
           toast(e.target.checked ? `会同步「${f.title}」` : `不再同步「${f.title}」`);
         } }), `${f.title}`, h("span", { class: "b-muted" }, `${f.count ?? ""} 条`)))) : null,
+    src.can_import ? importBlock(src, reload) : null,
     h("div", { class: "b-row" },
       src.enabled ? h("button", { class: "b-btn small", onclick: async () => {
         await api(`/sources/${src.id}/sync`, { method: "POST" }); toast("已开始同步，稍后刷新查看"); schedule(reload, 8000);
@@ -467,6 +479,27 @@ function sourceCard(src, reload) {
       h("button", { class: "b-btn quiet small", onclick: async () => {
         await api(`/sources/${src.id}`, { method: "PATCH", body: { enabled: !src.enabled } }); reload();
       } }, src.enabled ? "暂停" : "启用")));
+}
+
+function importBlock(src, reload) {
+  const d = src.depth || {};
+  const waiting = (d.coarse || 0) + (d.reading || 0);
+  const act = (action) => async () => {
+    try { await api(`/sources/${src.id}/import`, { method: "POST", body: { action } }); reload(); }
+    catch (err) { toast(err.message); }
+  };
+  const state = {
+    "": ["还没有导入旧收藏。导入后先只存标题和简介（马上能搜到），再每天精读一批。", "导入旧收藏", "start"],
+    running: [`正在导入旧收藏：已导入 ${src.imported} 条，分批进行。`, "暂停导入", "pause"],
+    paused: [`导入已暂停：已导入 ${src.imported} 条。`, "继续导入", "start"],
+    done: [`旧收藏已全部导入：共 ${src.imported} 条。`, null, null],
+  }[src.import_status || ""] || ["", null, null];
+  return h("div", { class: "b-block b-import" },
+    h("div", {}, state[0]),
+    waiting || d.deep ? h("div", { class: "b-muted", style: "margin-top:4px" },
+      `已精读 ${d.deep || 0} 条，未精读 ${waiting} 条` + (waiting ? `，按每天 ${src.deep_per_day} 条约 ${src.days_left} 天读完` : "")) : null,
+    state[1] ? h("button", { class: `b-btn small ${state[2] === "pause" ? "quiet" : ""}`, style: "margin-top:8px",
+      onclick: act(state[2]) }, state[1]) : null);
 }
 
 async function sourcesView() {

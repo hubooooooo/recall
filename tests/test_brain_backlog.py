@@ -188,3 +188,27 @@ def test_x_backfill_reads_one_tab_per_batch(monkeypatch):
     assert exc.value.kind == "rate_limited"
     last = collector.backfill({}, first.cursor)
     assert calls[-1] == ("/reposts",) and last.done and last.cursor == {"tabs_done": ["", "/reposts"]}
+
+
+def test_x_archive_keeps_own_posts_and_merges_threads(tmp_path):
+    import zipfile
+
+    from app.brain.collectors import x_archive
+
+    def t(tid, text, reply_to=None, parent=None, urls=()):
+        out = {"id_str": tid, "full_text": text, "created_at": "Mon Jan 17 10:00:00 +0000 2022",
+               "entities": {"urls": [{"expanded_url": u} for u in urls]}}
+        if reply_to:
+            out.update(in_reply_to_user_id_str=reply_to, in_reply_to_status_id_str=parent)
+        return {"tweet": out}
+    tweets = [t("1", "我的观点：做产品要先想清楚用户"), t("2", "接着说第二点", reply_to="9", parent="1"),
+              t("3", "第三点", reply_to="9", parent="2"), t("4", "RT @a: 别人的帖"),
+              t("5", "回复别人", reply_to="7", parent="99"), t("6", "引用", urls=["https://twitter.com/a/status/5"])]
+    archive = tmp_path / "x.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("data/account.js", "window.YTD.account.part0 = " + json.dumps([{"account": {"accountId": "9"}}]))
+        z.writestr("data/tweets.js", "window.YTD.tweets.part0 = " + json.dumps(tweets))
+    owner, read = x_archive.read_archive(archive)
+    items = x_archive.to_items(owner, read)
+    assert owner == "9" and [i.external_id for i in items] == ["1"]
+    assert items[0].text.count("\n\n") == 2 and items[0].raw["kind"] == "thread" and items[0].origin == "my_view"
