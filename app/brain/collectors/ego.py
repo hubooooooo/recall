@@ -65,7 +65,14 @@ def run(script: str, *, timeout: float = 120.0) -> Any:
     if not exe:
         raise EgoError("没有找到 ego-browser 命令")
     from app.brain import config
+    from app.brain.collectors.browser import _profile_lock
 
+    # One Recall script in ego lite at a time (a sync and an import must not share it).
+    with _profile_lock(timeout + 60, name="ego.lock"):
+        return _run_locked(exe, script, timeout, config)
+
+
+def _run_locked(exe: str, script: str, timeout: float, config) -> Any:
     fd, out = tempfile.mkstemp(prefix="recall-ego-", suffix=".json", dir=config.tmp_dir())
     os.close(fd)
     os.chmod(out, 0o600)
@@ -96,7 +103,6 @@ def run(script: str, *, timeout: float = 120.0) -> Any:
         Path(lines).unlink(missing_ok=True)
 
 
-# One task space per run, always closed again; the page's own data, no clicks.
 # Turns one entry of the likes list (old or new page format) into {id, type, title, …}.
 _YT_ITEM = """
 const ytItem = (i) => {

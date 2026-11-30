@@ -41,10 +41,11 @@ class BrowserBusy(RuntimeError):
 
 
 @contextmanager
-def _profile_lock(wait_s: float) -> Iterator[None]:
+def _profile_lock(wait_s: float, *, name: str = "browser-profile.lock") -> Iterator[None]:
     """One Chromium profile can be open in one process at a time: serialise every user of it
-    (collectors, page audio, cookie export, the login window) with a file lock."""
-    path = config.data_root() / "browser-profile.lock"
+    (collectors, page audio, cookie export, the login window) with a file lock. The same
+    lock (under another name) serialises Recall's scripts in the owner's ego lite."""
+    path = config.data_root() / name
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     deadline = time.monotonic() + wait_s
