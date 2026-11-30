@@ -155,8 +155,9 @@ async function home() {
     } catch (err) { toast(err.message); }
   } }, linkInput, h("button", { class: "b-btn quiet", type: "submit" }, "添加"));
 
-  const [status, list, links, map] = await Promise.all([api("/status"), api("/items?limit=20"),
-    api("/links/recent?limit=8"), api("/map")]);
+  const [status, list, links, map, srcs] = await Promise.all([api("/status"), api("/items?limit=20"),
+    api("/links/recent?limit=8"), api("/map"), api("/sources")]);
+  const broken = (srcs.sources || []).filter((s) => s.enabled && s.ever_ok && ["needs_login", "failing", "backoff"].includes(s.status));
   const hot = map.hot || [];
   const stages = status.stages || {};
   const busy = Object.entries(stages).filter(([k]) => !["done", "failed"].includes(k)).reduce((n, [, v]) => n + v, 0);
@@ -180,7 +181,12 @@ async function home() {
 
   render(
     askBox((q) => { location.hash = `#/ask?q=${encodeURIComponent(q)}`; }),
-    add, stats,
+    add,
+    broken.length ? h("a", { class: "b-block b-note b-alert", href: "#/sources" },
+      `${broken.map((s) => s.name).join("、")}同步出了问题，点这里看原因和修复方法 →`) : null,
+    stats,
+    h("div", { class: "b-row", style: "justify-content:flex-end;margin-top:6px" },
+      h("a", { class: "b-muted", href: "#/sources" }, "采集状态 →")),
     hot.length ? [h("div", { class: "b-section" }, h("h2", {}, "本周热门主题"), h("a", { class: "b-muted", href: "#/map" }, "知识地图 →")),
       h("div", { class: "b-meta b-hot" }, hot.map((t) => h("a", { class: "b-chip topic", href: `#/topic/${t.id}` },
         `${t.name} +${t.new_7d}`)))] : [],
@@ -408,6 +414,105 @@ async function topicView(id) {
       h("div", { class: "b-meta" }, data.related.map(topicChip))] : null));
 }
 
+// ---------------------------------------------------------------- sources & notifications
+const SOURCE_STATUS = { ok: ["正常", ""], new: ["还没运行", "busy"], needs_login: ["需要登录", "warn"],
+  failing: ["出错", "bad"], backoff: ["被限流，已放慢", "warn"] };
+const ERROR_KIND = { auth_expired: "登录过期", rate_limited: "被限流", schema_changed: "平台接口变了",
+  network: "网络问题", unknown: "未知错误", busy: "浏览器忙" };
+
+function at(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return `${d.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" })} ${d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+function diagnosisBlock(d) {
+  if (!d) return null;
+  return h("div", { class: "b-block" }, h("h3", {}, "诊断（Claude 的分析，仅供参考，不会自动改代码）"),
+    h("p", { style: "margin-top:0" }, d.cause_zh),
+    d.options?.length ? h("ol", {}, d.options.map((o) => h("li", {}, o.plan_zh,
+      o.pros_zh || o.cons_zh ? h("div", { class: "b-muted" }, [o.pros_zh && `好处：${o.pros_zh}`, o.cons_zh && `代价：${o.cons_zh}`].filter(Boolean).join("；")) : null))) : null,
+    d.owner_action_zh ? h("p", {}, h("strong", {}, "你需要做的："), d.owner_action_zh) : null,
+    d.code_changes?.length ? h("ul", { class: "b-muted" }, d.code_changes.map((c) => h("li", {}, h("code", {}, c.file), "：", c.change_zh))) : null);
+}
+
+function sourceCard(src, reload) {
+  const [label, cls] = SOURCE_STATUS[src.status] || [src.status, ""];
+  const last = src.runs?.[0];
+  const folders = Object.entries(src.config?.folders || {});
+  const needsLogin = src.status === "needs_login";
+  return h("div", { class: "b-block" },
+    h("div", { class: "b-topic-head" }, h("span", { class: "b-title" }, src.name),
+      h("span", { class: "b-meta" }, src.enabled ? h("span", { class: `b-chip ${cls}` }, label) : h("span", { class: "b-chip" }, "已暂停"))),
+    h("div", { class: "b-meta", style: "margin:6px 0 10px" },
+      h("span", {}, `上次成功：${at(src.last_ok_at)}`),
+      src.enabled ? h("span", {}, `下次同步：${src.next_run_at ? at(src.next_run_at) : "马上"}`) : null,
+      last && last.ok ? h("span", {}, `上次看了 ${last.found} 条，新增 ${last.new} 条`) : null),
+    needsLogin ? h("div", { class: "b-block b-note", style: "margin:0 0 10px" },
+      src.ever_ok ? "登录过期了。" : "采集浏览器里还没有登录这个平台。", "在 Mac 的终端里运行：",
+      h("div", { class: "b-code", style: "margin-top:6px" }, src.login_command)) : null,
+    src.last_error && !needsLogin ? h("div", { class: "b-block b-note", style: "margin:0 0 10px" },
+      `${ERROR_KIND[src.fail_kind] || "出错"}：${src.last_error}`) : null,
+    diagnosisBlock(src.diagnosis),
+    folders.length ? h("details", { style: "margin-bottom:10px" }, h("summary", { class: "b-muted" }, `收藏夹（${folders.length} 个）`),
+      folders.map(([fid, f]) => h("label", { class: "b-row b-check" },
+        h("input", { type: "checkbox", checked: f.enabled !== false, onchange: async (e) => {
+          await api(`/sources/${src.id}`, { method: "PATCH", body: { folders: { [fid]: e.target.checked } } });
+          toast(e.target.checked ? `会同步「${f.title}」` : `不再同步「${f.title}」`);
+        } }), `${f.title}`, h("span", { class: "b-muted" }, `${f.count ?? ""} 条`)))) : null,
+    h("div", { class: "b-row" },
+      src.enabled ? h("button", { class: "b-btn small", onclick: async () => {
+        await api(`/sources/${src.id}/sync`, { method: "POST" }); toast("已开始同步，稍后刷新查看"); schedule(reload, 8000);
+      } }, "立即同步") : null,
+      h("button", { class: "b-btn quiet small", onclick: async () => {
+        await api(`/sources/${src.id}`, { method: "PATCH", body: { enabled: !src.enabled } }); reload();
+      } }, src.enabled ? "暂停" : "启用")));
+}
+
+async function sourcesView() {
+  setNav("");
+  const [data, notes] = await Promise.all([api("/sources"), api("/notifications?limit=15")]);
+  render(h("div", { class: "b-section" }, h("h2", {}, "采集状态"),
+    h("span", { class: "b-muted" }, "照常在平台上收藏，每 1–2 小时自动同步")),
+    (data.sources || []).map((src) => sourceCard(src, sourcesView)),
+    h("div", { class: "b-section" }, h("h2", {}, "最近的通知"), h("a", { class: "b-muted", href: "#/settings" }, "通知设置 →")),
+    notes.length ? notes.map((n) => h("div", { class: "b-link-row" },
+      h("div", { class: "b-topic-head" }, h("strong", {}, n.title), h("span", { class: "b-muted" }, at(n.created_at))),
+      n.body ? h("div", {}, n.body) : null,
+      h("div", { class: "b-muted" }, n.delivered ? `已送达 ${n.delivered} 台设备` : `没有送达${n.error ? `：${n.error}` : "（还没有开启通知的设备）"}`)))
+      : h("p", { class: "b-muted" }, "还没有通知。"));
+}
+
+function urlB64ToUint8(base64) {
+  const pad = "=".repeat((4 - (base64.length % 4)) % 4);
+  const raw = atob((base64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+async function enablePush(box) {
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone;
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+    toast(/iPhone|iPad/.test(navigator.userAgent) && !standalone ? "请先「分享 → 添加到主屏幕」，再从主屏幕打开 Recall 开启通知" : "这个浏览器不支持网页通知");
+    return;
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== "granted") { toast("没有获得通知权限，可以在系统设置里打开"); return; }
+  const reg = await navigator.serviceWorker.register("/brain-sw.js", { scope: "/" }).then(() => navigator.serviceWorker.ready);
+  const { public_key } = await api("/push/key");
+  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8(public_key) });
+  const json = sub.toJSON();
+  const device = /iPhone/.test(navigator.userAgent) ? "iPhone" : /iPad/.test(navigator.userAgent) ? "iPad" : /Mac/.test(navigator.userAgent) ? "Mac" : "设备";
+  const data = await api("/push/subscribe", { method: "POST", body: { endpoint: json.endpoint, keys: json.keys, device_name: device } });
+  toast("通知已开启");
+  renderPushDevices(box, data.devices);
+}
+
+function renderPushDevices(box, devices) {
+  box.replaceChildren(devices.length ? h("ul", { style: "margin:8px 0 0;padding-left:20px" }, devices.map((d) =>
+    h("li", {}, d.device_name, h("span", { class: "b-muted" }, ` · ${d.service} · 开启于${when(d.created_at)}`))))
+    : h("p", { class: "b-muted", style: "margin:8px 0 0" }, "还没有开启通知的设备。"));
+}
+
 async function settingsView() {
   setNav("settings");
   const devices = await api("/devices");
@@ -423,7 +528,20 @@ async function settingsView() {
       catch (err) { toast(err.message); }
     } }, input, h("button", { class: "b-btn quiet small", type: "submit", style: "height:46px" }, "保存"));
   });
+  const pushBox = h("div");
+  api("/push/devices").then((d) => renderPushDevices(pushBox, d.devices)).catch(() => {});
   render(
+    h("div", { class: "b-section" }, h("h2", {}, "通知")),
+    h("div", { class: "b-block" },
+      h("p", { style: "margin-top:0" }, "采集出问题时推送到手机，告诉你原因和怎么修。iPhone 上要从主屏幕打开 Recall 才能开启。"),
+      h("div", { class: "b-row" },
+        h("button", { class: "b-btn small", onclick: () => enablePush(pushBox).catch((err) => toast(err.message || "开启失败")) }, "在这台设备上开启通知"),
+        h("button", { class: "b-btn quiet small", onclick: async () => {
+          const r = await api("/push/test", { method: "POST" });
+          toast(r.delivered ? `已发送到 ${r.delivered} 台设备` : `没有送达：${r.error || "还没有开启通知的设备"}`);
+        } }, "发测试通知"),
+        h("a", { class: "b-muted", href: "#/sources" }, "采集状态 →")),
+      pushBox),
     h("div", { class: "b-section" }, h("h2", {}, "四个大类")),
     h("div", { class: "b-block" },
       h("p", { style: "margin-top:0" }, "新内容会被归到这四个大类之一，下面再自动分出细分主题。改名后，之后的整理会用新名字。"),
@@ -493,6 +611,7 @@ async function route() {
     if (path.startsWith("/item/")) await itemView(path.split("/")[2]);
     else if (path.startsWith("/topic/")) await topicView(path.split("/")[2]);
     else if (path === "/map") await mapView();
+    else if (path === "/sources") await sourcesView();
     else if (path === "/ask") askView(params);
     else if (path === "/settings") await settingsView();
     else await home();
