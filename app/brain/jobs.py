@@ -20,11 +20,11 @@ log = logging.getLogger("app.brain.jobs")
 # Stage order and the item stage shown while each job runs.
 PIPELINE = ("fetch", "transcribe", "understand", "embed", "link")
 # Jobs outside the per-item pipeline: topic pages, outdated reviews, phase-2 backfill,
-# source sync and failure diagnosis (phase 3).
-MAINTENANCE = ("topic_page", "review", "backfill", "sync", "diagnose")
+# source sync and failure diagnosis (phase 3), old-favourite import and coarse indexing (phase 4).
+MAINTENANCE = ("topic_page", "review", "backfill", "sync", "diagnose", "import", "coarse")
 ALL_KINDS = PIPELINE + MAINTENANCE
 RUNNING_STAGE = {"fetch": "fetching", "transcribe": "transcribing", "understand": "understanding",
-                 "embed": "embedding", "link": "linking"}
+                 "embed": "embedding", "link": "linking", "coarse": "embedding"}
 
 
 class Deferred(Exception):
@@ -53,7 +53,7 @@ def handlers() -> dict[str, Handler]:
     # Importing the modules registers their handlers. Always import all of them: one
     # module may already be loaded (e.g. knowledge, for the start-up backfill) while
     # the others are not.
-    from app.brain import diagnose, knowledge, sync, topics  # noqa: F401
+    from app.brain import backlog, diagnose, knowledge, sync, topics  # noqa: F401
     from app.brain.pipeline import stages  # noqa: F401
     return {**_REGISTRY, **_HANDLERS}
 
@@ -103,8 +103,10 @@ def run_job(job: dict) -> str:
         if next_kind:
             brain.enqueue_job(next_kind, item_id=item_id, lane=job["lane"], priority=job["priority"])
             brain.update_item(item_id, stage="queued", error="")
+        elif kind == "coarse":  # an old favourite: searchable by its metadata, waiting for deep reading
+            brain.update_item(item_id, stage="coarse", error="")
         else:
-            brain.update_item(item_id, stage="done", error="")
+            brain.update_item(item_id, stage="done", depth="deep", error="")
     return "done"
 
 

@@ -64,8 +64,11 @@ def run(script: str, *, timeout: float = 120.0) -> Any:
     fd, out = tempfile.mkstemp(prefix="recall-ego-", suffix=".json", dir=config.tmp_dir())
     os.close(fd)
     os.chmod(out, 0o600)
+    lines = out + ".lines"  # append(value): large results streamed one JSON per line
     prelude = ("const save = async (value) => { const fs = await import(\"node:fs/promises\"); "
-               f"await fs.writeFile({json.dumps(out)}, JSON.stringify(value)); }};\n")
+               f"await fs.writeFile({json.dumps(out)}, JSON.stringify(value)); }};\n"
+               "const append = async (value) => { const fs = await import(\"node:fs/promises\"); "
+               f"await fs.appendFile({json.dumps(lines)}, JSON.stringify(value) + \"\\n\", {{ mode: 0o600 }}); }};\n")
     try:
         try:
             done = subprocess.run([exe, "nodejs"], input=prelude + script, capture_output=True, text=True,
@@ -74,45 +77,113 @@ def run(script: str, *, timeout: float = 120.0) -> Any:
             raise EgoError("ego lite 没有及时响应") from None
         text = Path(out).read_text(encoding="utf-8")
         if text:
-            return json.loads(text)
-        tail = (done.stderr or done.stdout).strip().splitlines()[-1:] or ["无输出"]
-        raise EgoError(f"ego lite 运行失败：{tail[0][:200]}")
+            value = json.loads(text)
+            if Path(lines).exists() and isinstance(value, dict):
+                # split on "\n" only: splitlines() would also cut at U+2028 and similar inside post text
+                value["appended"] = [json.loads(line) for line in Path(lines).read_text(encoding="utf-8").split("\n")
+                                     if line.strip()]
+            return value
+        detail = " / ".join(line.strip() for line in ((done.stderr or "") + "\n" + (done.stdout or "")).splitlines()
+                            if line.strip())[-600:] or "无输出"
+        raise EgoError(f"ego lite 运行失败：{detail}")
     finally:
         Path(out).unlink(missing_ok=True)
+        Path(lines).unlink(missing_ok=True)
 
 
 # One task space per run, always closed again; the page's own data, no clicks.
-_LIKES = """
+# Turns one entry of the likes list (old or new page format) into {id, type, title, …}.
+_YT_ITEM = """
+const ytItem = (i) => {
+  if (i.playlistVideoRenderer) {
+    const v = i.playlistVideoRenderer;
+    return { id: v.videoId, title: v.title?.runs?.[0]?.text || "", channel: v.shortBylineText?.runs?.[0]?.text || "",
+             duration: v.lengthText?.simpleText || "", thumb: (v.thumbnail?.thumbnails || []).slice(-1)[0]?.url || "" };
+  }
+  const l = i.lockupViewModel;
+  if (!l) return null;
+  const meta = l.metadata?.lockupMetadataViewModel || {};
+  const rows = meta.metadata?.contentMetadataViewModel?.metadataRows || [];
+  const overlays = JSON.stringify(l.contentImage?.thumbnailViewModel?.overlays || []);
+  const duration = (overlays.match(/"text":"(\\d+(?::\\d+)+)"/) || [])[1] || "";
+  const sources = l.contentImage?.thumbnailViewModel?.image?.sources || [];
+  return { id: l.contentId, type: l.contentType, title: meta.title?.content || "",
+           channel: rows[0]?.metadataParts?.[0]?.text?.content || "", duration, thumb: sources.slice(-1)[0]?.url || "" };
+};
+"""
+
+# One task space per run, always closed again; the page's own data, no clicks.
+_LIKES = _YT_ITEM + """
 const task = await taskSpace("Recall 同步 YouTube 点赞");
 try {
   const page = task.page("p1");
   await page.goto("https://www.youtube.com/playlist?list=LL", { timeout: 45000 });
   await page.waitForFunction(() => !!window.ytInitialData, undefined, { timeout: 20000 });
-  const out = await page.evaluate((limit) => {
+  const first = await page.evaluate(() => {
     const signedIn = !!(window.ytcfg && ytcfg.get && ytcfg.get("LOGGED_IN"));
     const d = window.ytInitialData || {};
     const tab = (d.contents?.twoColumnBrowseResultsRenderer?.tabs || [])[0]?.tabRenderer?.content;
     const section = tab?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer;
-    if (!section) return { signedIn, error: "no_list" };
-    const entries = (section.contents || []).filter((i) => i.lockupViewModel || i.playlistVideoRenderer).slice(0, limit);
-    const items = entries.map((i) => {
-      if (i.playlistVideoRenderer) {
-        const v = i.playlistVideoRenderer;
-        return { id: v.videoId, title: v.title?.runs?.[0]?.text || "", channel: v.shortBylineText?.runs?.[0]?.text || "",
-                 duration: v.lengthText?.simpleText || "", thumb: (v.thumbnail?.thumbnails || []).slice(-1)[0]?.url || "" };
+    return { signedIn, entries: section ? section.contents || [] : null };
+  });
+  if (!first.entries) await save({ signedIn: first.signedIn, error: "no_list" });
+  else {
+    const entries = first.entries.filter((i) => i.lockupViewModel || i.playlistVideoRenderer);
+    await save({ signedIn: first.signedIn, items: entries.slice(0, __LIMIT__).map(ytItem).filter(Boolean),
+                 keys: entries[0] ? Object.keys(entries[0]) : [] });
+  }
+} finally {
+  await task.finish({ keep: [] });
+}
+"""
+
+# The whole likes list for the import: the first part comes with the page, the rest is what
+# the page itself loads while reaching the end of the list (read from the network log).
+_LIKES_ALL = _YT_ITEM + """
+const task = await taskSpace("Recall 导入 YouTube 点赞");
+try {
+  const page = task.page("p1");
+  await page.cdp("Network.enable", {});
+  await page.goto("https://www.youtube.com/playlist?list=LL", { timeout: 45000 });
+  await page.waitForFunction(() => !!window.ytInitialData, undefined, { timeout: 20000 });
+  const first = await page.evaluate(() => {
+    const d = window.ytInitialData || {};
+    const tab = (d.contents?.twoColumnBrowseResultsRenderer?.tabs || [])[0]?.tabRenderer?.content;
+    const section = tab?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer;
+    return { signedIn: !!(window.ytcfg && ytcfg.get && ytcfg.get("LOGGED_IN")), entries: section ? section.contents || [] : null };
+  });
+  if (!first.entries) { await save({ signedIn: first.signedIn, error: "no_list" }); }
+  else {
+    let entries = first.entries;
+    const more = () => entries.some((i) => i.continuationItemRenderer || i.continuationItemViewModel);
+    const pending = new Map();
+    let idle = 0;
+    for (let round = 0; round < __ROUNDS__ && more() && idle < 3; round++) {
+      entries = entries.filter((i) => !(i.continuationItemRenderer || i.continuationItemViewModel));
+      const before = entries.length;
+      await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+      let gotMore = false;
+      for (let wait = 0; wait < 8 && !gotMore; wait++) {
+        await page.waitForTimeout(1000 + Math.floor(Math.random() * 1000));
+        for (const e of await page.events()) {
+          if (e.method === "Network.responseReceived" && e.params.response.url.includes("/youtubei/v1/browse")) pending.set(e.params.requestId, 0);
+        }
+        for (const [id, tries] of [...pending]) {
+          try {
+            const body = JSON.parse((await page.cdp("Network.getResponseBody", { requestId: id })).body);
+            pending.delete(id);
+            for (const action of body.onResponseReceivedActions || []) {
+              const items = action.appendContinuationItemsAction?.continuationItems || [];
+              if (items.length) { entries = entries.concat(items); gotMore = true; }
+            }
+          } catch (err) { if (tries >= 8) pending.delete(id); else pending.set(id, tries + 1); }
+        }
       }
-      const l = i.lockupViewModel;
-      const meta = l.metadata?.lockupMetadataViewModel || {};
-      const rows = meta.metadata?.contentMetadataViewModel?.metadataRows || [];
-      const overlays = JSON.stringify(l.contentImage?.thumbnailViewModel?.overlays || []);
-      const duration = (overlays.match(/"text":"(\\d+(?::\\d+)+)"/) || [])[1] || "";
-      const sources = l.contentImage?.thumbnailViewModel?.image?.sources || [];
-      return { id: l.contentId, type: l.contentType, title: meta.title?.content || "",
-               channel: rows[0]?.metadataParts?.[0]?.text?.content || "", duration, thumb: sources.slice(-1)[0]?.url || "" };
-    });
-    return { signedIn, items, keys: entries[0] ? Object.keys(entries[0]) : [] };
-  }, __LIMIT__);
-  await save(out);
+      idle = entries.length === before ? idle + 1 : 0;
+    }
+    const videos = entries.filter((i) => i.lockupViewModel || i.playlistVideoRenderer);
+    await save({ signedIn: first.signedIn, items: videos.map(ytItem).filter(Boolean), complete: !more() });
+  }
 } finally {
   await task.finish({ keep: [] });
 }
@@ -143,13 +214,19 @@ try {
     const floor = Date.parse(__FLOOR__);
     const pattern = new RegExp(__PATTERN__);
     const bodies = [];
+    let limited = false;        // X answered 429: stop reading, keep what we have
+    const statuses = new Map();
     const pending = new Map();  // requestId → attempts; a body is readable only once loading finished
     const collect = async (into) => {
       for (const e of await page.events()) {
         const url = e.params?.response?.url || "";
-        if (e.method === "Network.responseReceived" && pattern.test(url)) pending.set(e.params.requestId, 0);
+        if (e.method === "Network.responseReceived" && pattern.test(url)) {
+          pending.set(e.params.requestId, 0);
+          statuses.set(e.params.requestId, e.params.response.status);
+        }
       }
       for (const [id, tries] of [...pending]) {
+        if (statuses.get(id) === 429) { limited = true; pending.delete(id); continue; }
         try {
           into.push(JSON.parse((await page.cdp("Network.getResponseBody", { requestId: id })).body));
           pending.delete(id);
@@ -181,9 +258,9 @@ try {
     const scanTab = async (url) => {
       const tab = [];
       await page.goto(url, { timeout: 45000 });
-      for (let wait = 0; wait < 10 && !tab.length; wait++) { await page.waitForTimeout(1000); await collect(tab); }
+      for (let wait = 0; wait < 10 && !tab.length && !limited; wait++) { await page.waitForTimeout(1000); await collect(tab); }
       let idle = 0;
-      for (let screen = 0; screen < __SCREENS__ && tab.length && Math.min(...tab.flatMap(postDates)) > floor && idle < 2; screen++) {
+      for (let screen = 0; screen < __SCREENS__ && tab.length && !limited && Math.min(...tab.flatMap(postDates)) > floor && idle < 2; screen++) {
         const before = tab.length;
         await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
         for (let wait = 0; wait < 6 && tab.length === before; wait++) {
@@ -193,7 +270,8 @@ try {
         idle = tab.length === before ? idle + 1 : 0;
         await page.waitForTimeout(1000 + Math.floor(Math.random() * 2000));
       }
-      bodies.push(...tab);
+      for (const body of tab) await append(body);  // stream: the whole timeline can be tens of MB
+      bodies.push(...tab.map(postDates));          // keep only what the loop needs
     };
     await page.goto(`https://x.com/i/user/${uid}`, { timeout: 45000 });
     await page.waitForTimeout(3000);
@@ -201,9 +279,10 @@ try {
     if (/\\/(login|i\\/flow)/.test(profile)) { await save({ signedIn: false, url: profile }); }
     else {
       await page.events();  // drop what the redirect loaded; scanTab reloads the tab itself
-      await scanTab(profile);              // 帖子: the owner's own posts
-      await scanTab(profile + "/reposts"); // 转帖: reposts live on their own tab since 2026
-      await save({ signedIn: true, uid, url: profile, bodies });
+      for (const tab of __TABS__) {        // "" = 帖子 (own posts); "/reposts" = 转帖 (own tab since 2026)
+        if (!limited) await scanTab(profile + tab);
+      }
+      await save({ signedIn: true, uid, url: profile, streamed: bodies.length, rateLimited: limited });
     }
   }
 } finally {
@@ -212,10 +291,12 @@ try {
 """
 
 
-def x_timeline(floor_iso: str, pattern: str, screens: int = 10) -> dict:
+def x_timeline(floor_iso: str, pattern: str, screens: int = 10, tabs: tuple[str, ...] = ("", "/reposts")) -> dict:
+    """The owner's profile tabs ("" posts, "/reposts" reposts), newest down to floor_iso.
+    Stops early when X rate-limits (rateLimited=True), keeping what it read."""
     script = (_X_TIMELINE.replace("__FLOOR__", json.dumps(floor_iso)).replace("__PATTERN__", json.dumps(pattern))
-              .replace("__SCREENS__", str(int(screens))))
-    return run(script, timeout=240)
+              .replace("__SCREENS__", str(int(screens))).replace("__TABS__", json.dumps(list(tabs))))
+    return run(script, timeout=max(240, screens * len(tabs) * 15))  # up to ~15 s per screen
 
 
 _YT_CAPTIONS = """
@@ -295,6 +376,11 @@ COOKIE_URLS = {"x": ["https://x.com", "https://twitter.com"], "youtube": ["https
 
 def youtube_likes(limit: int = 50) -> dict:
     return run(_LIKES.replace("__LIMIT__", str(int(limit))))
+
+
+def youtube_all_likes(rounds: int = 60) -> dict:
+    """Every liked video the list shows (up to `rounds` loads of about 100)."""
+    return run(_LIKES_ALL.replace("__ROUNDS__", str(int(rounds))), timeout=900)
 
 
 def cookies(platform: str) -> list[dict]:

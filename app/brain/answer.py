@@ -10,12 +10,13 @@ from __future__ import annotations
 import re
 from typing import Iterator
 
-from app.brain import llm, retrieval
+from app.brain import backlog, llm, retrieval
 from app.brain.schemas import Answer
+from app.data_access import brain_backlog
 from app.prompts import load_prompt
 from app.tools.prompt_data import UNTRUSTED_DATA_RULE
 
-ANSWER_PROMPT = ("brain.answer", "v2")
+ANSWER_PROMPT = ("brain.answer", "v3")
 NO_SOURCES = "你的收藏里还没有和这个问题相关的内容。"
 
 
@@ -51,6 +52,8 @@ def build_context(found: retrieval.Retrieved) -> str:
         label = "AI 摘要" if p.kind == "summary" else "原文片段"
         saved = f"，收藏于 {item['collected_at']:%Y-%m-%d}" if item.get("collected_at") else ""
         stale = f"，可能已过时：{item.get('outdated_reason') or '有更新的内容'}" if item.get("outdated_status") else ""
+        if item.get("depth") == "coarse":
+            label = "只有标题和简介，还没精读"
         lines.append(f"[{n}] 《{item['title'] or item['canonical_url']}》（{item['platform']}，{item['author'] or '未知作者'}"
                      f"{saved}{where}，{label}{stale}）\n{p.text}")
     lines.append("</source>")
@@ -82,6 +85,8 @@ def ask_events(question: str, *, user_id: str, item_id: int | None = None) -> It
 
     yield {"type": "status", "message": "正在你的收藏里查找…"}
     found = retrieval.search(question, item_id=item_id)
+    if item_id is None:
+        brain_backlog.record_question(question, found.query_vector)  # read related old favourites first
     if not found.passages:
         yield {"type": "answer", "answer_zh": NO_SOURCES, "citations": [], "insufficient": True, "sources": 0}
         return
@@ -97,6 +102,9 @@ def ask_events(question: str, *, user_id: str, item_id: int | None = None) -> It
     checked["answer_zh"] = guard_text(checked["answer_zh"], user_id=user_id, inputs=(question,), where="brain_answer")
     for c in checked["citations"]:
         c["quote"] = guard_text(c["quote"], user_id=user_id, where="brain_answer") if c["quote"] else ""
+        c["coarse"] = found.items[c["item_id"]].get("depth") == "coarse"
+        if c["coarse"]:  # cited before it was read: read it now, outside the daily number
+            backlog.promote(c["item_id"], lane="realtime", priority=8)
     yield {"type": "answer", **checked, "sources": len(found.passages), "model": result.model}
 
 

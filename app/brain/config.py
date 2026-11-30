@@ -77,6 +77,11 @@ def concept_merge_distance() -> float:
     return _float("RECALL_CONCEPT_MERGE_DISTANCE", 0.15)
 
 
+def deep_reads_per_day() -> int:
+    """Old favourites deep-read per day (design §13.5; agreed 60 on 2026-11-30)."""
+    return _int("RECALL_DEEP_PER_DAY", 60)
+
+
 def topic_pages_per_night() -> int:
     return _int("RECALL_TOPIC_PAGES_PER_NIGHT", 40)
 
@@ -88,5 +93,5 @@ def worker_poll_s() -> float:
 def concurrency(kind: str) -> int:
     """Parallel jobs per stage: transcription is CPU/GPU bound, model calls are quota bound."""
     defaults = {"fetch": 2, "transcribe": 1, "understand": 2, "embed": 2, "link": 2, "topic_page": 1, "review": 1,
-                "backfill": 1, "sync": 1, "diagnose": 1}
+                "backfill": 1, "sync": 1, "diagnose": 1, "import": 1, "coarse": 2}
     return _int(f"RECALL_CONCURRENCY_{kind.upper()}", defaults.get(kind, 1))

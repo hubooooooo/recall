@@ -81,9 +81,8 @@ def parse_media(m: dict, folder: str) -> Optional[RawItem]:
     return None  # e.g. collections of other kinds
 
 
-def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Callable[[], None] = lambda: None
-            ) -> FetchResult:
-    """Read the owner's enabled folders newest first, down to each folder's cursor."""
+def _folders(call: Call, mid: str, source: dict) -> tuple[list[dict], dict, dict, Any]:
+    """The owner's folders, and the source config with new folders switched on."""
     data = call("/x/v3/fav/folder/created/list-all", {"up_mid": mid, "web_location": WEB_LOCATION}) or {}
     folders = data.get("list") or []
     config = dict(source.get("config") or {})
@@ -92,6 +91,19 @@ def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Calla
         entry = known.get(str(f.get("id")), {"enabled": True})  # new folders are on by default
         known[str(f.get("id"))] = {**entry, "title": f.get("title") or "", "count": f.get("media_count") or 0}
     config["folders"] = known
+    return folders, config, known, data
+
+
+def _page(call: Call, fid: str, pn: int) -> dict:
+    return call("/x/v3/fav/resource/list", {
+        "media_id": fid, "pn": pn, "ps": PAGE_SIZE, "keyword": "", "order": "mtime", "type": 0, "tid": 0,
+        "platform": "web", "web_location": WEB_LOCATION}) or {}
+
+
+def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Callable[[], None] = lambda: None
+            ) -> FetchResult:
+    """Read the owner's enabled folders newest first, down to each folder's cursor."""
+    folders, config, known, data = _folders(call, mid, source)
     cursor = dict((source.get("cursor") or {}).get("folders") or {})
     floor = int(since.timestamp())
     items: dict[str, RawItem] = {}
@@ -103,9 +115,7 @@ def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Calla
         last = int(cursor.get(fid) or floor)
         newest = last
         for pn in range(1, MAX_PAGES + 1):
-            page = call("/x/v3/fav/resource/list", {
-                "media_id": fid, "pn": pn, "ps": PAGE_SIZE, "keyword": "", "order": "mtime", "type": 0, "tid": 0,
-                "platform": "web", "web_location": WEB_LOCATION}) or {}
+            page = _page(call, fid, pn)
             medias = page.get("medias") or []
             reached = False
             for m in medias:
@@ -127,30 +137,73 @@ def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Calla
                        sample={"folders": shape(data), "contents": "ok"})
 
 
+IMPORT_PAGES = 10  # per import batch: 200 favourites
+
+
+def backfill(call: Call, mid: str, source: dict, cursor: dict, *, pages: int = IMPORT_PAGES,
+             pause: Callable[[], None] = lambda: None) -> FetchResult:
+    """One import batch: continue through the enabled folders, page by page, oldest last."""
+    folders, config, known, data = _folders(call, mid, source)
+    finished = list(cursor.get("finished") or [])
+    items: dict[str, RawItem] = {}
+    found = used = 0
+    for f in folders:
+        fid = str(f.get("id"))
+        if fid in finished or not known[fid].get("enabled", True):
+            continue
+        pn = int(cursor.get("pn") or 1) if cursor.get("folder") == fid else 1
+        while True:
+            if used >= pages:
+                return FetchResult(items=list(items.values()), cursor={"folder": fid, "pn": pn, "finished": finished},
+                                   found=found, config=config)
+            page = _page(call, fid, pn)
+            used += 1
+            for m in page.get("medias") or []:
+                found += 1
+                item = parse_media(m, known[fid]["title"])
+                if item and item.external_id not in items:
+                    items[item.external_id] = item
+            if not page.get("has_more"):
+                finished.append(fid)
+                break
+            pn += 1
+            pause()
+    return FetchResult(items=list(items.values()), cursor={"finished": finished}, found=found, config=config, done=True)
+
+
 class BilibiliFavorites:
     platform, kind, name = "bilibili", "favorites", "B 站收藏夹"
+    import_pace_s = 1800
+
+    def _open(self, context):
+        mid = next((c["value"] for c in context.cookies() if c["name"] == "DedeUserID"
+                    and c["domain"].endswith("bilibili.com")), None)
+        if not mid:
+            raise CollectorError("auth_expired", "采集浏览器里没有登录 B 站")
+        page = context.new_page()
+        try:
+            page.goto(f"https://space.bilibili.com/{mid}/favlist", wait_until="domcontentloaded", timeout=30000)
+        except Exception as exc:  # noqa: BLE001 - Playwright timeouts and connection errors
+            raise CollectorError("network", f"打不开收藏夹页面：{type(exc).__name__}") from None
+
+        def call(path: str, params: dict) -> Any:
+            got = page.evaluate(_GET_JSON, f"{API}{path}?{urlencode(params)}")
+            return check(int(got.get("status") or 0), got.get("text") or "")
+
+        nav = call("/x/web-interface/nav", {}) or {}
+        if not nav.get("isLogin"):
+            raise CollectorError("auth_expired", "B 站登录已失效")
+        return mid, call, lambda: page.wait_for_timeout(random.randint(1000, 2000))
+
+    def backfill(self, source: dict, cursor: dict) -> FetchResult:
+        with browser.session() as context:
+            mid, call, pause = self._open(context)
+            return backfill(call, mid, source, cursor, pause=pause)
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
         with browser.session() as context:
-            mid = next((c["value"] for c in context.cookies() if c["name"] == "DedeUserID"
-                        and c["domain"].endswith("bilibili.com")), None)
-            if not mid:
-                raise CollectorError("auth_expired", "采集浏览器里没有登录 B 站")
-            page = context.new_page()
-            try:
-                page.goto(f"https://space.bilibili.com/{mid}/favlist", wait_until="domcontentloaded", timeout=30000)
-            except Exception as exc:  # noqa: BLE001 - Playwright timeouts and connection errors
-                raise CollectorError("network", f"打不开收藏夹页面：{type(exc).__name__}") from None
-
-            def call(path: str, params: dict) -> Any:
-                got = page.evaluate(_GET_JSON, f"{API}{path}?{urlencode(params)}")
-                return check(int(got.get("status") or 0), got.get("text") or "")
-
-            nav = call("/x/web-interface/nav", {}) or {}
-            if not nav.get("isLogin"):
-                raise CollectorError("auth_expired", "B 站登录已失效")
-            return collect(call, mid, source, since=since,
-                           pause=lambda: page.wait_for_timeout(random.randint(1000, 2000)))
+            mid, call, pause = self._open(context)
+            return collect(call, mid, source, since=since, pause=pause)
 
 
 register(BilibiliFavorites())

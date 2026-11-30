@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 from app.data_access.brain import BrainNotification, BrainRun, BrainSource, _dumps, _now, _owner, _row
 from app.data_access.session import memory_session, write_session
 
-_JSON_FIELDS = ("config", "cursor", "sample", "diagnosis")
+_JSON_FIELDS = ("config", "cursor", "sample", "diagnosis", "import_cursor")
 
 
 def _utc(value):

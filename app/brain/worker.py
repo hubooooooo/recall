@@ -81,11 +81,12 @@ class Worker:
                 brain.enqueue_job("backfill", lane="backlog")
 
     def schedule(self) -> None:
-        from app.brain import scheduler, sync
+        from app.brain import backlog, scheduler, sync
 
         with user_scope(self.owner):
             scheduler.tick()
             sync.queue_due()
+            backlog.queue_deep_reads()
 
     def run_forever(self) -> None:
         self.prepare()

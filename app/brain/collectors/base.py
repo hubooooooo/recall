@@ -41,6 +41,7 @@ class FetchResult:
     found: int = 0  # entries looked at, new or not
     config: Optional[dict] = None  # updated source config (e.g. newly discovered folders)
     sample: Any = None  # response structure of this run, kept for later diagnosis
+    done: bool = False  # backfill only: nothing older is left to import
 
 
 class CollectorError(Exception):
@@ -57,6 +58,10 @@ class Collector(Protocol):
     name: str  # shown on the sources page, e.g. 「B 站收藏夹」
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult: ...
+
+    # Optional (phase 4): read older favourites batch by batch for the import.
+    # def backfill(self, source: dict, cursor: dict) -> FetchResult: ...   (done=True at the end)
+    # import_pace_s: seconds between import batches
 
 
 _REGISTRY: dict[tuple[str, str], Collector] = {}

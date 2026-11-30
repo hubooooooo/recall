@@ -13,7 +13,7 @@ path when ego lite is not used.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.brain.collectors import browser, ego
 from app.brain.collectors.base import CollectorError, FetchResult, RawItem, register, shape
@@ -97,8 +97,36 @@ def from_ego(data: dict) -> dict:
     return {"entries": entries, "_shape": {"keys": data.get("keys")}}
 
 
+def backfill_items(data: dict, *, now: datetime) -> FetchResult:
+    """The whole likes list as one import batch (the list carries no like times)."""
+    info = from_ego(data)
+    items = []
+    for e in info["entries"]:
+        if not e.get("id") or e.get("title") in ("[Private video]", "[Deleted video]"):
+            continue
+        thumbs = e.get("thumbnails") or []
+        items.append(RawItem("youtube", e["id"], f"https://www.youtube.com/watch?v={e['id']}", title=e.get("title") or "",
+                             author=e.get("channel") or "", cover_url=(thumbs[-1].get("url") if thumbs else "") or "",
+                             duration_s=e.get("duration")))
+    # Newest like first: give each an ordering time just below the import time, so recent likes
+    # are read first by the daily deep reading (requirements §4.5).
+    for rank, item in enumerate(items):
+        item.collected_at = now - timedelta(minutes=rank)
+    return FetchResult(items=items, cursor={"complete": bool(data.get("complete"))}, found=len(items), done=True)
+
+
 class YouTubeLikes:
     platform, kind, name = "youtube", "likes", "YouTube 赞过的视频"
+    import_pace_s = 3600
+
+    def backfill(self, source: dict, cursor: dict) -> FetchResult:
+        if not ego.enabled_for("youtube"):
+            raise CollectorError("auth_expired", "导入 YouTube 点赞需要 ego lite（Google 不允许在采集浏览器里登录）")
+        try:
+            data = ego.youtube_all_likes()
+        except ego.EgoError as exc:
+            raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
+        return backfill_items(data, now=datetime.now(timezone.utc))
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
         if ego.enabled_for("youtube"):

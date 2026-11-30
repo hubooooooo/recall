@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import random
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Iterator, Optional
 from urllib.parse import unquote
 
@@ -155,8 +155,41 @@ def from_payloads(payloads: list, source: dict, *, since: datetime, owner: str) 
     return FetchResult(items=items, cursor=cursor, found=len(tweets), sample={"timeline": shape(payloads[0])})
 
 
+IMPORT_SCREENS = 40  # per tab and batch for the import (about 800 posts)
+EPOCH = datetime(2006, 1, 1, tzinfo=timezone.utc)
+
+
 class XOwnPosts:
     platform, kind, name = "x", "own_posts", "X 我的发帖和转推"
+    import_pace_s = 3600
+
+    def backfill(self, source: dict, cursor: dict) -> FetchResult:
+        """One profile tab per batch, as far back as the timeline goes (X rate-limits deep
+        scrolling, so the posts and reposts tabs go an hour apart). Older history can come
+        from X's own archive (scripts/recall_import_x_archive.py)."""
+        if not ego.enabled_for("x"):
+            result = self.fetch({}, since=EPOCH)
+            return FetchResult(items=result.items, cursor={}, found=result.found, done=True)
+        done_tabs = list(cursor.get("tabs_done") or [])
+        tab = next((t for t in ("", "/reposts") if t not in done_tabs), None)
+        if tab is None:
+            return FetchResult(items=[], cursor=cursor, done=True)
+        try:
+            data = ego.x_timeline(EPOCH.isoformat(), TIMELINE.pattern, IMPORT_SCREENS, tabs=(tab,))
+        except ego.EgoError as exc:
+            raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
+        if not data.get("signedIn"):
+            raise CollectorError("auth_expired", "ego lite 里没有登录 X")
+        payloads = data.get("appended") or []
+        if not payloads:
+            if data.get("rateLimited"):
+                raise CollectorError("rate_limited", "X 暂时限制了访问（429），稍后继续导入")
+            raise CollectorError("schema_changed", "X 主页没有加载时间线数据")
+        owner = str(data.get("uid") or "") or owner_from_payloads(payloads)
+        tweets = [t for p in payloads for t in timeline_tweets(p)]
+        done_tabs.append(tab)  # a tab cut short by a 429 keeps what it read; the archive covers the rest
+        return FetchResult(items=to_items(tweets, owner), cursor={"tabs_done": done_tabs}, found=len(tweets),
+                           done=len(done_tabs) == 2, sample={"rate_limited": bool(data.get("rateLimited"))})
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
         last = (source.get("cursor") or {}).get("last_at")
@@ -170,8 +203,8 @@ class XOwnPosts:
                 raise CollectorError("auth_expired", "ego lite 里没有登录 X")
             if "/login" in (data.get("url") or ""):
                 raise CollectorError("auth_expired", "X 登录已失效")
-            owner = str(data.get("uid") or "") or owner_from_payloads(data.get("bodies") or [])
-            return from_payloads(data.get("bodies") or [], source, since=since, owner=owner)
+            owner = str(data.get("uid") or "") or owner_from_payloads(data.get("appended") or [])
+            return from_payloads(data.get("appended") or [], source, since=since, owner=owner)
         with browser.session() as context:
             cookies = [c for c in context.cookies() if c["domain"].endswith(("x.com", "twitter.com"))]
             owner = owner_id_from(cookies)

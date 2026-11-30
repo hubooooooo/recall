@@ -35,7 +35,8 @@ CATEGORY_CODES = tuple(code for code, _, _ in CATEGORIES)
 # Phase 1 shipped other codes and names; ensure_categories() moves them over.
 LEGACY_CATEGORY_CODES = {"work": "growth", "other": "life"}
 LEGACY_CATEGORY_NAMES = {"life": "人生观与思考"}
-STAGES = ("queued", "fetching", "transcribing", "understanding", "embedding", "linking", "done", "failed")
+STAGES = ("queued", "fetching", "transcribing", "understanding", "embedding", "linking", "done", "failed", "coarse")
+DEPTHS = ("deep", "coarse")  # coarse: imported old favourite, searchable by its metadata only (design §13.5)
 RELATIONS = ("same_concept", "supports", "contradicts", "extends", "updates")
 LANES = ("realtime", "backlog")
 
@@ -87,6 +88,8 @@ class BrainItem(Base):
     outdated_reason: Mapped[str] = mapped_column(Text, default="")
     outdated_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
     superseded_by: Mapped[int | None] = mapped_column(Integer, default=None)  # the newer item
+    depth: Mapped[str] = mapped_column(String(16), default="deep")  # deep / coarse
+    priority: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, onupdate=_now)
 
 
@@ -289,6 +292,11 @@ class BrainSource(Base):
     consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
     failing_since: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
     notified_kind: Mapped[str] = mapped_column(String(32), default="")  # one push per failure episode
+    import_status: Mapped[str] = mapped_column(String(32), default="")  # "" / running / paused / done
+    import_cursor_json: Mapped[str] = mapped_column(Text, default="{}")
+    imported: Mapped[int] = mapped_column(Integer, default=0)
+    import_started_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    import_done_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
 
 
@@ -324,6 +332,18 @@ class BrainNotification(Base):
     url: Mapped[str] = mapped_column(Text, default="")
     delivered: Mapped[int] = mapped_column(Integer, default=0)  # subscriptions that accepted it
     error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
+
+
+class BrainQuestion(Base):
+    """Recent questions, to read related old favourites first (requirements §4.5)."""
+
+    __tablename__ = "brain_questions"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    text: Mapped[str] = mapped_column(Text, default="")
+    embedding: Mapped[bytes | None] = mapped_column(LargeBinary, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
 
 

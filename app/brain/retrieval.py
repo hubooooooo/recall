@@ -36,6 +36,7 @@ class Retrieved:
     passages: list[Passage] = field(default_factory=list)
     used_vector: bool = True
     topics: list[dict] = field(default_factory=list)  # topics the question matched
+    query_vector: bytes | None = None
 
 
 def _query_vector(query: str) -> bytes | None:
@@ -102,4 +103,4 @@ def search(query: str, *, item_id: int | None = None, max_items: int = 6, chunks
         order = {cid: n for n, cid in enumerate(chunk_ids)}
         for c in sorted(chunks, key=lambda c: order.get(c["id"], c["seq"])):
             passages.append(Passage(iid, "chunk", c["text"], c.get("t_start"), c["id"]))
-    return Retrieved(items=items, passages=passages, used_vector=blob is not None, topics=matched)
+    return Retrieved(items=items, passages=passages, used_vector=blob is not None, topics=matched, query_vector=blob)

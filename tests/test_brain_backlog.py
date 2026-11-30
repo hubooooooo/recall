@@ -1,0 +1,190 @@
+"""Old favourites: import batches, coarse indexing, daily deep reading (design §13.5)."""
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app import db
+from app.brain import backlog, config, knowledge, llm, notify, retrieval
+from app.brain.collectors import base, bilibili, ego, x, youtube
+from app.brain.worker import Worker
+from app.data_access import brain, brain_backlog, brain_search, brain_sync, current_user, user_scope
+from app.gateway.embeddings import vector_blob
+from tests.test_brain_collectors import NOW, media, timeline, tweet
+from tests.test_brain_pipeline import fake_vector
+
+
+@pytest.fixture
+def owner(monkeypatch):
+    db.init_db()
+    monkeypatch.setattr(knowledge, "embed", lambda text: vector_blob(fake_vector(text)))
+    monkeypatch.setattr(notify, "send", lambda *a, **k: {"delivered": 0, "error": ""})
+    with user_scope("u-" + uuid.uuid4().hex):
+        brain.ensure_categories()
+        yield
+
+
+def raw(ext, days, text="简介文字"):
+    return base.RawItem("bilibili", ext, f"https://www.bilibili.com/video/{ext}", title=f"旧视频 {ext}",
+                        author="UP", collected_at=NOW - timedelta(days=days), text=text)
+
+
+def run(kinds=("import", "coarse")):
+    Worker(current_user(), kinds=kinds).drain()
+
+
+def test_import_batches_store_coarse_items_that_are_searchable(owner, monkeypatch):
+    batches = [base.FetchResult(items=[raw("BV1", 400, "讲 量化 投资 的 入门"), raw("BV2", 30)], cursor={"pn": 2}),
+               base.FetchResult(items=[raw("BV3", 900), raw("BV1", 400)], cursor={"finished": ["1"]}, done=True)]
+
+    class Fake:
+        platform, kind, name, import_pace_s = "bilibili", "favorites", "B 站收藏夹", 0
+
+        def backfill(self, source, cursor):
+            return batches.pop(0)
+    monkeypatch.setattr(base, "collectors", lambda: {("bilibili", "favorites"): Fake()})
+    shared, _ = brain.upsert_item(platform="bilibili", external_id="BV2", canonical_url="u", via="share")
+    source = brain_sync.ensure_source("bilibili", "favorites")
+    backlog.start_import(source["id"])
+    run()
+    source = brain_sync.get_source(source["id"])
+    assert (source["import_status"], source["imported"], source["import_cursor"]) == ("done", 2, {"finished": ["1"]})
+    items = {i["external_id"]: i for i in brain.list_items()}
+    assert (items["BV1"]["depth"], items["BV1"]["stage"], items["BV1"]["via"]) == ("coarse", "coarse", "import")
+    assert items["BV2"]["depth"] == "deep" and items["BV2"]["via"] == "share"  # already there: untouched
+    assert brain_search.search_text("量化 投资")[0]["item_id"] == items["BV1"]["id"]
+    assert len(brain.item_chunks(items["BV1"]["id"])) == 1 and brain.get_item_vector(items["BV1"]["id"])
+    assert brain.job_counts().get("fetch") is None  # coarse only: no download, no model call
+    assert brain_backlog.depth_counts()["bilibili"] == {"deep": 0, "coarse": 2, "reading": 0, "failed": 0}
+
+
+def test_pausing_stops_the_import(owner, monkeypatch):
+    class Fake:
+        platform, kind, name, import_pace_s = "bilibili", "favorites", "B 站收藏夹", 3600
+        calls = 0
+
+        def backfill(self, source, cursor):
+            Fake.calls += 1
+            return base.FetchResult(items=[raw(f"BV{Fake.calls}", 10)], cursor={"pn": Fake.calls + 1})
+    monkeypatch.setattr(base, "collectors", lambda: {("bilibili", "favorites"): Fake()})
+    source = brain_sync.ensure_source("bilibili", "favorites")
+    backlog.start_import(source["id"])
+    run()
+    assert Fake.calls == 1  # the next batch waits an hour
+    backlog.pause_import(source["id"])
+    from sqlalchemy import update
+
+    from app.data_access.brain import BrainJob
+    from app.data_access.session import write_session
+    with write_session() as session:  # make the waiting batch due now
+        session.execute(update(BrainJob).where(BrainJob.kind == "import").values(run_after=NOW - timedelta(days=1)))
+    run()
+    assert Fake.calls == 1 and brain_sync.get_source(source["id"])["import_status"] == "paused"
+    backlog.start_import(source["id"])  # resume
+    run()
+    assert Fake.calls == 2 and brain_sync.get_source(source["id"])["imported"] == 2
+
+
+def test_daily_deep_reads_follow_the_priority_order(owner, monkeypatch):
+    monkeypatch.setattr(config, "deep_reads_per_day", lambda: 3)
+    ids = {}
+    for ext, days in (("old_a", 800), ("old_b", 700), ("recent", 10), ("asked", 600)):
+        item, _ = brain.upsert_item(platform="bilibili", external_id=ext, canonical_url=f"u/{ext}", depth="coarse",
+                                    collected_at=NOW - timedelta(days=days), title=ext)
+        brain.update_item(item["id"], stage="coarse")
+        text = "量子 计算 入门" if ext == "asked" else f"无关 内容 {ext}"
+        brain.set_item_vector(item["id"], vector_blob(fake_vector(text)))
+        ids[ext] = item["id"]
+    brain_backlog.record_question("量子 计算 入门", vector_blob(fake_vector("量子 计算 入门")))
+    assert brain_backlog.pick_for_deep_reading(3, now=NOW) == [ids["recent"], ids["asked"], ids["old_b"]]
+    assert backlog.queue_deep_reads(now=NOW) == 3
+    assert backlog.queue_deep_reads(now=NOW) == 0  # today's number is used up
+    assert {j["kind"] for j in brain.item_jobs(ids["recent"])} == {"fetch"}
+    assert brain.item_jobs(ids["recent"])[0]["lane"] == "backlog" and brain.get_item(ids["recent"])["stage"] == "queued"
+    assert brain_backlog.deep_reads_in_progress() == 3
+    assert not backlog.promote(ids["recent"], lane="realtime")  # already picked
+    assert backlog.promote(ids["old_a"], lane="realtime")  # a question cites it: read now, outside the count
+    assert brain.item_jobs(ids["old_a"])[0]["lane"] == "realtime"
+
+
+def test_finishing_the_pipeline_makes_an_item_deep(owner, monkeypatch):
+    from app.brain import jobs
+
+    item, _ = brain.upsert_item(platform="bilibili", external_id="d", canonical_url="u", depth="coarse")
+    brain.update_item(item["id"], stage="coarse")
+    backlog.promote(item["id"], lane="backlog")
+    monkeypatch.setitem(jobs._HANDLERS, "fetch", lambda job: None)
+    Worker(current_user(), kinds=("fetch",)).drain()
+    assert (brain.get_item(item["id"])["stage"], brain.get_item(item["id"])["depth"]) == ("done", "deep")
+
+
+def test_answers_mark_coarse_sources_and_read_them_at_once(owner, monkeypatch):
+    from app.brain import answer
+    from app.brain.schemas import Answer
+
+    class Emb:
+        def __init__(self, text):
+            self.vector, self.model = fake_vector(text), "fake"
+    monkeypatch.setattr(retrieval.embeddings, "embed_for_task", lambda text, task: Emb(text))
+    monkeypatch.setattr(llm, "configured", lambda task: True)
+    seen = {}
+
+    def fake_run(task, system, user, model, *, lane="realtime", timeout=None):
+        seen["user"] = user
+        return llm.LLMResult(value=Answer(answer_zh="有一条讲量化 [1]", citations=[{"source": 1}]), model="m", tokens=1)
+    monkeypatch.setattr(answer.llm, "run", fake_run)
+    backlog.ingest_coarse([raw("BVq", 500, "量化 投资 入门 讲解")])
+    run(("coarse",))
+    final = answer.ask("量化 投资 入门", user_id=current_user())
+    assert "只有标题和简介，还没精读" in seen["user"]
+    assert final["citations"][0]["coarse"] is True
+    cited = brain.get_item(final["citations"][0]["item_id"])
+    assert cited["stage"] == "queued" and brain.item_jobs(cited["id"])[-1]["lane"] == "realtime"
+    assert brain_backlog.recent_question_vectors()  # the question is remembered for prioritising
+
+
+def test_bilibili_backfill_continues_page_by_page():
+    pages = {("11", n): {"medias": [media(f"BV{n}{i}", 100 * n + i) for i in range(2)], "has_more": n < 3}
+             for n in (1, 2, 3)}
+    pages[("22", 1)] = {"medias": [media("BVc", 5)], "has_more": False}
+
+    def call(path, params):
+        if path.endswith("list-all"):
+            return {"list": [{"id": 11, "title": "默认", "media_count": 6}, {"id": 22, "title": "C", "media_count": 1}]}
+        return pages[(params["media_id"], params["pn"])]
+    first = bilibili.backfill(call, "42", {}, {}, pages=2)
+    assert [i.external_id for i in first.items] == ["BV10", "BV11", "BV20", "BV21"] and not first.done
+    assert first.cursor == {"folder": "11", "pn": 3, "finished": []}
+    second = bilibili.backfill(call, "42", {"config": first.config}, first.cursor, pages=2)
+    assert [i.external_id for i in second.items] == ["BV30", "BV31", "BVc"] and second.done
+    assert second.cursor == {"finished": ["11", "22"]}
+
+
+def test_youtube_backfill_orders_likes_newest_first():
+    data = {"signedIn": True, "complete": True, "items": [{"id": "new", "title": "a"}, {"id": "old", "title": "b"},
+                                                          {"id": "p", "title": "[Private video]"}]}
+    result = youtube.backfill_items(data, now=NOW)
+    assert [i.external_id for i in result.items] == ["new", "old"] and result.done
+    assert result.items[0].collected_at > result.items[1].collected_at
+
+
+def test_x_backfill_reads_one_tab_per_batch(monkeypatch):
+    calls = []
+
+    def fake_timeline(floor, pattern, screens, tabs):
+        calls.append(tabs)
+        if tabs == ("/reposts",) and len(calls) == 2:
+            return {"signedIn": True, "uid": "1", "appended": [], "rateLimited": True}
+        body = timeline(tweet("110", "我自己写的一段比较长的观点，讲 RAG 的检索质量", days=400))
+        return {"signedIn": True, "uid": "1", "appended": [body], "rateLimited": False}
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    monkeypatch.setattr(ego, "x_timeline", fake_timeline)
+    collector = x.XOwnPosts()
+    first = collector.backfill({}, {})
+    assert calls[-1] == ("",) and first.cursor == {"tabs_done": [""]} and not first.done and len(first.items) == 1
+    with pytest.raises(base.CollectorError) as exc:  # reposts tab rate-limited: try again later
+        collector.backfill({}, first.cursor)
+    assert exc.value.kind == "rate_limited"
+    last = collector.backfill({}, first.cursor)
+    assert calls[-1] == ("/reposts",) and last.done and last.cursor == {"tabs_done": ["", "/reposts"]}
