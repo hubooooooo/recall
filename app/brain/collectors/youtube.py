@@ -5,12 +5,17 @@ browser's cookies, as a flat list: no video is downloaded here. The list is orde
 by when each video was liked but carries no like time, so the cursor is the list of
 ids seen last time: new likes are the entries above the first known one. The first
 sync only records the current list (older likes are imported in phase 4).
+
+Google will not sign in inside the automated collection browser, so by default the
+list is read in the owner's own ego lite browser, where YouTube is already signed in
+(app.brain.collectors.ego); yt-dlp with the collection browser's cookies remains the
+path when ego lite is not used.
 """
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from app.brain.collectors import browser
+from app.brain.collectors import browser, ego
 from app.brain.collectors.base import CollectorError, FetchResult, RawItem, register, shape
 
 LIKES_URL = "https://www.youtube.com/playlist?list=LL"
@@ -65,10 +70,43 @@ def collect(info: dict, source: dict, *, now: datetime) -> FetchResult:
     return FetchResult(items=items, cursor=cursor, found=len(entries), sample={"likes": shape(info)})
 
 
+def seconds(clock: str) -> float | None:
+    try:
+        parts = [int(p) for p in clock.split(":")]
+    except ValueError:
+        return None
+    total = 0
+    for part in parts:
+        total = total * 60 + part
+    return float(total) if parts else None
+
+
+def from_ego(data: dict) -> dict:
+    """ego lite's reading of the likes page → the yt-dlp-like shape collect() takes."""
+    if not data.get("signedIn"):
+        raise CollectorError("auth_expired", "ego lite 里没有登录 YouTube")
+    if data.get("error") or not isinstance(data.get("items"), list):
+        raise CollectorError("schema_changed", "点赞页里没找到视频列表", sample=shape(data))
+    entries = []
+    for item in data["items"]:
+        if not item.get("id") or (item.get("type") and item["type"] != "LOCKUP_CONTENT_TYPE_VIDEO"):
+            continue
+        entries.append({"id": item["id"], "title": item.get("title") or "", "channel": item.get("channel") or "",
+                        "duration": seconds(item.get("duration") or ""),
+                        "thumbnails": [{"url": item["thumb"]}] if item.get("thumb") else []})
+    return {"entries": entries, "_shape": {"keys": data.get("keys")}}
+
+
 class YouTubeLikes:
     platform, kind, name = "youtube", "likes", "YouTube 赞过的视频"
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
+        if ego.enabled_for("youtube"):
+            try:
+                info = from_ego(ego.youtube_likes(WINDOW))
+            except ego.EgoError as exc:
+                raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
+            return collect(info, source, now=datetime.now(timezone.utc))
         with browser.cookies_file("youtube") as cookies:
             if not cookies:
                 raise CollectorError("auth_expired", "采集浏览器里没有登录 YouTube")

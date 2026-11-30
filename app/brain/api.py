@@ -397,9 +397,9 @@ def _source_view(source: dict) -> dict:
 
     runs = brain_sync.recent_runs(source["id"], limit=8)
     diagnosis = next((r.get("diagnosis") for r in runs if not r["ok"] and r.get("diagnosis")), None)
-    login = sync.LOGIN_COMMAND.format(platform=source["platform"])
+    hint = sync.login_hint(source["platform"])
     return {**{k: v for k, v in source.items() if k not in ("cursor",)}, "name": sync.describe(source),
-            "login_command": login, "diagnosis": diagnosis,
+            "login_command": hint["command"], "login_text": hint["text"], "diagnosis": diagnosis,
             "runs": [{k: r[k] for k in ("id", "started_at", "finished_at", "ok", "found", "new", "error_kind",
                                          "error_detail")} for r in runs]}
 

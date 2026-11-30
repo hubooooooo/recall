@@ -152,3 +152,31 @@ def test_response_shapes_keep_no_values():
     sample = base.shape({"token": "secret", "list": [{"title": "私人标题", "n": 1}], "ok": True})
     assert sample == {"token": "str", "list": [{"title": "str", "n": "int"}], "ok": "bool"}
     assert "secret" not in json.dumps(sample, ensure_ascii=False)
+
+
+def test_youtube_likes_read_in_ego_lite():
+    data = {"signedIn": True, "keys": ["lockupViewModel"], "items": [
+        {"id": "abc", "type": "LOCKUP_CONTENT_TYPE_VIDEO", "title": "t", "channel": "c", "duration": "1:02:03",
+         "thumb": "https://i.ytimg.com/x.jpg"},
+        {"id": "pl", "type": "LOCKUP_CONTENT_TYPE_PLAYLIST", "title": "not a video"}]}
+    info = youtube.from_ego(data)
+    assert info["entries"] == [{"id": "abc", "title": "t", "channel": "c", "duration": 3723.0,
+                                "thumbnails": [{"url": "https://i.ytimg.com/x.jpg"}]}]
+    assert youtube.seconds("44:31") == 2671.0 and youtube.seconds("") is None
+    with pytest.raises(base.CollectorError) as exc:
+        youtube.from_ego({"signedIn": False})
+    assert exc.value.kind == "auth_expired"
+    with pytest.raises(base.CollectorError) as exc:
+        youtube.from_ego({"signedIn": True, "error": "no_list"})
+    assert exc.value.kind == "schema_changed"
+
+
+def test_ego_is_opt_out_and_scripts_close_their_space(monkeypatch):
+    from app.brain.collectors import ego
+
+    monkeypatch.setattr(ego, "binary", lambda: "/usr/local/bin/ego-browser")
+    assert ego.enabled_for("youtube") and not ego.enabled_for("x")
+    monkeypatch.setenv("RECALL_EGO_PLATFORMS", "")
+    assert not ego.enabled_for("youtube")
+    for script in (ego._LIKES, ego._COOKIES):
+        assert "finish({ keep: [] })" in script and "click(" not in script and "fill(" not in script

@@ -143,10 +143,22 @@ def should_push(source: dict, kind: str, fails: int, failing_for: timedelta) -> 
     return True
 
 
+def login_hint(platform: str) -> dict:
+    """How the owner logs this platform in: a command for the collection browser, or ego lite."""
+    from app.brain.collectors import ego
+
+    if ego.enabled_for(platform):
+        name = PLATFORM_NAMES.get(platform, platform)
+        return {"text": f"在这台 Mac 的 ego lite 浏览器里登录 {name}（Recall 用它的登录状态读取）", "command": ""}
+    return {"text": "在 Mac 的终端里运行：", "command": LOGIN_COMMAND.format(platform=platform)}
+
+
 def advice(platform: str, kind: str) -> str:
     name = PLATFORM_NAMES.get(platform, platform)
     if kind == "auth_expired":
-        return f"{name} 的登录过期了。请在 Mac 上运行 {LOGIN_COMMAND.format(platform=platform)} 重新登录。"
+        hint = login_hint(platform)
+        how = f"请在 Mac 上运行 {hint['command']} 重新登录" if hint["command"] else hint["text"].split("（")[0]
+        return f"{name} 的登录过期了。{how}。"
     if kind == "rate_limited":
         return f"{name} 暂时限制了访问，已自动拉长同步间隔，恢复后会继续。一般不用处理。"
     if kind == "network":
