@@ -111,11 +111,15 @@ class Worker:
     def drain(self, timeout_s: float = 60.0) -> None:
         """Run until no job is runnable or running (tests and one-off imports)."""
         deadline = time.monotonic() + timeout_s
+        idle = 0
         while time.monotonic() < deadline:
             started = self.tick()
             with self.lock:
                 busy = bool(self.running)
-            if not started and not busy:
+            # A job may finish (and queue its follow-up) between tick() and the busy check:
+            # only stop after two idle rounds in a row, so that follow-up is claimed too.
+            idle = idle + 1 if not started and not busy else 0
+            if idle >= 2:
                 return
             time.sleep(0.05)
         raise TimeoutError("brain jobs did not finish in time")
