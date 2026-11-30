@@ -19,6 +19,9 @@ log = logging.getLogger("app.brain.jobs")
 
 # Stage order and the item stage shown while each job runs.
 PIPELINE = ("fetch", "transcribe", "understand", "embed", "link")
+# Jobs outside the per-item pipeline: topic pages, outdated reviews, phase-2 backfill.
+MAINTENANCE = ("topic_page", "review", "backfill")
+ALL_KINDS = PIPELINE + MAINTENANCE
 RUNNING_STAGE = {"fetch": "fetching", "transcribe": "transcribing", "understand": "understanding",
                  "embed": "embedding", "link": "linking"}
 

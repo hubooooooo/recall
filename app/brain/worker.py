@@ -20,10 +20,11 @@ from app.data_access import brain, user_scope
 
 log = logging.getLogger("app.brain.worker")
 LEASE_S = 900
+SCHEDULE_EVERY_S = 60
 
 
 class Worker:
-    def __init__(self, owner: str, *, kinds: tuple[str, ...] = jobs.PIPELINE):
+    def __init__(self, owner: str, *, kinds: tuple[str, ...] = jobs.ALL_KINDS):
         self.owner = owner
         self.kinds = kinds
         self.stop = threading.Event()
@@ -69,13 +70,30 @@ class Worker:
             for job_id in ids:
                 brain.extend_lease(job_id, LEASE_S)
 
-    def run_forever(self) -> None:
+    def prepare(self) -> None:
+        """Start-up housekeeping: categories, and the phase-2 backfill when old data needs it."""
+        from app.brain import knowledge
+
         with user_scope(self.owner):
             brain.ensure_categories()
-        last_renew = time.monotonic()
+            if knowledge.backfill_needed():
+                brain.enqueue_job("backfill", lane="backlog")
+
+    def schedule(self) -> None:
+        from app.brain import scheduler
+
+        with user_scope(self.owner):
+            scheduler.tick()
+
+    def run_forever(self) -> None:
+        self.prepare()
+        last_renew = last_schedule = 0.0
         log.info("brain worker started for owner %s…", self.owner[:10])
         while not self.stop.is_set():
             try:
+                if time.monotonic() - last_schedule > SCHEDULE_EVERY_S:
+                    last_schedule = time.monotonic()
+                    self.schedule()
                 started = self.tick()
                 if time.monotonic() - last_renew > LEASE_S / 3:
                     self.renew_leases()

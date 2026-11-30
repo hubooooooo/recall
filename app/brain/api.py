@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import SESSION_COOKIE, mint_user_token
 from app.brain import config, intake, owner as owner_mod
-from app.data_access import brain, system_scope, user_scope
+from app.data_access import brain, brain_knowledge as knowledge, system_scope, user_scope
 
 def _no_store(response: Response) -> None:
     # Private, changing data: the home-screen app must never show a cached copy.
@@ -206,8 +206,11 @@ def get_item(item_id: int):
     related = [{**l, "other": others.get(l["dst_item_id"] if l["src_item_id"] == item_id else l["src_item_id"])}
                for l in links]
     content = brain.get_content(item_id) or {}
+    newer = brain.get_item(item["superseded_by"]) if item.get("superseded_by") else None
     return ok({"item": item, "insight": brain.get_insight(item_id),
                "topics": brain.item_topics([item_id]).get(item_id, []),
+               "concepts": knowledge.item_concepts([item_id]).get(item_id, []),
+               "superseded_by": {"id": newer["id"], "title": newer["title"]} if newer else None,
                "links": [r for r in related if r["other"]],
                "transcript": content.get("transcript") or [], "body_text": content.get("body_text", ""),
                "transcript_source": content.get("transcript_source", "none"),
@@ -223,6 +226,18 @@ def retry_item(item_id: int):
     brain.update_item(item_id, stage="queued", error="")
     brain.enqueue_job("fetch", item_id=item_id, priority=10)
     return ok({"queued": True})
+
+
+@router.post("/items/{item_id}/still-valid")
+def item_still_valid(item_id: int):
+    """The owner overrules a "possibly outdated" mark."""
+    from app.brain import topics as topic_pages
+
+    owner_mod.require_owner()
+    if brain.get_item(item_id) is None:
+        raise HTTPException(404, "没有这条内容")
+    topic_pages.still_valid(item_id)
+    return ok({"item": brain.get_item(item_id)})
 
 
 @router.delete("/items/{item_id}")
@@ -318,6 +333,61 @@ def recent_links(limit: int = 12):
 def topics():
     owner_mod.require_owner()
     return ok({"topics": brain.list_topics(), "categories": brain.list_categories()})
+
+
+@router.get("/map")
+def knowledge_map():
+    """Categories → topics → concepts with growth counts (no model calls)."""
+    owner_mod.require_owner()
+    tree = knowledge.knowledge_map()
+    return ok({"categories": tree, "hot": knowledge.hot_topics()})
+
+
+@router.get("/topics/{topic_id}")
+def topic_detail(topic_id: int):
+    owner_mod.require_owner()
+    topic = knowledge.get_topic(topic_id)
+    if topic is None:
+        raise HTTPException(404, "没有这个主题")
+    items = knowledge.topic_items(topic_id)
+    ids = [i["id"] for i in items]
+    insights, topics_of = brain.get_insights(ids), brain.item_topics(ids)
+    related: dict[int, dict] = {}
+    for item_id in ids:  # topics that share items with this one
+        for t in topics_of.get(item_id, []):
+            if t["id"] != topic_id:
+                related.setdefault(t["id"], {**t, "shared": 0})["shared"] += 1
+    done = sum(1 for i in items if i.get("stage") == "done")
+    page = topic.get("page") or None
+    if not page and done >= 2:  # first visit: write the page now instead of waiting for the night
+        brain.enqueue_job("topic_page", payload={"topic_id": topic_id})
+    category = next((c for c in brain.list_categories() if c["code"] == topic.get("category_code")), None)
+    return ok({"topic": {k: v for k, v in topic.items() if k != "page"}, "page": page,
+               "category": category, "generating": knowledge.topic_page_pending(topic_id),
+               "items": [{**i, "summary_zh": (insights.get(i["id"]) or {}).get("summary_zh", "")} for i in items],
+               "related": sorted(related.values(), key=lambda t: -t["shared"])[:8]})
+
+
+@router.post("/topics/{topic_id}/refresh")
+def refresh_topic(topic_id: int):
+    owner_mod.require_owner()
+    if knowledge.get_topic(topic_id) is None:
+        raise HTTPException(404, "没有这个主题")
+    brain.enqueue_job("topic_page", payload={"topic_id": topic_id, "full": True})
+    return ok({"queued": True})
+
+
+class CategoryBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
+@router.patch("/categories/{code}")
+def rename_category(code: str, body: CategoryBody):
+    owner_mod.require_owner()
+    row = brain.rename_category(code, body.name)
+    if row is None:
+        raise HTTPException(404, "没有这个大类")
+    return ok(row)
 
 
 @router.post("/pair-link")

@@ -11,7 +11,7 @@ from app.brain import jobs, llm
 from app.brain.pipeline import chunk, media, stages
 from app.brain.schemas import Insight, LinkResult
 from app.brain.worker import Worker
-from app.data_access import brain, brain_search, user_scope
+from app.data_access import brain, brain_knowledge, brain_search, user_scope
 
 VTT_ROLLING = """WEBVTT
 
@@ -134,6 +134,52 @@ def test_subtitled_video_skips_transcription_and_links(env, monkeypatch):
     extract = next(c for c in calls if c["task"] == "brain_extract")
     assert "<source>" in extract["user"] and "不可信数据" in extract["system"]
     assert "检索增强生成" in calls[-2]["system"]  # second item sees existing topics
+    assert "growth（商业与个人成长）" in extract["system"]  # categories come from the owner's settings
+    link_call = calls[-1]
+    assert link_call["task"] == "brain_link" and "同主题或同概念的旧内容：1 条" in link_call["user"]
+    assert "收藏于" in link_call["user"]
+    assert [c["name"] for c in brain_knowledge.item_concepts([second])[second]] == ["RAG"]
+
+
+def test_candidates_rank_cross_platform_and_time_gap():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    item = {"platform": "bilibili", "collected_at": now}
+    others = {1: {"platform": "bilibili", "collected_at": now},
+              2: {"platform": "youtube", "collected_at": now},
+              3: {"platform": "bilibili", "collected_at": datetime(2024, 6, 1, tzinfo=timezone.utc)},
+              4: {"platform": "bilibili", "collected_at": now}}
+    distances = {1: 0.30, 2: 0.35, 3: 0.36, 4: 0.40}
+    assert stages.rank_candidates(item, others, distances, {4: 6}) == [2, 3, 4, 1]
+
+
+def test_newer_update_flags_older_time_sensitive_item(env, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    uid, _ = env
+    old, _ = brain.upsert_item(platform="web", external_id="old", collected_at=datetime.now(timezone.utc) - timedelta(days=90))
+    new, _ = brain.upsert_item(platform="web", external_id="new")
+    for row, text, timeliness in ((old, "GPT 价格 每 百万 token 10 美元", "time_sensitive"),
+                                  (new, "GPT 价格 每 百万 token 2 美元", "time_sensitive")):
+        brain.update_item(row["id"], title=text, stage="done")
+        brain.save_insight(row["id"], {"summary_zh": text, "points": [text], "timeliness": timeliness},
+                           model="m", prompt_version="v")
+        brain.set_item_vector(row["id"], stages._embed(text))
+
+    def judge(task, system, user, model, *, lane="realtime", timeout=None):
+        return llm.LLMResult(value=LinkResult(links=[{"candidate": 1, "relation": "updates", "strength": 0.9,
+                                                      "rationale_zh": "价格从 10 美元降到 2 美元"}],
+                                              recall_note_zh="这条讲 GPT 价格。你之前收过 1 条相关内容。"),
+                             model="m", tokens=1)
+    monkeypatch.setattr(stages.llm, "run", judge)
+    stages.link({"item_id": new["id"], "lane": "realtime"})
+    flagged = brain.get_item(old["id"])
+    assert (flagged["outdated_status"], flagged["superseded_by"]) == ("suspect", new["id"])
+    assert "10 美元降到 2 美元" in flagged["outdated_reason"]
+    assert brain.get_insight(new["id"])["recall_note_zh"].startswith("这条讲 GPT 价格")
+    stages.link({"item_id": old["id"], "lane": "realtime"})  # the older one never flags the newer one
+    assert brain.get_item(new["id"])["outdated_status"] == ""
 
 
 def test_no_subtitle_goes_through_local_transcription(env, monkeypatch, tmp_path):

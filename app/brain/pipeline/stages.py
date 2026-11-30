@@ -14,7 +14,7 @@ from app.brain.collectors import browser
 from app.brain.jobs import Deferred, Permanent, handler
 from app.brain.pipeline import chunk, media
 from app.brain.schemas import Insight, LinkResult
-from app.data_access import brain, brain_search
+from app.data_access import brain, brain_knowledge, brain_search
 from app.gateway import embeddings  # noqa: F401 - tests patch stages.embeddings
 from app.prompts import load_prompt
 from app.tools.prompt_data import UNTRUSTED_DATA_RULE
@@ -22,7 +22,7 @@ from app.tools.prompt_data import UNTRUSTED_DATA_RULE
 log = logging.getLogger("app.brain.stages")
 MAX_UNDERSTAND_CHARS = 60_000
 EXTRACT_PROMPT = ("brain.extract", "v2")
-LINK_PROMPT = ("brain.link", "v1")
+LINK_PROMPT = ("brain.link", "v2")
 
 
 def _item(job: dict) -> dict:
@@ -223,26 +223,68 @@ def link_threshold() -> float:
     return float(os.getenv("RECALL_LINK_MAX_DISTANCE") or 0.5)
 
 
+MAX_CANDIDATES = 10
+PLATFORM_NAMES = {"youtube": "YouTube", "bilibili": "B 站", "douyin": "抖音", "xiaoyuzhou": "小宇宙", "x": "X",
+                  "web": "网页"}
+
+
+def _when(item: dict):
+    return item.get("published_at") or item.get("collected_at")
+
+
+def rank_candidates(item: dict, others: dict[int, dict], distances: dict[int, float],
+                    shared: dict[int, int]) -> list[int]:
+    """Design §7.2: similarity, plus a bonus for another platform and for a long time gap."""
+    mine = _when(item)
+
+    def score(oid: int) -> float:
+        other = others[oid]
+        value = 1.0 - distances.get(oid, 0.6) + 0.02 * shared.get(oid, 0)
+        if other.get("platform") != item.get("platform"):
+            value += 0.1
+        theirs = _when(other)
+        if mine and theirs:
+            value += min(0.1, abs((mine - theirs).days) / 730 * 0.1)
+        return value
+    return sorted(others, key=lambda oid: (-score(oid), -oid))[:MAX_CANDIDATES]
+
+
+def _is_older(a: dict, b: dict) -> bool:
+    wa, wb = _when(a), _when(b)
+    return bool(wa and wb and wa < wb)
+
+
 @handler("link")
 def link(job: dict):
     item = _item(job)
     vector = brain.get_item_vector(item["id"])
     if vector is None:
         return "embed"
-    near = [n for n in brain_search.knn_items(vector, k=8, exclude_item_id=item["id"]) if n["distance"] <= link_threshold()]
-    others = brain.get_items(n["item_id"] for n in near)
-    insights = brain.get_insights(others)
-    candidates = [others[n["item_id"]] for n in near if n["item_id"] in others and n["item_id"] in insights]
+    near = [n for n in brain_search.knn_items(vector, k=20, exclude_item_id=item["id"])
+            if n["distance"] <= link_threshold()]
+    shared = dict(brain_knowledge.items_sharing_concepts(item["id"], k=10))
+    distances = {n["item_id"]: n["distance"] for n in near}
+    missing = [i for i in shared if i not in distances]
+    distances.update(brain_search.item_distances(vector, missing) if missing else {})
+    ids = list(dict.fromkeys([*distances, *shared]))
+    insights = brain.get_insights(ids)
+    others = {i: o for i, o in brain.get_items(ids).items() if i in insights and o.get("stage") == "done"}
+    candidates = [others[i] for i in rank_candidates(item, others, distances, shared)]
     if not candidates:
         brain.save_links(item["id"], [])
+        brain.set_recall_note(item["id"], "")
         return None
     mine = brain.get_insight(item["id"]) or {}
-    lines = ["<source>", "【新内容】", f"标题：{item['title']}", f"摘要：{mine.get('summary_zh', '')}",
+    related = brain_knowledge.related_item_count(item["id"])
+    lines = ["<stats>", f"库里和新内容同主题或同概念的旧内容：{related} 条", "</stats>", "<source>", "【新内容】",
+             f"标题：{item['title']}", f"摘要：{mine.get('summary_zh', '')}",
              "观点：" + "；".join(mine.get("points", [])), "", "【旧内容】"]
     for i, other in enumerate(candidates, 1):
         o = insights[other["id"]]
-        lines += [f"{i}. 标题：{other['title']}", f"   摘要：{o.get('summary_zh', '')}",
-                  "   观点：" + "；".join(o.get("points", [])[:4])]
+        when = other.get("collected_at")
+        lines += [f"{i}. 标题：{other['title']}（{PLATFORM_NAMES.get(other['platform'], other['platform'])}，"
+                  f"收藏于 {when:%Y-%m-%d}）" if when else f"{i}. 标题：{other['title']}",
+                  f"   摘要：{o.get('summary_zh', '')}", "   观点：" + "；".join(o.get("points", [])[:4])]
     lines.append("</source>")
     system = load_prompt(*LINK_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE)
     result = llm.run("brain_link", system, "\n".join(lines), LinkResult, lane=job["lane"])
@@ -251,8 +293,19 @@ def link(job: dict):
               "rationale_zh": j.rationale_zh}
              for j in judged.links if 1 <= j.candidate <= len(candidates) and j.strength >= 0.4]
     brain.save_links(item["id"], links)
-    brain.set_recall_note(item["id"], judged.recall_note_zh if links else "")
+    brain.set_recall_note(item["id"], judged.recall_note_zh)
+    _flag_superseded(item, links, insights, others)
     return None
+
+
+def _flag_superseded(item: dict, links: list[dict], insights: dict[int, dict], others: dict[int, dict]) -> None:
+    """Design §7.4 trigger one: a newer item updates or contradicts an older, time-sensitive one."""
+    for link in links:
+        if link["relation"] not in ("updates", "contradicts"):
+            continue
+        other = others.get(link["dst_item_id"])
+        if other and (insights.get(other["id"]) or {}).get("timeliness") == "time_sensitive" and _is_older(other, item):
+            brain_knowledge.mark_outdated(other["id"], link["rationale_zh"], superseded_by=item["id"])
 
 
 __all__ = ["fetch", "transcribe", "understand", "embed", "link", "Deferred"]

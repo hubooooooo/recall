@@ -94,3 +94,29 @@ def test_ask_endpoint_json_and_stream(client, auth, monkeypatch, stub):
     assert events[-1]["citations"]
     assert client.post("/api/brain/ask", json={"question": "x"}, headers=auth("intruder")).status_code == 403
     assert client.post("/api/brain/ask", json={"question": "x", "item_id": 999999}, headers=h).status_code == 404
+
+
+def test_recall_questions_pull_in_topic_items_with_dates_and_outdated_marks(owner, stub):
+    from app.data_access import brain_knowledge as kn
+    from app.gateway.embeddings import vector_blob
+
+    assert retrieval.is_recall_question("我对 Agent 知道些什么？")
+    assert retrieval.is_recall_question("关于复利我都收藏过哪些")
+    assert not retrieval.is_recall_question("RAG 是什么")
+
+    a = add_item("Agent 入门", "智能体 自己 调用 工具", ["智能体 规划 执行"])
+    b = add_item("工具调用 价格", "调用 一次 一美分", ["计费 方式"])  # does not share the question's words
+    kn.mark_outdated(b, "价格已经变了")
+    topic = kn.create_topic("智能体", "ai", embedding=vector_blob(fake_vector("我对 智能体 知道 些 什么")))
+    for i in (a, b):
+        kn.set_item_topics(i, [topic["id"]])
+    found = retrieval.search("我对 智能体 知道 些 什么")
+    assert {a, b} <= set(found.items) and [t["name"] for t in found.topics] == ["智能体"]
+    context = answer.build_context(found)
+    assert "收藏于" in context and "可能已过时：价格已经变了" in context
+
+    events = list(answer.ask_events("我对 智能体 知道 些 什么", user_id=owner))
+    assert any("主题：智能体" in (e.get("message") or "") for e in events)
+    final = events[-1]
+    flags = {c["item_id"]: c["outdated"] for c in final["citations"]}
+    assert flags and all(isinstance(v, bool) for v in flags.values())

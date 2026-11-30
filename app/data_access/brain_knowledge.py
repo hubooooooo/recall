@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import json
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from sqlalchemy import delete, func, select, update
 
 from app.data_access.brain import (BrainCategory, BrainConcept, BrainInsight, BrainItem, BrainItemConcept,
-                                   BrainItemTopic, BrainSchedule, BrainTopic, _dumps, _now, _owner, _row, _utc)
+                                   BrainItemTopic, BrainJob, BrainSchedule, BrainTopic, _dumps, _now, _owner, _row,
+                                   _utc)
 from app.data_access.session import memory_session, write_session
 
 
@@ -116,6 +117,18 @@ def items_sharing_concepts(item_id: int, k: int = 10) -> list[tuple[int, int]]:
                                .group_by(BrainItemConcept.item_id)
                                .order_by(shared.desc(), BrainItemConcept.item_id.desc()).limit(k)).all()
         return [(int(i), int(n)) for i, n in rows]
+
+
+def related_item_count(item_id: int) -> int:
+    """How many other items share a topic or a concept with this one (for the recall note)."""
+    _owner()
+    with memory_session() as session:
+        my_topics = select(BrainItemTopic.topic_id).where(BrainItemTopic.item_id == item_id)
+        my_concepts = select(BrainItemConcept.concept_id).where(BrainItemConcept.item_id == item_id)
+        by_topic = set(session.scalars(select(BrainItemTopic.item_id).where(BrainItemTopic.topic_id.in_(my_topics))))
+        by_concept = set(session.scalars(select(BrainItemConcept.item_id)
+                                         .where(BrainItemConcept.concept_id.in_(my_concepts))))
+        return len((by_topic | by_concept) - {item_id})
 
 
 def items_without_concepts(limit: int = 200) -> list[int]:
@@ -241,6 +254,16 @@ def save_topic_page(topic_id: int, page: dict, *, item_count: int, full: bool) -
         session.execute(update(BrainTopic).where(BrainTopic.id == topic_id).values(**values))
 
 
+def topic_page_pending(topic_id: int) -> bool:
+    """Whether a topic_page job for this topic is queued or running."""
+    _owner()
+    head = f'{{"topic_id": {int(topic_id)}'
+    with memory_session() as session:
+        return bool(session.scalar(select(func.count(BrainJob.id)).where(
+            BrainJob.kind == "topic_page", BrainJob.status.in_(("queued", "running")),
+            (BrainJob.payload_json == head + "}") | BrainJob.payload_json.like(head + ",%"))))
+
+
 def clear_topic_stale(topic_id: int) -> None:
     _owner()
     with write_session() as session:
@@ -268,8 +291,12 @@ def clear_outdated(item_id: int) -> None:
     _owner()
     with write_session() as session:
         row = session.get(BrainItem, item_id)
-        if row is not None:
-            row.outdated_status, row.outdated_reason, row.superseded_by, row.outdated_at = "", "", None, None
+        if row is None:
+            return
+        row.outdated_status, row.outdated_reason, row.superseded_by, row.outdated_at = "", "", None, None
+        topic_ids = session.scalars(select(BrainItemTopic.topic_id).where(BrainItemTopic.item_id == item_id)).all()
+        if topic_ids:
+            session.execute(update(BrainTopic).where(BrainTopic.id.in_(topic_ids)).values(page_stale=1))
 
 
 def set_review_after(item_id: int, when: datetime | None) -> None:
@@ -301,6 +328,7 @@ def last_run(key: str) -> datetime | None:
 
 def set_last_run(key: str, when: datetime) -> None:
     uid = _owner()
+    when = when.astimezone(timezone.utc)  # SQLite keeps no offset; brain times are stored as UTC
     with write_session() as session:
         row = session.scalar(select(BrainSchedule).where(BrainSchedule.key == key))
         if row is None:

@@ -15,7 +15,7 @@ from app.brain.schemas import Answer
 from app.prompts import load_prompt
 from app.tools.prompt_data import UNTRUSTED_DATA_RULE
 
-ANSWER_PROMPT = ("brain.answer", "v1")
+ANSWER_PROMPT = ("brain.answer", "v2")
 NO_SOURCES = "你的收藏里还没有和这个问题相关的内容。"
 
 
@@ -48,8 +48,10 @@ def build_context(found: retrieval.Retrieved) -> str:
         item = found.items[p.item_id]
         where = f"，{_clock(p.t_start)}" if p.t_start is not None else ""
         label = "AI 摘要" if p.kind == "summary" else "原文片段"
+        saved = f"，收藏于 {item['collected_at']:%Y-%m-%d}" if item.get("collected_at") else ""
+        stale = f"，可能已过时：{item.get('outdated_reason') or '有更新的内容'}" if item.get("outdated_status") else ""
         lines.append(f"[{n}] 《{item['title'] or item['canonical_url']}》（{item['platform']}，{item['author'] or '未知作者'}"
-                     f"{where}，{label}）\n{p.text}")
+                     f"{saved}{where}，{label}{stale}）\n{p.text}")
     lines.append("</source>")
     return "\n\n".join(lines)
 
@@ -66,7 +68,8 @@ def validate(answer: Answer, found: retrieval.Retrieved) -> dict:
         item = found.items[p.item_id]
         citations.append({"n": c.source, "item_id": p.item_id, "title": item["title"], "platform": item["platform"],
                           "author": item["author"], "kind": p.kind, "t_start": p.t_start, "clock": _clock(p.t_start),
-                          "url": deep_link(item, p.t_start), "quote": quote})
+                          "url": deep_link(item, p.t_start), "quote": quote,
+                          "outdated": bool(item.get("outdated_status")), "outdated_reason": item.get("outdated_reason") or ""})
     text = re.sub(r"\[(\d+)\]", lambda m: m.group(0) if int(m.group(1)) in seen else "", answer.answer_zh)
     return {"answer_zh": text.strip(), "citations": sorted(citations, key=lambda c: c["n"]),
             "insufficient": answer.insufficient or not citations}
@@ -82,8 +85,10 @@ def ask_events(question: str, *, user_id: str, item_id: int | None = None) -> It
         yield {"type": "answer", "answer_zh": NO_SOURCES, "citations": [], "insufficient": True, "sources": 0}
         return
     titles = list(dict.fromkeys(found.items[p.item_id]["title"] for p in found.passages))
-    yield {"type": "sources", "count": len(found.passages), "titles": titles[:6]}
-    yield {"type": "status", "message": f"找到 {len(titles)} 条相关收藏，正在整理回答…"}
+    yield {"type": "sources", "count": len(found.passages), "titles": titles[:6],
+           "topics": [t["name"] for t in found.topics]}
+    about = f"（主题：{'、'.join(t['name'] for t in found.topics)}）" if found.topics else ""
+    yield {"type": "status", "message": f"找到 {len(titles)} 条相关收藏{about}，正在整理回答…"}
     system = load_prompt(*ANSWER_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE)
     user = f"{build_context(found)}\n\n<request>{question}</request>"
     result = llm.run("brain_answer", system, user, Answer, lane="realtime")

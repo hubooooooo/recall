@@ -153,3 +153,48 @@ def test_shortcut_download_is_owner_only(client, auth, owner, monkeypatch, tmp_p
     r = client.get("/api/brain/shortcut", headers=auth(owner))
     assert r.status_code == 200 and r.content == b"signed" and "attachment" in r.headers["content-disposition"]
     assert client.get("/api/brain/shortcut", headers=auth("someone-else")).status_code == 403
+
+
+def test_map_topic_page_and_outdated_endpoints(client, auth, owner, monkeypatch):
+    from app.data_access import brain_knowledge as kn
+
+    h = auth(owner)
+    with user_scope(owner):
+        brain.ensure_categories()
+        ids = []
+        for title in ("Agent 入门", "Agent 框架"):
+            item, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
+            brain.update_item(item["id"], title=title, stage="done")
+            brain.save_insight(item["id"], {"summary_zh": title}, model="m", prompt_version="v")
+            ids.append(item["id"])
+        topic = kn.create_topic("智能体", "ai")
+        other = kn.create_topic("工具", "ai")
+        for i in ids:
+            kn.set_item_topics(i, [topic["id"]])
+        kn.set_item_topics(ids[0], [topic["id"], other["id"]])
+        kn.mark_outdated(ids[0], "有新版本", superseded_by=ids[1])
+
+    tree = client.get("/api/brain/map", headers=h).json()["data"]
+    assert [c["code"] for c in tree["categories"]] == ["ai", "life", "growth", "edu"]
+    assert tree["categories"][0]["topics"][0]["name"] == "智能体" and tree["hot"][0]["new_7d"] == 2
+
+    first = client.get(f"/api/brain/topics/{topic['id']}", headers=h).json()["data"]
+    assert first["page"] is None and first["generating"] is True  # the first visit queues the page
+    assert [i["id"] for i in first["items"]] == sorted(ids, reverse=True) and first["items"][0]["summary_zh"]
+    assert first["related"][0]["name"] == "工具" and first["category"]["code"] == "ai"
+    with user_scope(owner):
+        assert brain.job_counts()["topic_page"] == {"queued": 1}
+    client.get(f"/api/brain/topics/{topic['id']}", headers=h)
+    with user_scope(owner):
+        assert brain.job_counts()["topic_page"] == {"queued": 1}  # no duplicate job
+    assert client.post(f"/api/brain/topics/{topic['id']}/refresh", headers=h).status_code == 200
+    assert client.get("/api/brain/topics/99999", headers=h).status_code == 404
+
+    detail = client.get(f"/api/brain/items/{ids[0]}", headers=h).json()["data"]
+    assert detail["item"]["outdated_status"] == "suspect" and detail["superseded_by"]["title"] == "Agent 框架"
+    assert detail["concepts"] == []
+    assert client.post(f"/api/brain/items/{ids[0]}/still-valid", headers=h).json()["data"]["item"]["outdated_status"] == ""
+
+    assert client.patch("/api/brain/categories/life", json={"name": "人生与思考"}, headers=h).status_code == 200
+    assert client.patch("/api/brain/categories/nope", json={"name": "x"}, headers=h).status_code == 404
+    assert client.get("/api/brain/map", headers=auth("someone-else")).status_code == 403
