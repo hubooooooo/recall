@@ -1,5 +1,7 @@
 """Ops scripts: launchd plists hold no secrets; the setup script parses."""
 import importlib.util
+
+import pytest
 import plistlib
 import subprocess
 from pathlib import Path
@@ -41,12 +43,71 @@ def test_login_detection_only_counts_the_platforms_session_cookie():
     assert not browser._has_login([{"domain": ".evil.com", "name": "SESSDATA"}], "bilibili")
 
 
-def test_collection_browser_never_opens_the_profile_with_the_headless_shell():
+def _fake_playwright(monkeypatch, launches):
+    import contextlib
+    import sys
+    import types
+
+    class Context:
+        def close(self):
+            launches.append("closed")
+
+    class Chromium:
+        def launch_persistent_context(self, path, **options):
+            launches.append(options)
+            return Context()
+
+    @contextlib.contextmanager
+    def sync_playwright():
+        yield types.SimpleNamespace(chromium=Chromium())
+    module = types.ModuleType("playwright.sync_api")
+    module.sync_playwright = sync_playwright
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+
+
+def test_collection_browser_never_opens_the_profile_with_the_headless_shell(monkeypatch, tmp_path):
     """The headless shell cannot decrypt the visible browser's cookies and deletes them."""
     import re
-    source = (ROOT / "app" / "brain" / "collectors" / "browser.py").read_text(encoding="utf-8")
-    launches = re.findall(r"launch_persistent_context\((.*)$", source, flags=re.M)
-    assert launches and all("headless=False" in call or 'channel="chromium"' in call for call in launches)
+
+    from app.brain.collectors import browser
+
+    monkeypatch.setenv("RECALL_DATA_ROOT", str(tmp_path))
+    launches = []
+    _fake_playwright(monkeypatch, launches)
+    with browser.session():
+        pass
+    with browser.session(headless=False):
+        pass
+    assert launches == [{"headless": True, "channel": "chromium"}, "closed", {"headless": False}, "closed"]
+    # nothing else opens the profile on its own
+    for path in (ROOT / "app").rglob("*.py"):
+        if path.name != "browser.py":
+            assert not re.search(r"launch_persistent_context\(", path.read_text(encoding="utf-8")), path
+
+
+def test_collection_browser_is_used_by_one_task_at_a_time(monkeypatch, tmp_path):
+    import threading
+
+    from app.brain.collectors import browser
+
+    monkeypatch.setenv("RECALL_DATA_ROOT", str(tmp_path))
+    _fake_playwright(monkeypatch, [])
+    inside, release = threading.Event(), threading.Event()
+
+    def holder():
+        with browser.session():
+            inside.set()
+            release.wait(5)
+    t = threading.Thread(target=holder)
+    t.start()
+    assert inside.wait(5)
+    with pytest.raises(browser.BrowserBusy):
+        with browser.session(wait_s=0.6):
+            pass
+    release.set()
+    t.join(5)
+    with browser.session(wait_s=1):  # free again
+        pass
 
 
 def test_pair_init_ignores_commented_owner_line(monkeypatch, tmp_path):

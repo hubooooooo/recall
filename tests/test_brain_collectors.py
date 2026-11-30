@@ -1,0 +1,154 @@
+"""Collector parsers on recorded response shapes, and the read-only rule (design §5, §13.4)."""
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from app.brain.collectors import base, bilibili, x, youtube
+
+NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+ts = lambda days: int((NOW - timedelta(days=days)).timestamp())  # noqa: E731
+
+
+def media(bvid, days, **extra):
+    return {"id": 1, "type": 2, "title": f"视频{bvid}", "cover": "c", "intro": "简介", "duration": 600, "attr": 0,
+            "upper": {"name": "UP 主"}, "pubtime": ts(days + 30), "fav_time": ts(days), "bvid": bvid, **extra}
+
+
+def fake_call(pages):
+    calls = []
+
+    def call(path, params):
+        calls.append((path, dict(params)))
+        if path.endswith("list-all"):
+            return {"count": 2, "list": [{"id": 11, "title": "默认收藏夹", "media_count": 3},
+                                          {"id": 22, "title": "ComfyUI", "media_count": 1}]}
+        return pages[(params["media_id"], params["pn"])]
+    return call, calls
+
+
+def test_bilibili_first_sync_window_cursor_and_folders():
+    pages = {("11", 1): {"medias": [media("BV1new", 1), media("BV1gone", 2, title="已失效视频"),
+                                    {**media("BV1aud", 3), "type": 12, "id": 99}], "has_more": True},
+             ("11", 2): {"medias": [media("BV1old", 9)], "has_more": False},
+             ("22", 1): {"medias": [media("BV1new", 1)], "has_more": False}}
+    call, calls = fake_call(pages)
+    result = bilibili.collect(call, "42", {}, since=NOW - timedelta(days=7))
+    assert [i.external_id for i in result.items] == ["BV1new", "au99"]
+    assert result.items[0].url == "https://www.bilibili.com/video/BV1new" and result.items[0].author == "UP 主"
+    assert result.items[0].collected_at == NOW - timedelta(days=1) and result.items[1].media == "audio"
+    assert result.cursor == {"folders": {"11": ts(1), "22": ts(1)}}
+    assert result.config["folders"]["22"] == {"enabled": True, "title": "ComfyUI", "count": 1}
+    assert all("w_rid" not in p and "wts" not in p for _, p in calls)  # no forged signature
+
+    # next run: only what is newer than the cursor; a folder switched off is not read
+    pages[("11", 1)] = {"medias": [media("BV1newer", 0), media("BV1new", 1)], "has_more": True}
+    call, calls = fake_call(pages)
+    config = {"folders": {"11": {"enabled": True}, "22": {"enabled": False}}}
+    again = bilibili.collect(call, "42", {"cursor": result.cursor, "config": config}, since=NOW - timedelta(days=7))
+    assert [i.external_id for i in again.items] == ["BV1newer"]
+    assert not any(p.get("media_id") == "22" for _, p in calls) and again.config["folders"]["22"]["enabled"] is False
+
+
+def test_bilibili_error_codes():
+    assert bilibili.check(200, json.dumps({"code": 0, "data": {"x": 1}})) == {"x": 1}
+    kinds = {code: None for code in (-101, -412, -352, -404)}
+    for code in kinds:
+        with pytest.raises(base.CollectorError) as exc:
+            bilibili.check(200, json.dumps({"code": code, "message": "m"}))
+        kinds[code] = exc.value.kind
+    assert kinds == {-101: "auth_expired", -412: "rate_limited", -352: "rate_limited", -404: "schema_changed"}
+    for status, text, kind in ((0, "TypeError", "network"), (412, "", "rate_limited"), (502, "", "network"),
+                               (200, "<html>", "schema_changed")):
+        with pytest.raises(base.CollectorError) as exc:
+            bilibili.check(status, text)
+        assert exc.value.kind == kind
+    with pytest.raises(base.CollectorError) as exc:
+        bilibili.parse_media({"title": "x"}, "f")
+    assert exc.value.kind == "schema_changed" and exc.value.sample == {"title": "str"}
+
+
+def test_youtube_likes_first_sync_then_new_ones():
+    info = {"entries": [{"id": f"v{i}", "title": f"t{i}", "channel": "c", "duration": 60} for i in range(3)]}
+    first = youtube.collect(info, {}, now=NOW)
+    assert first.items == [] and first.cursor["seen"] == ["v0", "v1", "v2"]
+    info = {"entries": [{"id": "new2", "title": "a"}, {"id": "p", "title": "[Private video]"}, {"id": "new1",
+            "title": "b", "thumbnails": [{"url": "s"}, {"url": "big"}]}] + info["entries"]}
+    later = youtube.collect(info, {"cursor": first.cursor}, now=NOW)
+    assert [i.external_id for i in later.items] == ["new2", "new1"]
+    assert later.items[1].cover_url == "big" and later.items[0].url == "https://www.youtube.com/watch?v=new2"
+    assert later.cursor["seen"][:3] == ["new2", "p", "new1"]
+    with pytest.raises(base.CollectorError):
+        youtube.collect({"title": "LL"}, {"cursor": first.cursor}, now=NOW)
+    assert youtube.classify("Sign in to confirm you're not a bot").kind == "auth_expired"
+    assert youtube.classify("HTTP Error 429: Too Many Requests").kind == "rate_limited"
+    assert youtube.classify("Read timed out").kind == "network"
+
+
+def tweet(tid, text, *, user="1", days=0, conv=None, reply_to=None, quote=False, retweet=None, video=False,
+          screen="me"):
+    legacy = {"id_str": tid, "full_text": text, "user_id_str": user, "conversation_id_str": conv or tid,
+              "created_at": (NOW - timedelta(days=days)).strftime("%a %b %d %H:%M:%S %z %Y"), "is_quote_status": quote}
+    if reply_to:
+        legacy["in_reply_to_user_id_str"] = reply_to
+    if retweet:
+        legacy["retweeted_status_result"] = {"result": retweet}
+    if video:
+        legacy["extended_entities"] = {"media": [{"type": "video"}]}
+    return {"__typename": "Tweet", "rest_id": tid, "legacy": legacy,
+            "core": {"user_results": {"result": {"core": {"screen_name": screen}}}}}
+
+
+def timeline(*tweets):
+    entries = [{"content": {"itemContent": {"tweet_results": {"result": t}}}} for t in tweets]
+    return {"data": {"user": {"result": {"timeline": {"timeline": {"instructions": [
+        {"type": "TimelineAddEntries", "entries": entries}]}}}}}}
+
+
+def test_x_rules_threads_reposts_quotes_and_replies():
+    original = tweet("900", "别人写的一段关于 Agent 的长文，值得收藏起来慢慢看", user="7", days=20, screen="someone")
+    payload = timeline(
+        tweet("110", "我对 RAG 的看法：检索质量决定上限，生成只是锦上添花", days=1),
+        tweet("111", "补充一点：评估集比模型选择更重要，这是串推的第二条", days=1, conv="110", reply_to="1"),
+        tweet("120", "转推", days=2, retweet={"__typename": "TweetWithVisibilityResults", "tweet": original}),
+        tweet("130", "引用别人的帖子并评论几句，这个不收进来", days=2, quote=True),
+        tweet("140", "@someone 回复别人的帖子也不收进来，按需求文档的规则", days=3, reply_to="7"),
+        tweet("150", "哈哈", days=3),
+        tweet("160", "一段视频", days=4, video=True))
+    tweets = list(x.timeline_tweets(payload))
+    items = x.to_items(tweets + tweets[:1], "1")  # repeated posts are ignored
+    by_id = {i.external_id: i for i in items}
+    assert set(by_id) == {"110", "900", "160"}
+    assert by_id["110"].origin == "my_view" and "评估集" in by_id["110"].text and by_id["110"].raw["kind"] == "thread"
+    assert by_id["900"].origin == "collected" and by_id["900"].author == "someone"
+    assert by_id["900"].collected_at == NOW - timedelta(days=2) and by_id["900"].url == "https://x.com/i/status/900"
+    assert by_id["160"].media == "video"
+    fresh, cursor = x.select_new(items, {}, since=NOW - timedelta(days=3))
+    assert [i.external_id for i in fresh] == ["110", "900"]
+    again, _ = x.select_new(items, {"cursor": cursor}, since=NOW - timedelta(days=3))
+    assert again == []
+    with pytest.raises(base.CollectorError) as exc:
+        list(x.timeline_tweets({"data": {"user": {"result": {}}}}))
+    assert exc.value.kind == "schema_changed"
+    assert x.owner_id_from([{"name": "twid", "value": "u%3D12345"}]) == "12345"
+
+
+def test_collectors_are_read_only():
+    """No collector may like, favourite, follow, post or click: only reading is allowed."""
+    forbidden = [r"/fav/resource/(deal|batch-deal|clean|copy|move)", r"archive/like", r"(Create|Delete)(Tweet|Retweet)",
+                 r"FavoriteTweet", r"/relation/modify", r"friendships/create", r"/(un)?follow\b", r"\.click\(", r"\.fill\(", r"\.type\(",
+                 r"method:\s*['\"](POST|PUT|PATCH|DELETE)"]
+    folder = Path(base.__file__).parent
+    for path in folder.glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for pattern in forbidden:
+            assert not re.search(pattern, text), f"{path.name}: {pattern}"
+    assert sorted(base.collectors()) == [("bilibili", "favorites"), ("x", "own_posts"), ("youtube", "likes")]
+
+
+def test_response_shapes_keep_no_values():
+    sample = base.shape({"token": "secret", "list": [{"title": "私人标题", "n": 1}], "ok": True})
+    assert sample == {"token": "str", "list": [{"title": "str", "n": "int"}], "ok": "bool"}
+    assert "secret" not in json.dumps(sample, ensure_ascii=False)

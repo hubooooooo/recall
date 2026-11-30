@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from app.auth import SESSION_COOKIE, mint_user_token
 from app.brain import config, intake, owner as owner_mod
-from app.data_access import brain, brain_knowledge as knowledge, system_scope, user_scope
+from app.data_access import brain, brain_knowledge as knowledge, brain_sync, system_scope, user_scope
 
 def _no_store(response: Response) -> None:
     # Private, changing data: the home-screen app must never show a cached copy.
@@ -388,6 +388,125 @@ def rename_category(code: str, body: CategoryBody):
     if row is None:
         raise HTTPException(404, "没有这个大类")
     return ok(row)
+
+
+# ------------------------------------------------------------ sources (phase 3)
+
+def _source_view(source: dict) -> dict:
+    from app.brain import sync
+
+    runs = brain_sync.recent_runs(source["id"], limit=8)
+    diagnosis = next((r.get("diagnosis") for r in runs if not r["ok"] and r.get("diagnosis")), None)
+    login = sync.LOGIN_COMMAND.format(platform=source["platform"])
+    return {**{k: v for k, v in source.items() if k not in ("cursor",)}, "name": sync.describe(source),
+            "login_command": login, "diagnosis": diagnosis,
+            "runs": [{k: r[k] for k in ("id", "started_at", "finished_at", "ok", "found", "new", "error_kind",
+                                         "error_detail")} for r in runs]}
+
+
+@router.get("/sources")
+def sources():
+    owner_mod.require_owner()
+    return ok({"sources": [_source_view(s) for s in brain_sync.list_sources()]})
+
+
+@router.post("/sources/{source_id}/sync")
+def sync_now(source_id: int):
+    owner_mod.require_owner()
+    source = brain_sync.get_source(source_id)
+    if source is None:
+        raise HTTPException(404, "没有这个采集位置")
+    brain.enqueue_job("sync", payload={"source_id": source_id})
+    return ok({"queued": True})
+
+
+class SourceBody(BaseModel):
+    enabled: Optional[bool] = None
+    folders: Optional[dict[str, bool]] = None  # Bilibili folder id → on / off
+
+
+@router.patch("/sources/{source_id}")
+def update_source(source_id: int, body: SourceBody):
+    owner_mod.require_owner()
+    source = brain_sync.get_source(source_id)
+    if source is None:
+        raise HTTPException(404, "没有这个采集位置")
+    fields: dict = {}
+    if body.enabled is not None:
+        fields["enabled"] = int(body.enabled)
+        if body.enabled:
+            fields["next_run_at"] = None  # run soon after being switched back on
+    if body.folders:
+        config = dict(source.get("config") or {})
+        folders = dict(config.get("folders") or {})
+        for fid, on in body.folders.items():
+            if fid in folders:
+                folders[fid] = {**folders[fid], "enabled": bool(on)}
+        config["folders"] = folders
+        fields["config"] = config
+    return ok(_source_view(brain_sync.update_source(source_id, **fields)))
+
+
+@router.get("/notifications")
+def notifications(limit: int = 30):
+    owner_mod.require_owner()
+    return ok(brain_sync.list_notifications(limit=max(1, min(limit, 100))))
+
+
+# ------------------------------------------------------------ web push
+
+@router.get("/push/key")
+def push_key():
+    from app.brain import push
+
+    owner_mod.require_owner()
+    return ok({"public_key": push.public_key()})
+
+
+class SubscribeBody(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2000)
+    keys: dict[str, str]
+    device_name: str = Field(default="", max_length=64)
+
+
+@router.post("/push/subscribe")
+def push_subscribe(body: SubscribeBody):
+    owner_mod.require_owner()
+    if not body.endpoint.startswith("https://") or not {"p256dh", "auth"} <= set(body.keys):
+        raise HTTPException(422, detail={"code": "bad_subscription", "message": "订阅信息不完整"})
+    brain.save_push_subscription(body.endpoint, body.keys, body.device_name or "设备")
+    return ok({"devices": _devices()})
+
+
+class UnsubscribeBody(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2000)
+
+
+@router.delete("/push/subscribe")
+def push_unsubscribe(body: UnsubscribeBody):
+    owner_mod.require_owner()
+    brain.delete_push_subscription(body.endpoint)
+    return ok({"devices": _devices()})
+
+
+def _devices() -> list[dict]:
+    return [{"device_name": s["device_name"], "created_at": s["created_at"], "endpoint_tail": s["endpoint"][-12:],
+             "service": s["endpoint"].split("/")[2]} for s in brain.list_push_subscriptions()]
+
+
+@router.get("/push/devices")
+def push_devices():
+    owner_mod.require_owner()
+    return ok({"devices": _devices()})
+
+
+@router.post("/push/test")
+def push_test():
+    from app.brain import notify
+
+    owner_mod.require_owner()
+    sent = notify.send("test", "Recall 测试通知", "收到这条，说明采集出问题时你能及时知道。", url="/brain#/settings")
+    return ok({"delivered": sent["delivered"], "error": sent["error"]})
 
 
 @router.post("/pair-link")

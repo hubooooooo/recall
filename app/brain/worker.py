@@ -72,18 +72,20 @@ class Worker:
 
     def prepare(self) -> None:
         """Start-up housekeeping: categories, and the phase-2 backfill when old data needs it."""
-        from app.brain import knowledge
+        from app.brain import knowledge, sync
 
         with user_scope(self.owner):
             brain.ensure_categories()
+            sync.ensure_sources()
             if knowledge.backfill_needed():
                 brain.enqueue_job("backfill", lane="backlog")
 
     def schedule(self) -> None:
-        from app.brain import scheduler
+        from app.brain import scheduler, sync
 
         with user_scope(self.owner):
             scheduler.tick()
+            sync.queue_due()
 
     def run_forever(self) -> None:
         self.prepare()

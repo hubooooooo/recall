@@ -72,6 +72,10 @@ def fetch(job: dict):
     item = _item(job)
     if item["platform"] == "web":
         return _fetch_article(item)
+    synced = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
+    if synced.get("prefetched_text"):  # a text post read by a collector (e.g. X): nothing to download
+        brain.save_content(item["id"], body_text=synced["prefetched_text"], transcript_source="none")
+        return "understand"
     try:
         with browser.cookies_file(item["platform"]) as cookies:
             info = media.probe(item["canonical_url"], cookies=cookies)

@@ -198,3 +198,37 @@ def test_map_topic_page_and_outdated_endpoints(client, auth, owner, monkeypatch)
     assert client.patch("/api/brain/categories/life", json={"name": "人生与思考"}, headers=h).status_code == 200
     assert client.patch("/api/brain/categories/nope", json={"name": "x"}, headers=h).status_code == 404
     assert client.get("/api/brain/map", headers=auth("someone-else")).status_code == 403
+
+
+def test_sources_and_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
+    from app.brain import push, sync
+    from app.data_access import brain_sync
+
+    monkeypatch.setenv("RECALL_DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(push, "send", lambda payload: (1, []))
+    h = auth(owner)
+    with user_scope(owner):
+        sync.ensure_sources()
+        bili = next(s for s in brain_sync.list_sources() if s["platform"] == "bilibili")
+        brain_sync.update_source(bili["id"], config={"folders": {"11": {"title": "默认收藏夹", "enabled": True}}})
+    listed = client.get("/api/brain/sources", headers=h).json()["data"]["sources"]
+    assert {s["platform"] for s in listed} == {"bilibili", "youtube", "x"}
+    view = next(s for s in listed if s["platform"] == "bilibili")
+    assert view["name"] == "B 站收藏夹" and view["login_command"].endswith("recall_login.py bilibili")
+    assert "cursor" not in view
+    patched = client.patch(f"/api/brain/sources/{bili['id']}", json={"folders": {"11": False, "99": True}},
+                           headers=h).json()["data"]
+    assert patched["config"]["folders"] == {"11": {"title": "默认收藏夹", "enabled": False}}
+    assert client.patch(f"/api/brain/sources/{bili['id']}", json={"enabled": False}, headers=h).json()["data"]["enabled"] == 0
+    assert client.post(f"/api/brain/sources/{bili['id']}/sync", headers=h).status_code == 200
+    assert client.post("/api/brain/sources/9999/sync", headers=h).status_code == 404
+
+    assert len(client.get("/api/brain/push/key", headers=h).json()["data"]["public_key"]) > 80
+    sub = {"endpoint": "https://web.push.apple.com/abc123", "keys": {"p256dh": "k", "auth": "a"}, "device_name": "iPhone"}
+    assert client.post("/api/brain/push/subscribe", json=sub, headers=h).json()["data"]["devices"][0]["service"] == "web.push.apple.com"
+    assert client.post("/api/brain/push/subscribe", json={**sub, "keys": {"auth": "a"}}, headers=h).status_code == 422
+    assert client.post("/api/brain/push/test", headers=h).json()["data"]["delivered"] == 1
+    assert client.get("/api/brain/notifications", headers=h).json()["data"][0]["kind"] == "test"
+    assert client.request("DELETE", "/api/brain/push/subscribe", json={"endpoint": sub["endpoint"]},
+                          headers=h).json()["data"]["devices"] == []
+    assert client.get("/api/brain/sources", headers=auth("someone-else")).status_code == 403

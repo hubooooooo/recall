@@ -88,36 +88,30 @@ def _download_in_page(page, urls: list[str], dest: Path) -> None:
 
 def bilibili_audio(url: str, *, timeout_s: float = 30.0) -> Path:
     """Download a Bilibili video's audio through the logged-in collection browser."""
-    from playwright.sync_api import sync_playwright
-
     if not browser.available():
         raise PageMediaError("采集浏览器还没有登录 B 站：运行 python scripts/recall_login.py bilibili", needs_login=True)
     dest = config.tmp_dir() / f"page_{uuid.uuid4().hex}.m4a"
-    with sync_playwright() as p:
-        context = p.chromium.launch_persistent_context(str(browser.profile_dir()), headless=True, channel="chromium")
-        try:
-            captured: dict[str, Any] = {}
+    with browser.session() as context:
+        captured: dict[str, Any] = {}
 
-            def on_response(response):
-                if PLAYURL.search(response.url) and "playurl" not in captured:
-                    try:
-                        captured["playurl"] = response.json()
-                    except Exception:  # noqa: BLE001 - not JSON, ignore
-                        pass
+        def on_response(response):
+            if PLAYURL.search(response.url) and "playurl" not in captured:
+                try:
+                    captured["playurl"] = response.json()
+                except Exception:  # noqa: BLE001 - not JSON, ignore
+                    pass
 
-            page = context.new_page()
-            page.on("response", on_response)
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_s * 1000)
-            urls: list[str] = []
-            for _ in range(int(timeout_s * 2)):
-                info = page.evaluate("() => window.__playinfo__ || null") or captured.get("playurl")
-                urls = pick_bilibili_audio(info) if info else []
-                if urls:
-                    break
-                page.wait_for_timeout(500)
-            if not urls:
-                raise PageMediaError("页面没有给出音频（可能需要登录、是付费内容或已下架）")
-            _download_in_page(page, urls, dest)
-        finally:
-            context.close()
+        page = context.new_page()
+        page.on("response", on_response)
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout_s * 1000)
+        urls: list[str] = []
+        for _ in range(int(timeout_s * 2)):
+            info = page.evaluate("() => window.__playinfo__ || null") or captured.get("playurl")
+            urls = pick_bilibili_audio(info) if info else []
+            if urls:
+                break
+            page.wait_for_timeout(500)
+        if not urls:
+            raise PageMediaError("页面没有给出音频（可能需要登录、是付费内容或已下架）")
+        _download_in_page(page, urls, dest)
     return dest

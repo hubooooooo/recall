@@ -265,6 +265,68 @@ class BrainJob(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, onupdate=_now)
 
 
+class BrainSource(Base):
+    """One collection location, e.g. Bilibili favourites or X own posts (design §5, §13.4)."""
+
+    __tablename__ = "brain_sources"
+    __table_args__ = (UniqueConstraint("user_id", "platform", "kind", name="uq_brain_source"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    platform: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(32))  # favorites / likes / own_posts
+    config_json: Mapped[str] = mapped_column(Text, default="{}")  # e.g. Bilibili folders on/off
+    cursor_json: Mapped[str] = mapped_column(Text, default="{}")
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    interval_s: Mapped[int] = mapped_column(Integer, default=5400)
+    status: Mapped[str] = mapped_column(String(32), default="new")  # new / ok / needs_login / failing / backoff
+    ever_ok: Mapped[int] = mapped_column(Integer, default=0)
+    last_ok_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    fail_kind: Mapped[str] = mapped_column(String(32), default="")
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    failing_since: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    notified_kind: Mapped[str] = mapped_column(String(32), default="")  # one push per failure episode
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+
+
+class BrainRun(Base):
+    """One sync attempt of a source."""
+
+    __tablename__ = "brain_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    source_id: Mapped[int] = mapped_column(Integer, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    ok: Mapped[int] = mapped_column(Integer, default=0)
+    found: Mapped[int] = mapped_column(Integer, default=0)
+    new: Mapped[int] = mapped_column(Integer, default=0)
+    error_kind: Mapped[str] = mapped_column(String(32), default="")
+    error_detail: Mapped[str] = mapped_column(Text, default="")
+    sample_json: Mapped[str] = mapped_column(Text, default="")  # response structure only, no values
+    diagnosis_json: Mapped[str] = mapped_column(Text, default="")
+
+
+class BrainNotification(Base):
+    """Every push the brain sends (also the in-app notification history)."""
+
+    __tablename__ = "brain_notifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(32), default="")  # source_failure / test / …
+    title: Mapped[str] = mapped_column(String(200), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    url: Mapped[str] = mapped_column(Text, default="")
+    delivered: Mapped[int] = mapped_column(Integer, default=0)  # subscriptions that accepted it
+    error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
+
+
 class BrainDeviceToken(Base):
     """iPhone Shortcut tokens; only the SHA-256 of the token is stored."""
     __tablename__ = "brain_device_tokens"

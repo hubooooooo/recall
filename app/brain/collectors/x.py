@@ -1,0 +1,180 @@
+"""X: the owner's own posts and reposts (requirements §4.1, design §5.3, §13.4).
+
+The logged-in collection browser opens the owner's own profile and reads the
+timeline data the page itself requests (GraphQL "UserTweets" responses), scrolling
+slowly (2–4 s between screens, at most 10 screens). Nothing is requested on the
+side and nothing is written.
+
+Rules: the owner's own posts are "my view"; plain reposts are favourites of the
+original post; quote posts and replies to other people are out of scope; a thread
+of the owner replying to themself becomes one item. Text posts are understood
+from their text directly; posts with video are transcribed like any video.
+"""
+from __future__ import annotations
+
+import random
+import re
+from datetime import datetime
+from typing import Any, Iterator, Optional
+from urllib.parse import unquote
+
+from app.brain.collectors import browser
+from app.brain.collectors.base import CollectorError, FetchResult, RawItem, register, shape
+
+TIMELINE = re.compile(r"/i/api/graphql/[^/]+/UserTweets\b")
+MAX_SCREENS = 10
+MIN_TEXT = 15  # text posts shorter than this (links aside) have nothing to understand
+
+
+def _substance(text: str) -> int:
+    return len(re.sub(r"https?://\S+", "", text or "").strip())
+
+
+def _unwrap(result: Optional[dict]) -> Optional[dict]:
+    if not isinstance(result, dict):
+        return None
+    if result.get("__typename") == "TweetWithVisibilityResults":
+        result = result.get("tweet")
+    return result if isinstance(result, dict) and result.get("legacy") else None
+
+
+def _screen_name(tweet: dict) -> str:
+    user = ((tweet.get("core") or {}).get("user_results") or {}).get("result") or {}
+    return (user.get("core") or {}).get("screen_name") or (user.get("legacy") or {}).get("screen_name") or ""
+
+
+def _text(tweet: dict) -> str:
+    note = (((tweet.get("note_tweet") or {}).get("note_tweet_results") or {}).get("result") or {}).get("text")
+    return note or (tweet.get("legacy") or {}).get("full_text") or ""
+
+
+def _created(tweet: dict) -> Optional[datetime]:
+    try:
+        return datetime.strptime((tweet.get("legacy") or {}).get("created_at", ""), "%a %b %d %H:%M:%S %z %Y")
+    except ValueError:
+        return None
+
+
+def _media(tweet: dict) -> str:
+    media = ((tweet.get("legacy") or {}).get("extended_entities") or {}).get("media") or []
+    return "video" if any(m.get("type") in ("video", "animated_gif") for m in media) else "text"
+
+
+def timeline_tweets(payload: dict) -> Iterator[dict]:
+    """Every tweet result in one UserTweets response, in timeline order."""
+    user = (((payload.get("data") or {}).get("user") or {}).get("result") or {})
+    timeline = (user.get("timeline_v2") or user.get("timeline") or {}).get("timeline")
+    if not isinstance(timeline, dict) or "instructions" not in timeline:
+        raise CollectorError("schema_changed", "时间线数据里没有 instructions", sample=shape(payload))
+    for instruction in timeline["instructions"]:
+        entries = instruction.get("entries") or ([instruction["entry"]] if instruction.get("entry") else [])
+        for entry in entries:
+            content = entry.get("content") or {}
+            contents = [content.get("itemContent")] + [((i.get("item") or {}).get("itemContent"))
+                                                       for i in content.get("items") or []]
+            for item in contents:
+                tweet = _unwrap(((item or {}).get("tweet_results") or {}).get("result"))
+                if tweet:
+                    yield tweet
+
+
+def to_items(tweets: list[dict], owner_id: str) -> list[RawItem]:
+    """Apply the §4.1 rules; merge the owner's self-reply threads into their first post."""
+    items: dict[str, RawItem] = {}
+    threads: dict[str, list[dict]] = {}
+    seen: set[str] = set()
+    for tweet in tweets:
+        if tweet.get("rest_id") in seen:
+            continue  # pinned posts and conversation modules can repeat a post
+        seen.add(tweet.get("rest_id"))
+        legacy = tweet["legacy"]
+        retweeted = _unwrap((legacy.get("retweeted_status_result") or {}).get("result"))
+        if retweeted:
+            rid = retweeted.get("rest_id") or retweeted["legacy"].get("id_str")
+            if rid and rid not in items:
+                items[rid] = RawItem("x", rid, f"https://x.com/i/status/{rid}", title=_text(retweeted)[:80],
+                                     author=_screen_name(retweeted), published_at=_created(retweeted),
+                                     collected_at=_created(tweet), text=_text(retweeted), media=_media(retweeted),
+                                     origin="collected", raw={"kind": "repost"})
+            continue
+        if legacy.get("user_id_str") != owner_id or legacy.get("is_quote_status"):
+            continue  # someone else's post in a conversation module, or a quote post
+        reply_to = legacy.get("in_reply_to_user_id_str")
+        if reply_to and reply_to != owner_id:
+            continue  # a reply to someone else
+        threads.setdefault(legacy.get("conversation_id_str") or tweet["rest_id"], []).append(tweet)
+    for conversation, posts in threads.items():
+        posts.sort(key=lambda t: int(t["rest_id"]))
+        first = posts[0]
+        tid = first["rest_id"]
+        text = "\n\n".join(_text(p) for p in posts)
+        items[tid] = RawItem("x", tid, f"https://x.com/i/status/{tid}", title=_text(first)[:80],
+                             author=_screen_name(first), published_at=_created(first), collected_at=_created(first),
+                             text=text, media="video" if any(_media(p) == "video" for p in posts) else "text",
+                             origin="my_view", raw={"kind": "thread" if len(posts) > 1 else "post",
+                                                    "posts": [p["rest_id"] for p in posts]})
+    kept = [i for i in items.values() if i.media != "text" or _substance(i.text) >= MIN_TEXT]
+    return sorted(kept, key=lambda i: i.collected_at.timestamp() if i.collected_at else 0, reverse=True)
+
+
+def select_new(items: list[RawItem], source: dict, *, since: datetime) -> tuple[list[RawItem], dict]:
+    """Keep items newer than the cursor (or the first-sync window) and move the cursor forward."""
+    last = (source.get("cursor") or {}).get("last_at")
+    floor = datetime.fromisoformat(last) if last else since
+    fresh = [i for i in items if i.collected_at and i.collected_at > floor]
+    newest = max([i.collected_at for i in fresh] + [floor])
+    return fresh, {"last_at": newest.isoformat()}
+
+
+def owner_id_from(cookies: list[dict]) -> Optional[str]:
+    twid = next((c["value"] for c in cookies if c["name"] == "twid"), "")
+    m = re.search(r"u=(\d+)", unquote(twid))
+    return m.group(1) if m else None
+
+
+class XOwnPosts:
+    platform, kind, name = "x", "own_posts", "X 我的发帖和转推"
+
+    def fetch(self, source: dict, *, since: datetime) -> FetchResult:
+        last = (source.get("cursor") or {}).get("last_at")
+        floor = datetime.fromisoformat(last) if last else since
+        with browser.session() as context:
+            cookies = [c for c in context.cookies() if c["domain"].endswith(("x.com", "twitter.com"))]
+            owner = owner_id_from(cookies)
+            if not owner or not any(c["name"] == "auth_token" for c in cookies):
+                raise CollectorError("auth_expired", "采集浏览器里没有登录 X")
+            payloads: list[Any] = []
+
+            def on_response(response):
+                if TIMELINE.search(response.url):
+                    try:
+                        payloads.append(response.json())
+                    except Exception:  # noqa: BLE001 - not JSON
+                        pass
+
+            page = context.new_page()
+            page.on("response", on_response)
+            try:
+                page.goto(f"https://x.com/i/user/{owner}", wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(4000)
+            except Exception as exc:  # noqa: BLE001 - Playwright timeouts and connection errors
+                raise CollectorError("network", f"打不开 X 主页：{type(exc).__name__}") from None
+            if "/login" in page.url or "/i/flow/login" in page.url:
+                raise CollectorError("auth_expired", "X 登录已失效")
+            for _ in range(MAX_SCREENS):
+                dated = [d for d in (_created(t) for p in payloads for t in timeline_tweets(p)) if d]
+                if dated and min(dated) <= floor:
+                    break  # reached what we already have
+                count = len(payloads)
+                page.mouse.wheel(0, 2400)
+                page.wait_for_timeout(random.randint(2000, 4000))
+                if len(payloads) == count:
+                    break  # the timeline did not load more
+            if not payloads:
+                raise CollectorError("schema_changed", "X 主页没有请求 UserTweets 时间线数据")
+        tweets = [t for p in payloads for t in timeline_tweets(p)]
+        items, cursor = select_new(to_items(tweets, owner), source, since=since)
+        return FetchResult(items=items, cursor=cursor, found=len(tweets), sample={"timeline": shape(payloads[0])})
+
+
+register(XOwnPosts())
