@@ -175,8 +175,25 @@ def test_ego_is_opt_out_and_scripts_close_their_space(monkeypatch):
     from app.brain.collectors import ego
 
     monkeypatch.setattr(ego, "binary", lambda: "/usr/local/bin/ego-browser")
-    assert ego.enabled_for("youtube") and not ego.enabled_for("x")
+    assert ego.enabled_for("youtube") and ego.enabled_for("x") and not ego.enabled_for("bilibili")
     monkeypatch.setenv("RECALL_EGO_PLATFORMS", "")
     assert not ego.enabled_for("youtube")
-    for script in (ego._LIKES, ego._COOKIES):
+    monkeypatch.setattr(ego, "binary", lambda: None)
+    monkeypatch.setenv("RECALL_EGO_PLATFORMS", "youtube,x")
+    assert not ego.enabled_for("x")  # ego lite not installed
+    for script in (ego._LIKES, ego._COOKIES, ego._X_TIMELINE):
         assert "finish({ keep: [] })" in script and "click(" not in script and "fill(" not in script
+
+
+def test_x_reposts_tab_and_posts_tab_together():
+    original = tweet("900", "别人写的一段关于 Agent 的长文，值得收藏起来慢慢看", user="7", days=20, screen="someone")
+    posts = timeline(tweet("110", "我对 RAG 的看法：检索质量决定上限，生成只是锦上添花", days=1))
+    reposts = timeline(tweet("120", "RT", days=2, retweet=original))
+    result = x.from_payloads([posts, reposts], {}, since=NOW - timedelta(days=7), owner="1")
+    assert [(i.external_id, i.origin) for i in result.items] == [("110", "my_view"), ("900", "collected")]
+    assert result.found == 2 and result.cursor["last_at"].startswith((NOW - timedelta(days=1)).date().isoformat())
+    assert x.TIMELINE.search("https://x.com/i/api/graphql/abc/UserRepostsTimeline?variables=1")
+    assert x.TIMELINE.search("https://x.com/i/api/graphql/abc/UserOriginalsTimeline?variables=1")
+    with pytest.raises(base.CollectorError) as exc:
+        x.from_payloads([], {}, since=NOW, owner="1")
+    assert exc.value.kind == "schema_changed"

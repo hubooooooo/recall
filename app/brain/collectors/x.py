@@ -1,9 +1,10 @@
 """X: the owner's own posts and reposts (requirements §4.1, design §5.3, §13.4).
 
-The logged-in collection browser opens the owner's own profile and reads the
-timeline data the page itself requests (GraphQL "UserTweets" responses), scrolling
-slowly (2–4 s between screens, at most 10 screens). Nothing is requested on the
-side and nothing is written.
+The owner's browser (ego lite by default, where X is signed in; or the collection
+browser) opens the owner's own profile, first the posts tab, then the reposts tab,
+and reads the timeline data each tab itself loads, reaching the end of the list
+slowly (a few seconds between loads, at most 10 per tab) until the posts are older
+than the cursor. Nothing is requested on the side and nothing is written.
 
 Rules: the owner's own posts are "my view"; plain reposts are favourites of the
 original post; quote posts and replies to other people are out of scope; a thread
@@ -18,10 +19,12 @@ from datetime import datetime
 from typing import Any, Iterator, Optional
 from urllib.parse import unquote
 
-from app.brain.collectors import browser
+from app.brain.collectors import browser, ego
 from app.brain.collectors.base import CollectorError, FetchResult, RawItem, register, shape
 
-TIMELINE = re.compile(r"/i/api/graphql/[^/]+/UserTweets\b")
+# The profile tabs' own timeline requests. In 2026 X renamed the posts tab's request
+# UserOriginalsTimeline and moved reposts to their own tab (UserRepostsTimeline).
+TIMELINE = re.compile(r"/i/api/graphql/[^/]+/(UserTweets|UserOriginalsTimeline|UserRepostsTimeline)\b")
 MAX_SCREENS = 10
 MIN_TEXT = 15  # text posts shorter than this (links aside) have nothing to understand
 
@@ -126,10 +129,30 @@ def select_new(items: list[RawItem], source: dict, *, since: datetime) -> tuple[
     return fresh, {"last_at": newest.isoformat()}
 
 
+def owner_from_payloads(payloads: list) -> str:
+    """The profile owner's id: the timeline response names its user."""
+    for payload in payloads:
+        user = (((payload or {}).get("data") or {}).get("user") or {}).get("result") or {}
+        if user.get("rest_id"):
+            return str(user["rest_id"])
+        for tweet in timeline_tweets(payload):  # own posts outnumber reposts' originals
+            if not (tweet.get("legacy") or {}).get("retweeted_status_result"):
+                return tweet["legacy"].get("user_id_str") or ""
+    return ""
+
+
 def owner_id_from(cookies: list[dict]) -> Optional[str]:
     twid = next((c["value"] for c in cookies if c["name"] == "twid"), "")
     m = re.search(r"u=(\d+)", unquote(twid))
     return m.group(1) if m else None
+
+
+def from_payloads(payloads: list, source: dict, *, since: datetime, owner: str) -> FetchResult:
+    if not payloads:
+        raise CollectorError("schema_changed", "X 主页没有加载时间线数据（UserTweets / UserOriginalsTimeline）")
+    tweets = [t for p in payloads for t in timeline_tweets(p)]
+    items, cursor = select_new(to_items(tweets, owner), source, since=since)
+    return FetchResult(items=items, cursor=cursor, found=len(tweets), sample={"timeline": shape(payloads[0])})
 
 
 class XOwnPosts:
@@ -138,6 +161,17 @@ class XOwnPosts:
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
         last = (source.get("cursor") or {}).get("last_at")
         floor = datetime.fromisoformat(last) if last else since
+        if ego.enabled_for("x"):  # signed in in the owner's ego lite
+            try:
+                data = ego.x_timeline(floor.isoformat(), TIMELINE.pattern, MAX_SCREENS)
+            except ego.EgoError as exc:
+                raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
+            if not data.get("signedIn"):
+                raise CollectorError("auth_expired", "ego lite 里没有登录 X")
+            if "/login" in (data.get("url") or ""):
+                raise CollectorError("auth_expired", "X 登录已失效")
+            owner = str(data.get("uid") or "") or owner_from_payloads(data.get("bodies") or [])
+            return from_payloads(data.get("bodies") or [], source, since=since, owner=owner)
         with browser.session() as context:
             cookies = [c for c in context.cookies() if c["domain"].endswith(("x.com", "twitter.com"))]
             owner = owner_id_from(cookies)
@@ -161,20 +195,22 @@ class XOwnPosts:
                 raise CollectorError("network", f"打不开 X 主页：{type(exc).__name__}") from None
             if "/login" in page.url or "/i/flow/login" in page.url:
                 raise CollectorError("auth_expired", "X 登录已失效")
-            for _ in range(MAX_SCREENS):
-                dated = [d for d in (_created(t) for p in payloads for t in timeline_tweets(p)) if d]
-                if dated and min(dated) <= floor:
-                    break  # reached what we already have
-                count = len(payloads)
-                page.mouse.wheel(0, 2400)
-                page.wait_for_timeout(random.randint(2000, 4000))
-                if len(payloads) == count:
-                    break  # the timeline did not load more
-            if not payloads:
-                raise CollectorError("schema_changed", "X 主页没有请求 UserTweets 时间线数据")
-        tweets = [t for p in payloads for t in timeline_tweets(p)]
-        items, cursor = select_new(to_items(tweets, owner), source, since=since)
-        return FetchResult(items=items, cursor=cursor, found=len(tweets), sample={"timeline": shape(payloads[0])})
+            profile = page.url.split("?")[0].rstrip("/")
+            for tab in (profile, profile + "/reposts"):  # posts, then reposts (their own tab since 2026)
+                start = len(payloads)
+                if tab != profile:
+                    page.goto(tab, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(4000)
+                for _ in range(MAX_SCREENS):
+                    dated = [d for d in (_created(t) for p in payloads[start:] for t in timeline_tweets(p)) if d]
+                    if dated and min(dated) <= floor:
+                        break  # reached what we already have
+                    count = len(payloads)
+                    page.evaluate("() => window.scrollTo(0, document.scrollingElement.scrollHeight)")
+                    page.wait_for_timeout(random.randint(2000, 4000))
+                    if len(payloads) == count:
+                        break  # the tab did not load more
+        return from_payloads(payloads, source, since=since, owner=owner)
 
 
 register(XOwnPosts())

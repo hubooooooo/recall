@@ -11,7 +11,11 @@ its own CLI (`ego-browser nodejs`), in a task space it opens and closes per run:
   (YouTube rotates its cookies, so a stored copy would stop working anyway).
 
 Read-only, like every collector: nothing is clicked, typed or posted.
-Turn it off with RECALL_EGO_PLATFORMS="" (default "youtube").
+X works the same way: the owner's own profile page, scrolled slowly, with the
+timeline responses the page itself loads read back through the browser's network
+log (no request of our own, no click, no typing).
+
+Choose platforms with RECALL_EGO_PLATFORMS (default "youtube,x"; "" turns it off).
 """
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ def binary() -> str | None:
 
 
 def enabled_for(platform: str) -> bool:
-    platforms = {p.strip() for p in os.getenv("RECALL_EGO_PLATFORMS", "youtube").split(",") if p.strip()}
+    platforms = {p.strip() for p in os.getenv("RECALL_EGO_PLATFORMS", "youtube,x").split(",") if p.strip()}
     return platform in platforms and binary() is not None
 
 
@@ -109,10 +113,10 @@ try {
 """
 
 _COOKIES = """
-const task = await taskSpace("Recall 读取 YouTube 登录");
+const task = await taskSpace("Recall 读取登录状态");
 try {
   const page = task.page("p1");
-  await page.goto("https://www.youtube.com/robots.txt", { timeout: 30000 });
+  await page.goto(__HOME__, { timeout: 30000 });
   const got = await page.cdp("Network.getCookies", { urls: __URLS__ });
   await save(got.cookies || []);
 } finally {
@@ -120,7 +124,95 @@ try {
 }
 """
 
-COOKIE_URLS = {"youtube": ["https://www.youtube.com", "https://youtube.com", "https://accounts.google.com",
+_X_TIMELINE = """
+const task = await taskSpace("Recall 同步 X 发帖");
+try {
+  const page = task.page("p1");
+  await page.cdp("Network.enable", {});
+  const { cookies } = await page.cdp("Network.getCookies", { urls: ["https://x.com"] });
+  const signedIn = cookies.some((c) => c.name === "auth_token");
+  const uid = (decodeURIComponent((cookies.find((c) => c.name === "twid") || {}).value || "").match(/u=(\\d+)/) || [])[1];
+  if (!signedIn || !uid) { await save({ signedIn: false }); }
+  else {
+    const floor = Date.parse(__FLOOR__);
+    const pattern = new RegExp(__PATTERN__);
+    const bodies = [];
+    const pending = new Map();  // requestId → attempts; a body is readable only once loading finished
+    const collect = async (into) => {
+      for (const e of await page.events()) {
+        const url = e.params?.response?.url || "";
+        if (e.method === "Network.responseReceived" && pattern.test(url)) pending.set(e.params.requestId, 0);
+      }
+      for (const [id, tries] of [...pending]) {
+        try {
+          into.push(JSON.parse((await page.cdp("Network.getResponseBody", { requestId: id })).body));
+          pending.delete(id);
+        } catch (err) {
+          if (tries >= 8) pending.delete(id); else pending.set(id, tries + 1);
+        }
+      }
+    };
+    // Post dates of the timeline entries (not pinned posts, not account creation dates).
+    const postDates = (body) => {
+      const user = body?.data?.user?.result || {};
+      const timeline = (user.timeline_v2 || user.timeline || {}).timeline;
+      const dates = [];
+      for (const ins of timeline?.instructions || []) {
+        for (const entry of ins.entries || []) {
+          const c = entry.content || {};
+          for (const item of [c.itemContent, ...(c.items || []).map((i) => i.item?.itemContent)]) {
+            let r = item?.tweet_results?.result;
+            if (r?.__typename === "TweetWithVisibilityResults") r = r.tweet;
+            const d = Date.parse(r?.legacy?.created_at || "");
+            if (!Number.isNaN(d)) dates.push(d);
+          }
+        }
+      }
+      return dates;
+    };
+    // One profile tab: load it, then keep reaching the end of the list until the posts are
+    // older than what we already have, or the page loads nothing more.
+    const scanTab = async (url) => {
+      const tab = [];
+      await page.goto(url, { timeout: 45000 });
+      for (let wait = 0; wait < 10 && !tab.length; wait++) { await page.waitForTimeout(1000); await collect(tab); }
+      let idle = 0;
+      for (let screen = 0; screen < __SCREENS__ && tab.length && Math.min(...tab.flatMap(postDates)) > floor && idle < 2; screen++) {
+        const before = tab.length;
+        await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+        for (let wait = 0; wait < 6 && tab.length === before; wait++) {
+          await page.waitForTimeout(1000 + Math.floor(Math.random() * 1000));
+          await collect(tab);
+        }
+        idle = tab.length === before ? idle + 1 : 0;
+        await page.waitForTimeout(1000 + Math.floor(Math.random() * 2000));
+      }
+      bodies.push(...tab);
+    };
+    await page.goto(`https://x.com/i/user/${uid}`, { timeout: 45000 });
+    await page.waitForTimeout(3000);
+    const profile = (await page.url()).split("?")[0].replace(/\\/$/, "");
+    if (/\\/(login|i\\/flow)/.test(profile)) { await save({ signedIn: false, url: profile }); }
+    else {
+      await page.events();  // drop what the redirect loaded; scanTab reloads the tab itself
+      await scanTab(profile);              // 帖子: the owner's own posts
+      await scanTab(profile + "/reposts"); // 转帖: reposts live on their own tab since 2026
+      await save({ signedIn: true, uid, url: profile, bodies });
+    }
+  }
+} finally {
+  await task.finish({ keep: [] });
+}
+"""
+
+
+def x_timeline(floor_iso: str, pattern: str, screens: int = 10) -> dict:
+    script = (_X_TIMELINE.replace("__FLOOR__", json.dumps(floor_iso)).replace("__PATTERN__", json.dumps(pattern))
+              .replace("__SCREENS__", str(int(screens))))
+    return run(script, timeout=240)
+
+
+COOKIE_URLS = {"x": ["https://x.com", "https://twitter.com"], "youtube": ["https://www.youtube.com", "https://youtube.com", "https://accounts.google.com",
                            "https://www.google.com"]}
 
 
@@ -133,6 +225,7 @@ def cookies(platform: str) -> list[dict]:
     urls = COOKIE_URLS.get(platform)
     if not urls:
         return []
-    raw = run(_COOKIES.replace("__URLS__", json.dumps(urls)), timeout=60)
+    raw = run(_COOKIES.replace("__URLS__", json.dumps(urls)).replace("__HOME__", json.dumps(urls[0] + "/robots.txt")),
+              timeout=60)
     return [{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": c.get("path") or "/",
              "secure": bool(c.get("secure")), "expires": c.get("expires") or 0} for c in raw]
