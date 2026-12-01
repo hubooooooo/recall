@@ -5,13 +5,17 @@ recent slot at or before now is computed; if the task's last run (brain_schedule
 is older than that slot, the task runs once and records now. A Mac that slept
 through a slot therefore catches up once when it wakes, never several times.
 Tasks only enqueue jobs; the work itself runs in the worker's pools.
+
+Phase-5 pushes (design §13.6-2) read their time and switch from the owner's settings
+on every check, and never catch up on their very first check: a new deployment
+starts counting from now instead of pushing the whole history at once.
 """
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Callable, Optional
+from typing import Callable, Optional, Union
 
 from app.brain import config
 from app.data_access import brain, brain_knowledge as knowledge
@@ -19,19 +23,34 @@ from app.data_access import brain, brain_knowledge as knowledge
 log = logging.getLogger("app.brain.scheduler")
 
 
+Days = Optional[tuple[int, ...]]
+
+
 @dataclass(frozen=True)
 class Task:
     key: str
-    hour: int
+    hour: Union[int, Callable[[], int]]
     run: Callable[[], int]
     weekday: Optional[int] = None  # Monday = 0; None = every day
+    weekdays: Union[Days, Callable[[], Days]] = None  # several days (overrides weekday)
+    enabled: Optional[Callable[[], bool]] = None
+    catch_up_first: bool = True  # False: a task that never ran starts counting from now
+
+    def days(self) -> Days:
+        days = self.weekdays() if callable(self.weekdays) else self.weekdays
+        if days:
+            return tuple(days)
+        return None if self.weekday is None else (self.weekday,)
 
     def last_slot(self, now_local: datetime) -> datetime:
-        slot = now_local.replace(hour=self.hour, minute=0, second=0, microsecond=0)
-        if self.weekday is None:
-            return slot if slot <= now_local else slot - timedelta(days=1)
-        slot -= timedelta(days=(slot.weekday() - self.weekday) % 7)
-        return slot if slot <= now_local else slot - timedelta(days=7)
+        hour = self.hour() if callable(self.hour) else self.hour
+        slot = now_local.replace(hour=hour, minute=0, second=0, microsecond=0)
+        days = self.days()
+        for back in range(8):
+            candidate = slot - timedelta(days=back)
+            if candidate <= now_local and (days is None or candidate.weekday() in days):
+                return candidate
+        return slot - timedelta(days=7)
 
 
 def queue_topic_pages() -> int:
@@ -48,9 +67,40 @@ def queue_reviews() -> int:
     return len(due)
 
 
+def _local_period(kind: str, now_local: datetime) -> str:
+    if kind == "weekly":
+        year, week, _ = now_local.isocalendar()
+        return f"{year}-W{week:02d}"
+    return f"{now_local:%Y-%m-%d}"
+
+
+def queue_digest(kind: str) -> int:
+    brain.enqueue_job("digest", lane="realtime", payload={"kind": kind, "period": _local_period(kind, datetime.now().astimezone())})
+    return 1
+
+
+def queue_action_reminders() -> int:
+    brain.enqueue_job("remind", lane="realtime", payload={})
+    return 1
+
+
+def _push(name: str, key: str):
+    def read():
+        from app.brain import prefs
+        return prefs.push()[name][key]
+    return read
+
+
 TASKS = (
     Task("topic_pages", hour=3, run=queue_topic_pages),             # every night at 03:00
     Task("outdated_review", hour=4, weekday=6, run=queue_reviews),  # Sundays at 04:00
+    # Phase 5 pushes: time and switch come from the settings page.
+    Task("daily_digest", hour=_push("daily", "hour"), run=lambda: queue_digest("daily"),
+         enabled=_push("daily", "enabled"), catch_up_first=False),
+    Task("weekly_digest", hour=_push("weekly", "hour"), weekdays=lambda: (_push("weekly", "weekday")(),),
+         run=lambda: queue_digest("weekly"), enabled=_push("weekly", "enabled"), catch_up_first=False),
+    Task("action_reminders", hour=_push("actions", "hour"), weekdays=_push("actions", "weekdays"),
+         run=queue_action_reminders, enabled=_push("actions", "enabled"), catch_up_first=False),
 )
 
 
@@ -59,7 +109,12 @@ def tick(now: Optional[datetime] = None, tasks: tuple[Task, ...] = TASKS) -> lis
     now_local = (now or datetime.now()).astimezone()
     ran = []
     for task in tasks:
+        if task.enabled is not None and not task.enabled():
+            continue
         last = knowledge.last_run(task.key)
+        if last is None and not task.catch_up_first:
+            knowledge.set_last_run(task.key, now_local)
+            continue
         if last is not None and last >= task.last_slot(now_local):
             continue
         count = task.run()

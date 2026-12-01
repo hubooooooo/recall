@@ -156,8 +156,8 @@ async function home() {
     } catch (err) { toast(err.message); }
   } }, linkInput, h("button", { class: "b-btn quiet", type: "submit" }, "添加"));
 
-  const [status, list, links, map, srcs] = await Promise.all([api("/status"), api("/items?limit=20"),
-    api("/links/recent?limit=8"), api("/map"), api("/sources")]);
+  const [status, list, links, map, srcs, latest, todo] = await Promise.all([api("/status"), api("/items?limit=20"),
+    api("/links/recent?limit=8"), api("/map"), api("/sources"), api("/digests/latest"), api("/actions?limit=5")]);
   const broken = (srcs.sources || []).filter((s) => s.enabled && s.ever_ok && ["needs_login", "failing", "backoff"].includes(s.status));
   const hot = map.hot || [];
   const stages = status.stages || {};
@@ -192,6 +192,11 @@ async function home() {
     stats,
     h("div", { class: "b-row", style: "justify-content:flex-end;margin-top:6px" },
       h("a", { class: "b-muted", href: "#/sources" }, "采集状态 →")),
+    latest.daily || latest.weekly ? [h("div", { class: "b-section" }, h("h2", {}, "日报和周报"), h("a", { class: "b-muted", href: "#/digests" }, "往期 →")),
+      digestCard(latest.daily, "今日新关联"), digestCard(latest.weekly, "每周总结")] : [],
+    todo.actions.length ? [h("div", { class: "b-section" }, h("h2", {}, "待办行动"),
+      h("a", { class: "b-muted", href: "#/actions" }, `全部 ${todo.counts.open} 件 →`)),
+      todo.actions.map((a) => actionRow(a, home))] : [],
     hot.length ? [h("div", { class: "b-section" }, h("h2", {}, "本周热门主题"), h("a", { class: "b-muted", href: "#/map" }, "知识地图 →")),
       h("div", { class: "b-meta b-hot" }, hot.map((t) => h("a", { class: "b-chip topic", href: `#/topic/${t.id}` },
         `${t.name} +${t.new_7d}`)))] : [],
@@ -361,7 +366,7 @@ function askView(params) {
 // ---------------------------------------------------------------- knowledge map & topics
 async function mapView() {
   setNav("map");
-  const data = await api("/map");
+  const [data, proposals] = await Promise.all([api("/map"), api("/proposals")]);
   const total = data.categories.reduce((n, c) => n + c.topics.length, 0);
   const sections = data.categories.map((cat) => h("section", { class: "b-cat" },
     h("div", { class: "b-section" }, h("h2", {}, cat.name),
@@ -380,6 +385,8 @@ async function mapView() {
   render(h("div", { class: "b-section" }, h("h2", {}, "知识地图"),
     h("span", { class: "b-muted" }, "大类 → 主题 → 概念")),
     total ? null : h("div", { class: "b-empty" }, "还没有主题。收藏几条内容后，这里会长出你的知识结构。"),
+    proposals.length ? h("details", { class: "b-block" }, h("summary", {}, `主题整理建议（${proposals.length} 条，采纳后才会改动）`),
+      proposalList(proposals, mapView)) : null,
     sections);
 }
 
@@ -415,6 +422,8 @@ async function topicView(id) {
       data.generating && page ? h("span", { class: "b-chip busy" }, "正在更新") : null),
     h("h1", {}, topic.name),
     topic.description ? h("p", { class: "b-muted", style: "margin-top:0" }, topic.description) : null,
+    done ? h("div", { class: "b-row" }, [["write", "写文章"], ["course", "做课件"], ["think", "讨论"], ["review", "复盘"]].map(([kind, name]) =>
+      h("a", { class: "b-btn quiet small", href: `#/outputs?kind=${kind}&topic=${id}` }, name))) : null,
     body,
     h("div", { class: "b-section" }, h("h2", {}, "这个主题下的内容"),
       page && done >= 2 ? h("button", { class: "b-btn quiet small", onclick: async () => {
@@ -562,7 +571,9 @@ async function settingsView() {
     } }, input, h("button", { class: "b-btn quiet small", type: "submit", style: "height:46px" }, "保存"));
   });
   const pushBox = h("div");
+  const scheduleBox = h("div");
   api("/push/devices").then((d) => renderPushDevices(pushBox, d.devices)).catch(() => {});
+  api("/settings/push").then((s) => pushSettings(scheduleBox, s)).catch(() => {});
   render(
     h("div", { class: "b-section" }, h("h2", {}, "通知")),
     h("div", { class: "b-block" },
@@ -575,6 +586,10 @@ async function settingsView() {
         } }, "发测试通知"),
         h("a", { class: "b-muted", href: "#/sources" }, "采集状态 →")),
       pushBox),
+    h("div", { class: "b-section" }, h("h2", {}, "定时推送"), h("a", { class: "b-muted", href: "#/digests" }, "日报和周报 →")),
+    h("div", { class: "b-block" },
+      h("p", { style: "margin-top:0" }, "日报只挑当天最值得看的几条新关联；周报总结本周收获和观点变化；行动提醒问你收藏里提到的事做了没有。没有内容时不推。"),
+      scheduleBox),
     h("div", { class: "b-section" }, h("h2", {}, "四个大类")),
     h("div", { class: "b-block" },
       h("p", { style: "margin-top:0" }, "新内容会被归到这四个大类之一，下面再自动分出细分主题。改名后，之后的整理会用新名字。"),
@@ -628,6 +643,333 @@ function notPaired(err) {
     h("p", { class: "b-muted" }, "已经配对过的设备也可以在「设置 → 配对其他设备」里生成链接。")));
 }
 
+// ---------------------------------------------------------------- phase 5: digests, actions, drafts
+const WEEKDAY = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+// A small Markdown subset (headings, lists, quotes, bold, [n] citations), built as DOM nodes:
+// model output is never parsed as HTML.
+function inline(text, cite) {
+  return text.split(/(\[\d+\]|\*\*[^*]+\*\*)/g).map((part) => {
+    const m = part.match(/^\[(\d+)\]$/);
+    if (m) return cite(Number(m[1]));
+    const bold = part.match(/^\*\*([^*]+)\*\*$/);
+    return bold ? h("strong", {}, bold[1]) : part;
+  });
+}
+
+function markdown(text, cite) {
+  const nodes = [];
+  let list = null;
+  let para = [];
+  const flush = () => { if (para.length) { nodes.push(h("p", {}, inline(para.join(" "), cite))); para = []; } };
+  for (const raw of (text || "").split("\n")) {
+    const line = raw.trimEnd();
+    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    const bullet = line.match(/^\s*[-*•]\s+(.*)$/);
+    const numbered = line.match(/^\s*(\d+)[.、)]\s+(.*)$/);
+    const quote = line.match(/^>\s?(.*)$/);
+    if (!line.trim()) { flush(); list = null; continue; }
+    if (heading) { flush(); list = null; nodes.push(h(`h${Math.min(heading[1].length + 1, 4)}`, {}, inline(heading[2], cite))); continue; }
+    if (bullet || numbered) {
+      flush();
+      const tag = bullet ? "ul" : "ol";
+      if (!list || list.tagName.toLowerCase() !== tag) { list = h(tag); nodes.push(list); }
+      list.append(h("li", numbered ? { value: numbered[1] } : {}, inline(bullet ? bullet[1] : numbered[2], cite)));
+      continue;
+    }
+    if (quote) { flush(); list = null; nodes.push(h("blockquote", { class: "b-quote" }, inline(quote[1], cite))); continue; }
+    list = null;
+    para.push(line.trim());
+  }
+  flush();
+  return nodes;
+}
+
+function itemRef(item) {
+  if (!item) return null;
+  return h("a", { href: `#/item/${item.id}` }, `《${item.title}》`);
+}
+
+function digestCard(d, label) {
+  if (!d) return null;
+  return h("a", { class: "b-topic-row", href: `#/digest/${d.id}` },
+    h("div", { class: "b-topic-head" }, h("span", { class: "b-title" }, d.title),
+      h("span", { class: "b-meta" }, h("span", { class: "b-chip topic" }, label), h("span", {}, when(d.created_at)))));
+}
+
+async function digestView(id) {
+  setNav("home");
+  const d = await api(`/digests/${id}`);
+  const head = h("div", { class: "b-meta" }, h("span", { class: "b-chip topic" }, d.kind === "weekly" ? "每周总结" : "新关联日报"),
+    h("span", {}, d.period_key), h("a", { class: "b-muted", href: "#/digests" }, "往期 →"));
+  if (d.kind === "daily") {
+    const picks = d.picks || [];
+    render(h("article", { class: "b-detail" }, head, h("h1", {}, d.headline || d.title),
+      picks.length ? picks.map((p) => h("div", { class: "b-link-row" },
+        h("div", {}, itemRef(p.src), h("span", { class: `b-rel b-chip ${RELATION_CLASS[p.relation] || ""}` }, RELATION[p.relation] || p.relation),
+          itemRef(p.dst)),
+        h("div", { style: "margin-top:4px" }, p.note),
+        p.rationale && p.rationale !== p.note ? h("div", { class: "b-muted" }, p.rationale) : null))
+        : h("div", { class: "b-empty" }, "今天还没有发现新关联。"),
+      d.candidates > picks.length ? h("p", { class: "b-muted" }, `今天一共发现 ${d.candidates} 条关联，这里挑了最值得看的 ${picks.length} 条。`) : null));
+    return;
+  }
+  const items = d.items || {};
+  const numberOf = new Map(Object.keys(items).map((k, n) => [Number(k), n + 1]));
+  const point = (p) => h("li", {}, p.text, (p.items || []).filter((i) => items[i]).map((i) =>
+    h("sup", {}, h("a", { href: `#/item/${i}`, title: items[i].title }, String(numberOf.get(i))))));
+  const s = d.stats || {};
+  const a = s.actions || {};
+  const proposals = d.proposals || [];
+  render(h("article", { class: "b-detail" }, head, h("h1", {}, d.headline || d.title),
+    s.saved !== undefined ? h("div", { class: "b-stats" },
+      h("div", { class: "b-stat" }, h("b", {}, s.saved), h("span", {}, "新收藏")),
+      h("div", { class: "b-stat" }, h("b", {}, s.read), h("span", {}, `读完（旧收藏 ${s.deep_read_imports || 0}）`)),
+      h("div", { class: "b-stat" }, h("b", {}, s.links), h("span", {}, "新关联")),
+      h("div", { class: "b-stat" }, h("b", {}, `${a.done || 0}/${(a.done || 0) + (a.open || 0)}`), h("span", {}, "行动完成"))) : null,
+    s.hot?.length ? h("div", { class: "b-meta b-hot", style: "margin-top:12px" },
+      s.hot.map((t) => h("a", { class: "b-chip topic", href: `#/topic/${t.id}` }, `${t.name} +${t.new_7d}`))) : null,
+    d.gains?.length ? h("div", { class: "b-block b-answer" }, h("h3", {}, "本周收获"), h("ul", {}, d.gains.map(point))) : null,
+    d.changes?.length ? h("div", { class: "b-block b-answer" }, h("h3", {}, "观点变化"), h("ul", {}, d.changes.map(point))) : null,
+    d.next_week?.length ? h("div", { class: "b-block" }, h("h3", {}, "下周可以"), h("ul", {}, d.next_week.map((t) => h("li", {}, t)))) : null,
+    Object.keys(items).length ? h("details", { class: "b-block" }, h("summary", {}, `出处（${Object.keys(items).length} 条）`),
+      h("ol", { class: "b-cites" }, Object.values(items).map((i) => h("li", {}, itemRef(i), " ",
+        h("span", { class: "b-muted" }, PLATFORM[i.platform] || i.platform))))) : null,
+    proposals.length ? [h("div", { class: "b-section" }, h("h2", {}, "主题整理建议")), proposalList(proposals, () => digestView(id))] : null));
+}
+
+function proposalList(proposals, reload) {
+  return proposals.map((p) => {
+    const x = p.payload || {};
+    const what = p.kind === "merge" ? `把「${x.from_name}」并入「${x.into_name}」` : `「${x.old_name}」改名为「${x.name}」`;
+    return h("div", { class: "b-link-row" },
+      h("div", {}, h("span", { class: "b-chip" }, p.category), " ", h("strong", {}, what)),
+      h("div", { class: "b-muted", style: "margin:4px 0 8px" }, p.reason),
+      h("div", { class: "b-row" },
+        h("button", { class: "b-btn small", onclick: async () => {
+          try { await api(`/proposals/${p.id}`, { method: "POST", body: { decision: "apply" } }); toast("已整理"); }
+          catch (err) { toast(err.message); }
+          reload();
+        } }, "采纳"),
+        h("button", { class: "b-btn quiet small", onclick: async () => {
+          await api(`/proposals/${p.id}`, { method: "POST", body: { decision: "dismiss" } }); toast("已忽略，以后不再提"); reload();
+        } }, "忽略")));
+  });
+}
+
+async function digestsView() {
+  setNav("home");
+  const rows = await api("/digests?limit=60");
+  const make = (kind) => h("button", { class: "b-btn quiet small", onclick: async () => {
+    await api("/digests", { method: "POST", body: { kind } });
+    toast("正在生成，大约一分钟后刷新这一页");
+    schedule(digestsView, 20000);
+  } }, kind === "daily" ? "立即生成今天的日报" : "立即生成本周总结");
+  render(h("div", { class: "b-section" }, h("h2", {}, "日报和周报"), h("a", { class: "b-muted", href: "#/settings" }, "推送时间 →")),
+    h("div", { class: "b-row", style: "margin-bottom:12px" }, make("daily"), make("weekly")),
+    rows.length ? rows.map((d) => digestCard(d, d.kind === "weekly" ? "每周总结" : "日报"))
+      : h("div", { class: "b-empty" }, "还没有日报。每天晚上会把当天最值得看的新关联推给你。"));
+}
+
+function actionRow(a, reload) {
+  const decide = (decision, message) => async () => {
+    await api(`/actions/${a.id}`, { method: "POST", body: { decision } });
+    toast(message);
+    reload();
+  };
+  return h("div", { class: "b-link-row" },
+    h("div", {}, a.text),
+    a.item ? h("div", { class: "b-muted", style: "margin:2px 0 8px" }, "来自 ", itemRef(a.item),
+      a.item.outdated ? [" ", h("span", { class: "b-chip warn" }, "可能已过时")] : null) : null,
+    a.status === "open" ? h("div", { class: "b-row" },
+      h("button", { class: "b-btn small", onclick: decide("done", "已完成") }, "完成"),
+      h("button", { class: "b-btn quiet small", onclick: decide("dropped", "已标为不做") }, "不做了"),
+      h("button", { class: "b-btn quiet small", onclick: decide("later", "7 天后再提醒") }, "稍后"))
+      : h("div", { class: "b-row" }, h("span", { class: "b-muted" }, `${a.status === "done" ? "完成于" : "放弃于"}${when(a.done_at)}`),
+        h("button", { class: "b-btn quiet small", onclick: decide("open", "已放回待办") }, "放回待办")));
+}
+
+async function actionsView(params) {
+  setNav("home");
+  const status = params.get("status") || "open";
+  const data = await api(`/actions?status=${status}&limit=200`);
+  const tab = (code, name) => h("a", { class: `b-chip ${code === status ? "topic" : ""}`, href: `#/actions?status=${code}` }, name);
+  render(h("div", { class: "b-section" }, h("h2", {}, "可以去做的事"), h("span", { class: "b-muted" }, `还有 ${data.counts.open} 件没做`)),
+    h("div", { class: "b-meta b-hot", style: "margin-bottom:12px" }, tab("open", "待办"), tab("done", "已完成"), tab("dropped", "不做了")),
+    h("p", { class: "b-muted" }, "从你收藏的内容里提炼出来的行动。新收藏的会在几天后提醒你一次；导入的旧收藏只列在这里，不推送。"),
+    data.actions.length ? data.actions.map((a) => actionRow(a, () => actionsView(params)))
+      : h("div", { class: "b-empty" }, status === "open" ? "没有待办的行动。" : "还没有。"));
+}
+
+async function outputsView(params) {
+  setNav("outputs");
+  const [options, history] = await Promise.all([api("/outputs/options"), api("/outputs")]);
+  const kinds = options.kinds;
+  let kind = params.get("kind") || "write";
+  const kindSelect = h("select", { class: "b-input", "aria-label": "类型" }, kinds.map((k) => h("option", { value: k.code, selected: k.code === kind }, k.name)));
+  const formSelect = h("select", { class: "b-input", "aria-label": "形式" });
+  const topicSelect = h("select", { class: "b-input", "aria-label": "主题" }, h("option", { value: "" }, "不限主题"),
+    options.topics.map((t) => h("option", { value: t.id, selected: String(t.id) === params.get("topic") }, `${t.name}（${t.item_count}）`)));
+  const periodSelect = h("select", { class: "b-input", "aria-label": "时间范围" },
+    options.periods.map((p) => h("option", { value: p.days ?? "" }, p.name)));
+  const request = h("textarea", { class: "b-input b-textarea", rows: 3, maxlength: 2000, "aria-label": "要求" });
+  const hint = h("p", { class: "b-muted", style: "margin:4px 0 0" });
+  const HINTS = { write: "以你收藏的内容为素材写初稿，每个观点都标出处。可以只选主题，也可以写具体要求，比如「写给刚入门的人」。",
+    course: "把一个主题整理成教案、课件提纲或分享稿，知识点都标出处。",
+    think: "写下你在想的问题或要做的决定，会把你收藏里相关的观点，包括互相矛盾的，都翻出来一起讨论，不替你下结论。",
+    review: "看你的关注点和观点在这段时间里怎么变化。可以限定一个主题。" };
+  const periodRow = h("label", { class: "b-field" }, h("span", {}, "时间范围"), periodSelect);
+  const sync = () => {
+    kind = kindSelect.value;
+    const k = kinds.find((x) => x.code === kind);
+    formSelect.replaceChildren(...k.forms.map((f) => h("option", { value: f }, f)));
+    formSelect.parentElement.hidden = k.forms.length < 2;
+    periodRow.hidden = kind !== "review";
+    request.placeholder = kind === "think" ? "比如：要不要从公司辞职，全职做 AI 内容？" : kind === "review" ? "可以不写，比如：重点看我对 AI 的看法有什么变化" : "可以不写，比如：写给完全不懂技术的家长";
+    hint.textContent = HINTS[kind];
+  };
+  kindSelect.addEventListener("change", sync);
+  const submit = h("button", { class: "b-btn", type: "submit" }, "开始生成");
+  const form = h("form", { class: "b-block", onsubmit: async (e) => {
+    e.preventDefault();
+    submit.disabled = true;
+    try {
+      const body = { kind, form: formSelect.value, request: request.value.trim(),
+        topic_id: topicSelect.value ? Number(topicSelect.value) : null,
+        period_days: kind === "review" && periodSelect.value ? Number(periodSelect.value) : null };
+      const out = await api("/outputs", { method: "POST", body });
+      location.hash = `#/output/${out.id}`;
+    } catch (err) { toast(err.message); submit.disabled = false; }
+  } },
+    h("div", { class: "b-fields" },
+      h("label", { class: "b-field" }, h("span", {}, "类型"), kindSelect),
+      h("label", { class: "b-field" }, h("span", {}, "形式"), formSelect),
+      h("label", { class: "b-field" }, h("span", {}, "主题"), topicSelect),
+      periodRow),
+    h("label", { class: "b-field", style: "margin-top:10px" }, h("span", {}, "要求"), request),
+    hint, h("div", { class: "b-row", style: "margin-top:12px" }, submit));
+  render(h("div", { class: "b-section" }, h("h2", {}, "用你的收藏来输出")), form,
+    h("div", { class: "b-section" }, h("h2", {}, "历史草稿")),
+    history.length ? history.map((o) => h("a", { class: "b-topic-row", href: `#/output/${o.id}` },
+      h("div", { class: "b-topic-head" }, h("span", { class: "b-title" }, o.title || o.request || `${o.kind_name} · ${o.form}`),
+        h("span", { class: "b-meta" }, h("span", { class: "b-chip topic" }, o.form || o.kind_name), OUTPUT_STATUS(o.status), h("span", {}, when(o.created_at))))))
+      : h("div", { class: "b-empty" }, "还没有草稿。"));
+  sync();
+}
+
+function OUTPUT_STATUS(status) {
+  const map = { generating: ["生成中", "busy"], draft: ["草稿", ""], final: ["已定稿", "topic"], failed: ["失败", "bad"] };
+  const [text, cls] = map[status] || [status, ""];
+  return h("span", { class: `b-chip ${cls}` }, text);
+}
+
+function plainText(o) {
+  const lines = [o.title, "", o.body || ""];
+  if (o.citations?.length) {
+    lines.push("", "素材出处：");
+    for (const c of o.citations) lines.push(`[${c.n}] 《${c.title}》 ${PLATFORM[c.platform] || c.platform} ${c.url || ""}`.trim());
+  }
+  return lines.join("\n");
+}
+
+async function outputView(id) {
+  setNav("outputs");
+  const o = await api(`/outputs/${id}`);
+  const meta = h("div", { class: "b-meta" }, h("span", { class: "b-chip topic" }, `${o.kind_name} · ${o.form}`), OUTPUT_STATUS(o.status),
+    o.topic ? h("a", { class: "b-chip", href: `#/topic/${o.topic.id}` }, o.topic.name) : null,
+    h("span", {}, when(o.updated_at)), h("a", { class: "b-muted", href: "#/outputs" }, "全部草稿 →"));
+  const request = o.request ? h("p", { class: "b-muted", style: "margin-top:0" }, `要求：${o.request}`) : null;
+  if (o.status === "generating") {
+    render(h("article", { class: "b-detail" }, meta, h("h1", {}, o.title || "正在生成…"), request,
+      h("div", { class: "b-block b-muted" }, "正在从你的收藏里找素材、写草稿，通常要一到两分钟。可以先离开，回来再看。")));
+    schedule(() => outputView(id), 4000);
+    return;
+  }
+  if (o.status === "failed") {
+    render(h("article", { class: "b-detail" }, meta, h("h1", {}, o.title || "没有生成成功"), request,
+      h("div", { class: "b-block b-note" }, o.error || "生成失败"),
+      h("div", { class: "b-row" },
+        h("button", { class: "b-btn small", onclick: async () => {
+          try { await api(`/outputs/${id}/revise`, { method: "POST", body: { feedback: "" } }); outputView(id); } catch (err) { toast(err.message); }
+        } }, "重试"),
+        h("button", { class: "b-btn danger small", onclick: async () => {
+          if (!confirm("删除这份草稿？")) return;
+          await api(`/outputs/${id}`, { method: "DELETE" }); location.hash = "#/outputs";
+        } }, "删除"))));
+    return;
+  }
+  const cites = new Set((o.citations || []).map((c) => c.n));
+  const cite = (n) => cites.has(n) ? h("sup", {}, h("a", { href: `#cite-${n}` }, String(n))) : "";
+  const feedback = h("textarea", { class: "b-input b-textarea", rows: 2, maxlength: 1000,
+    placeholder: "写下修改意见，比如：开头更抓人一些，第二部分多举例子", "aria-label": "修改意见" });
+  const editTitle = h("input", { class: "b-input", value: o.title, maxlength: 200, "aria-label": "标题" });
+  const editBody = h("textarea", { class: "b-input b-textarea", rows: 18, "aria-label": "正文" }, o.body);
+  const editor = h("form", { class: "b-block", hidden: true, onsubmit: async (e) => {
+    e.preventDefault();
+    await api(`/outputs/${id}`, { method: "PATCH", body: { title: editTitle.value, body: editBody.value } });
+    toast("已保存"); outputView(id);
+  } }, editTitle, h("div", { style: "height:8px" }), editBody,
+    h("div", { class: "b-row", style: "margin-top:8px" }, h("button", { class: "b-btn small", type: "submit" }, "保存"),
+      h("button", { class: "b-btn quiet small", type: "button", onclick: () => { editor.hidden = true; reading.hidden = false; } }, "取消")));
+  const reading = h("div", { class: "b-block b-answer b-draft" }, markdown(o.body, cite),
+    o.citations?.length ? [h("h3", { style: "margin-top:16px" }, "素材出处"), h("ol", { class: "b-cites" }, o.citations.map((c) =>
+      h("li", { id: `cite-${c.n}`, value: c.n }, h("a", { href: `#/item/${c.item_id}` }, `《${c.title}》`), " ",
+        h("span", { class: "b-muted" }, PLATFORM[c.platform] || c.platform),
+        c.url ? [" ", h("a", { class: "b-time", href: c.url, target: "_blank", rel: "noopener noreferrer" }, "原帖")] : null,
+        c.coarse ? [" ", h("span", { class: "b-chip" }, "未精读")] : null,
+        c.outdated ? [" ", h("span", { class: "b-chip warn" }, "可能已过时")] : null)))]
+      : h("p", { class: "b-muted" }, "这份草稿没有引用到你的收藏。"));
+  render(h("article", { class: "b-detail" }, meta, h("h1", {}, o.title), request,
+    h("div", { class: "b-row" },
+      o.status !== "final" ? h("button", { class: "b-btn small", onclick: async () => {
+        await api(`/outputs/${id}/final`, { method: "POST" }); toast("已定稿"); outputView(id);
+      } }, "定稿") : null,
+      h("button", { class: "b-btn quiet small", onclick: async () => {
+        try { await navigator.clipboard.writeText(plainText(o)); toast("已复制正文和出处"); } catch { toast("复制失败，请手动选择文字"); }
+      } }, "复制"),
+      h("button", { class: "b-btn quiet small", onclick: () => { editor.hidden = false; reading.hidden = true; } }, "编辑"),
+      h("button", { class: "b-btn danger small", onclick: async () => {
+        if (!confirm("删除这份草稿？")) return;
+        await api(`/outputs/${id}`, { method: "DELETE" }); location.hash = "#/outputs";
+      } }, "删除")),
+    editor, reading,
+    h("div", { class: "b-section" }, h("h2", {}, "按意见修改")),
+    h("form", { class: "b-block", onsubmit: async (e) => {
+      e.preventDefault();
+      try { await api(`/outputs/${id}/revise`, { method: "POST", body: { feedback: feedback.value.trim() } }); outputView(id); }
+      catch (err) { toast(err.message); }
+    } }, feedback, h("div", { class: "b-row", style: "margin-top:8px" },
+      h("button", { class: "b-btn small", type: "submit" }, "修改"),
+      h("span", { class: "b-muted" }, "素材和编号不变；不写意见就换一种写法重写。")))));
+}
+
+function pushSettings(box, settings) {
+  const save = async (changes) => {
+    try { renderSettings(await api("/settings/push", { method: "PATCH", body: changes })); toast("已保存"); }
+    catch (err) { toast(err.message); }
+  };
+  const hours = (value, onchange) => h("select", { class: "b-input b-select", onchange }, Array.from({ length: 24 }, (_, n) =>
+    h("option", { value: n, selected: n === value }, `${String(n).padStart(2, "0")}:00`)));
+  const toggle = (name, s) => h("input", { type: "checkbox", checked: s.enabled, "aria-label": "开启",
+    onchange: (e) => save({ [name]: { enabled: e.target.checked } }) });
+  const renderSettings = (s) => box.replaceChildren(
+    h("label", { class: "b-row b-check" }, toggle("daily", s.daily), h("span", {}, "新关联日报：每天"),
+      hours(s.daily.hour, (e) => save({ daily: { hour: Number(e.target.value) } }))),
+    h("label", { class: "b-row b-check" }, toggle("weekly", s.weekly), h("span", {}, "每周总结："),
+      h("select", { class: "b-input b-select", onchange: (e) => save({ weekly: { weekday: Number(e.target.value) } }) },
+        WEEKDAY.map((d, n) => h("option", { value: n, selected: n === s.weekly.weekday }, d))),
+      hours(s.weekly.hour, (e) => save({ weekly: { hour: Number(e.target.value) } }))),
+    h("div", { class: "b-row b-check" }, toggle("actions", s.actions), h("span", {}, "行动提醒："),
+      WEEKDAY.map((d, n) => h("label", { class: "b-row", style: "gap:2px" }, h("input", { type: "checkbox", checked: s.actions.weekdays.includes(n),
+        onchange: (e) => {
+          const days = new Set(s.actions.weekdays);
+          if (e.target.checked) days.add(n); else days.delete(n);
+          save({ actions: { weekdays: [...days] } });
+        } }), d)),
+      hours(s.actions.hour, (e) => save({ actions: { hour: Number(e.target.value) } }))));
+  renderSettings(settings);
+}
+
 // ---------------------------------------------------------------- router
 let timer = null;
 function schedule(fn, ms) {
@@ -647,6 +989,11 @@ async function route() {
     else if (path === "/sources") await sourcesView();
     else if (path === "/ask") askView(params);
     else if (path === "/settings") await settingsView();
+    else if (path.startsWith("/digest/")) await digestView(path.split("/")[2]);
+    else if (path === "/digests") await digestsView();
+    else if (path === "/actions") await actionsView(params);
+    else if (path === "/outputs") await outputsView(params);
+    else if (path.startsWith("/output/")) await outputView(path.split("/")[2]);
     else await home();
   } catch (err) {
     if (err.status === 403 || err.status === 503) notPaired(err);

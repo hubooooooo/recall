@@ -72,13 +72,14 @@ class Worker:
 
     def prepare(self) -> None:
         """Start-up housekeeping: categories, and the phase-2 backfill when old data needs it."""
-        from app.brain import knowledge, sync
+        from app.brain import actions, knowledge, sync
 
         with user_scope(self.owner):
             brain.ensure_categories()
             sync.ensure_sources()
             if knowledge.backfill_needed():
                 brain.enqueue_job("backfill", lane="backlog")
+            actions.backfill()  # phase 5: actions of insights written before brain_actions existed
 
     def schedule(self) -> None:
         from app.brain import backlog, scheduler, sync

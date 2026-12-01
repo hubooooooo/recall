@@ -1,0 +1,316 @@
+"""Phase 5 pushes: daily digest, weekly summary, action reminders, topic clean-up and
+the push schedule (design §13.6-2…6)."""
+import hashlib
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app import db
+from app.brain import actions, digest, knowledge, llm, notify, organize, prefs, scheduler
+from app.brain.schemas import DailyDigest, DailyPick, PagePoint, TopicCleanup, TopicMerge, TopicRename, WeeklySummary
+from app.brain.worker import Worker
+from app.data_access import brain, brain_knowledge as kn, brain_wake as wake, current_user, user_scope
+from app.gateway.embeddings import vector_blob
+
+NOW = datetime.now(timezone.utc)
+
+
+def vec(*w):
+    return vector_blob(list(w) + [0.0] * (1024 - len(w)))
+
+
+def distinct(text):
+    """A different direction for every text, so topics never merge by accident."""
+    out = [0.0] * 1024
+    out[int(hashlib.md5(text.encode()).hexdigest(), 16) % 1024] = 1.0
+    return vector_blob(out)
+
+
+@pytest.fixture
+def owner(monkeypatch):
+    db.init_db()
+    monkeypatch.setattr(knowledge, "embed", distinct)
+    calls, answers, sent = [], {}, []
+
+    def fake(task, system, user, model, *, lane="realtime", timeout=None):
+        calls.append({"task": task, "user": user, "lane": lane})
+        if task not in answers:
+            raise llm.BrainLLMError("not_configured")
+        return llm.LLMResult(value=answers[task](user), model="sonnet", tokens=1)
+
+    for module in (digest, organize):
+        monkeypatch.setattr(module.llm, "run", fake)
+    monkeypatch.setattr(notify, "send", lambda kind, title, body="", url="": sent.append(
+        {"kind": kind, "title": title, "body": body, "url": url}) or {"delivered": 1, "error": ""})
+    with user_scope("u-" + uuid.uuid4().hex):
+        brain.ensure_categories()
+        yield calls, answers, sent
+
+
+def add(title, *, days_ago=0, platform="web", origin="collected", via="share", topic=None, actions_=None):
+    row, _ = brain.upsert_item(platform=platform, external_id=uuid.uuid4().hex, via=via,
+                               collected_at=NOW - timedelta(days=days_ago))
+    brain.update_item(row["id"], title=title, stage="done", origin=origin, category_code="ai")
+    brain.save_insight(row["id"], {"summary_zh": f"{title} 的摘要", "points": [f"{title} 的观点"],
+                                   "actions": actions_ or []}, model="m", prompt_version="v")
+    if topic:
+        tid = knowledge.resolve_topics("ai", [{"name": topic}])
+        kn.set_item_topics(row["id"], tid)
+    return row["id"]
+
+
+def link(src, dst, relation="supports", strength=0.5, rationale="理由"):
+    brain.save_links(src, [*[{"dst_item_id": l["dst_item_id"], "relation": l["relation"], "strength": l["strength"],
+                              "rationale_zh": l["rationale_zh"]} for l in brain.links_for(src) if l["src_item_id"] == src],
+                           {"dst_item_id": dst, "relation": relation, "strength": strength, "rationale_zh": rationale}])
+
+
+def run_all(kinds=("digest", "remind", "organize")):
+    Worker(current_user(), kinds=kinds).drain()
+
+
+# ---------------------------------------------------------------- daily digest
+
+def test_scores_prefer_contradictions_across_platforms_and_time(owner):
+    old_bili = add("旧 B 站视频", days_ago=200, platform="bilibili")
+    new_x = add("新推文", platform="x")
+    same_a, same_b = add("A", platform="web"), add("B", platform="web")
+    items = brain.get_items([old_bili, new_x, same_a, same_b])
+    high = digest.score({"relation": "contradicts", "strength": 0.8}, items[new_x], items[old_bili])
+    low = digest.score({"relation": "same_concept", "strength": 0.8}, items[same_a], items[same_b])
+    assert high == pytest.approx(1.0 * 0.6 + 0.8 * 0.4 + 0.15 + 0.1)
+    assert low == pytest.approx(0.4 * 0.6 + 0.8 * 0.4)
+
+
+def test_daily_digest_uses_the_models_picks_and_marks_every_link(owner):
+    calls, answers, sent = owner
+    a, b, c, d = add("新观点"), add("旧观点", days_ago=100, platform="bilibili"), add("同概念 1"), add("同概念 2")
+    link(a, b, "contradicts", 0.9, "新内容反驳了旧说法")
+    link(c, d, "same_concept", 0.3)
+    answers["brain_digest"] = lambda user: DailyDigest(headline="关于 X 你的看法被挑战了", picks=[
+        DailyPick(candidate=1, note_zh="半年前的结论被推翻"), DailyPick(candidate=9, note_zh="不存在的编号")])
+    brain.enqueue_job("digest", payload={"kind": "daily", "period": "2026-11-30"})
+    run_all()
+    assert "[1] 观点矛盾" in calls[0]["user"] and calls[0]["lane"] == "realtime"
+    [daily] = wake.list_digests("daily")
+    full = wake.get_digest(daily["id"])["payload"]
+    assert full["headline"] == "关于 X 你的看法被挑战了"
+    assert [(p["src"]["id"], p["dst"]["id"], p["note"]) for p in full["picks"]] == [(a, b, "半年前的结论被推翻")]
+    assert full["candidates"] == 2
+    assert sent[0]["kind"] == "daily_digest" and sent[0]["title"] == "今日新关联：关于 X 你的看法被挑战了"
+    assert sent[0]["url"] == f"/brain#/digest/{daily['id']}"
+    assert wake.undigested_links(since=NOW - timedelta(days=3)) == []  # nothing shown twice
+
+
+def test_daily_digest_without_a_model_sends_the_best_scored_links(owner):
+    calls, answers, sent = owner
+    ids = [add(f"内容 {n}") for n in range(5)]
+    link(ids[0], ids[1], "contradicts", 0.9, "矛盾的理由")
+    link(ids[2], ids[3], "same_concept", 0.2)
+    link(ids[3], ids[4], "supports", 0.5)
+    payload = digest.build_daily()
+    assert [p["relation"] for p in payload["picks"]] == ["contradicts", "supports", "same_concept"]
+    assert payload["picks"][0]["note"] == "矛盾的理由" and payload["headline"] == "今天发现 3 条新关联"
+
+
+def test_no_new_links_no_daily_push_but_a_manual_digest_says_so(owner):
+    calls, answers, sent = owner
+    add("孤立的内容")
+    assert digest.daily(period="2026-11-30", push=True) is None and sent == [] and calls == []
+    manual = digest.daily(period="2026-11-30", push=False)
+    assert manual["title"] == "今天还没有新关联" and sent == []
+
+
+def test_links_older_than_three_days_or_to_unfinished_items_are_skipped(owner):
+    a, b, c = add("A"), add("B"), add("C")
+    link(a, b)
+    link(a, c)
+    brain.update_item(c, stage="linking")
+    assert [l["dst_item_id"] for l in wake.undigested_links(since=NOW - timedelta(days=3))] == [b]
+    assert wake.undigested_links(since=NOW + timedelta(minutes=1)) == []
+
+
+# ---------------------------------------------------------------- weekly summary
+
+def test_weekly_summary_validates_sources_and_queues_topic_cleanup(owner):
+    calls, answers, sent = owner
+    mine = add("我的帖子", origin="my_view", platform="x", topic="智能体")
+    saved = add("本周收藏", topic="智能体")
+    imported = add("旧收藏精读", via="import", days_ago=400, topic="提示词")
+    add("第三个主题", topic="向量检索")
+    link(saved, imported, "updates", 0.8, "新版本出来了")
+    action = wake.list_actions()  # no actions yet
+    assert action == []
+
+    def answer(user):
+        assert "<changes>" in user and "更新了旧内容" in user
+        return WeeklySummary(headline="这周主要在看智能体", gains=[
+            PagePoint(text="智能体要从小任务做起", sources=[1, 2]), PagePoint(text="没有出处", sources=[99])],
+            changes=[PagePoint(text="旧做法过时了", sources=[3])], next_week=["试一个小智能体"])
+    answers["brain_weekly"] = answer
+    brain.enqueue_job("digest", payload={"kind": "weekly", "period": "2026-W48"})
+    run_all(kinds=("digest",))
+    [weekly] = wake.list_digests("weekly")
+    payload = wake.get_digest(weekly["id"])["payload"]
+    assert payload["headline"] == "这周主要在看智能体"
+    assert [p["text"] for p in payload["gains"]] == ["智能体要从小任务做起"]
+    assert payload["changes"][0]["text"] == "旧做法过时了"
+    assert payload["next_week"] == ["试一个小智能体"]
+    stats = payload["stats"]
+    assert stats["saved"] == 3 and stats["read"] == 4 and stats["deep_read_imports"] == 1 and stats["my_views"] == 1
+    assert stats["relations"] == {"updates": 1}
+    assert set(payload["items"]) == {str(i) for p in payload["gains"] + payload["changes"] for i in p["items"]}
+    assert sent[0]["kind"] == "weekly_digest" and sent[0]["title"].startswith("本周总结：")
+    assert brain.job_counts()["organize"] == {"queued": 1}  # the ai category has three topics
+    assert mine in {i for p in payload["gains"] for i in p["items"]}
+
+
+def test_quiet_week_sends_nothing(owner):
+    calls, answers, sent = owner
+    add("很久以前的", days_ago=30)
+    brain.enqueue_job("digest", payload={"kind": "weekly", "period": "2026-W48"})
+    # the insight was written now, so make the window start later to see a quiet week
+    assert digest.build_weekly(now=NOW + timedelta(days=8)) is None
+
+
+def test_weekly_without_a_model_lists_what_was_read(owner):
+    calls, answers, sent = owner
+    add("读完的一条")
+    payload = digest.build_weekly()
+    assert payload["gains"][0]["text"] == "读完的一条 的摘要" and payload["headline"].startswith("本周收藏 1 条")
+
+
+# ---------------------------------------------------------------- push schedule
+
+def test_push_settings_defaults_and_validation(owner):
+    assert prefs.push()["daily"] == {"enabled": True, "hour": 21}
+    prefs.update_push({"daily": {"hour": 8}, "actions": {"weekdays": [5, 1, 1]}})
+    assert prefs.push()["daily"]["hour"] == 8 and prefs.push()["actions"]["weekdays"] == [1, 5]
+    for bad in ({"daily": {"hour": 24}}, {"weekly": {"weekday": 7}}, {"actions": {"weekdays": []}},
+                {"daily": {"weekday": 1}}, {"monthly": {}}):
+        with pytest.raises(ValueError):
+            prefs.update_push(bad)
+
+
+def test_push_tasks_start_counting_on_first_check_and_follow_the_settings(owner):
+    local = datetime(2026, 12, 2, 22, 0).astimezone()  # a Wednesday, 22:00 local
+    tasks = tuple(t for t in scheduler.TASKS if t.key in ("daily_digest", "weekly_digest", "action_reminders"))
+    assert scheduler.tick(local, tasks) == []  # first check: no catch-up of the whole history
+    assert brain.job_counts() == {}
+    assert scheduler.tick(local + timedelta(hours=23), tasks) == ["daily_digest"]  # Thursday 21:00
+    assert scheduler.tick(local + timedelta(hours=23, minutes=5), tasks) == []
+    prefs.update_push({"daily": {"enabled": False}})
+    assert scheduler.tick(local + timedelta(days=2, hours=15), tasks) == ["action_reminders"]  # Saturday 13:00
+    assert brain.job_counts()["remind"] == {"queued": 1}
+    assert scheduler.tick(local + timedelta(days=4, hours=-1), tasks) == ["weekly_digest"]  # Sunday 21:00
+
+
+def test_task_with_several_weekdays_finds_the_latest_slot():
+    task = scheduler.Task("x", hour=12, weekdays=(2, 5), run=lambda: 0)
+    wed_9 = datetime(2026, 12, 2, 9, 0)
+    assert task.last_slot(wed_9) == datetime(2026, 11, 28, 12, 0)  # the Saturday before
+    assert task.last_slot(datetime(2026, 12, 2, 13, 0)) == datetime(2026, 12, 2, 12, 0)
+
+
+# ---------------------------------------------------------------- actions
+
+def test_actions_follow_the_insight_and_keep_their_status(owner):
+    item = brain.get_item(add("有行动的内容"))
+    assert actions.sync_item(item, ["每天写 100 字", "试用一个工具"], now=NOW) == 2
+    first = {a["text"]: a for a in wake.list_actions()}
+    actions.decide(first["每天写 100 字"]["id"], "done")
+    assert actions.sync_item(item, ["每天写 100 字", "读一本书"], now=NOW) == 1
+    assert {a["text"] for a in wake.list_actions()} == {"读一本书"}  # "试用一个工具" was open and is gone
+    assert [a["text"] for a in wake.list_actions("done")] == ["每天写 100 字"]
+    assert wake.action_counts(since=NOW - timedelta(days=1)) == {"open": 1, "done": 1, "dropped": 0, "created": 2}
+
+
+def test_imported_items_and_backfilled_actions_are_never_pushed(owner):
+    imported = brain.get_item(add("旧收藏", via="import", days_ago=300))
+    actions.sync_item(imported, ["旧任务"], now=NOW)
+    add("第一期就理解过的", actions_=["补齐的任务"])
+    assert actions.backfill() == 1
+    assert {a["text"]: a["remind_at"] for a in wake.list_actions()} == {"旧任务": None, "补齐的任务": None}
+    assert actions.backfill() == 0
+    assert wake.due_actions(now=NOW + timedelta(days=30)) == []
+
+
+def test_reminders_three_at_a_time_twice_each_week_apart(owner):
+    calls, answers, sent = owner
+    for n in range(4):
+        actions.sync_item(brain.get_item(add(f"内容 {n}", days_ago=n)), [f"行动 {n}"], now=NOW)
+    outdated = add("过时的")
+    actions.sync_item(brain.get_item(outdated), ["过时内容的行动"], now=NOW)
+    kn.mark_outdated(outdated, "有新版本")
+    assert actions.remind(now=NOW + timedelta(days=1)) == 0  # first reminder after three days
+    assert actions.remind(now=NOW + timedelta(days=3)) == 3
+    assert sent[0]["body"] == "行动 0；行动 1；行动 2" and sent[0]["url"] == "/brain#/actions"
+    assert actions.remind(now=NOW + timedelta(days=4)) == 1  # the fourth, newest-first order
+    assert actions.remind(now=NOW + timedelta(days=10)) == 3  # second reminder for the first three
+    assert actions.remind(now=NOW + timedelta(days=11)) == 1
+    assert actions.remind(now=NOW + timedelta(days=30)) == 0  # two reminders each, then only on the page
+    later = wake.list_actions()[0]
+    actions.decide(later["id"], "later", now=NOW + timedelta(days=30))
+    assert actions.remind(now=NOW + timedelta(days=37)) == 1
+
+
+def test_understand_stage_creates_actions(owner, monkeypatch):
+    from app.brain.pipeline import stages
+    from app.brain.schemas import Insight, Topic
+
+    row, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
+    brain.save_content(row["id"], body_text="这是一段足够长的正文内容，讲怎么每天写作。" * 3)
+    monkeypatch.setattr(stages.llm, "run", lambda *a, **k: llm.LLMResult(value=Insight(
+        summary_zh="摘要", points=["观点"], actions=["每天写作"], category="growth", topics=[Topic(name="写作")]),
+        model="m", tokens=1))
+    stages.understand({"item_id": row["id"], "lane": "realtime"})
+    [action] = wake.list_actions()
+    assert action["text"] == "每天写作" and action["remind_at"] is not None
+
+
+# ---------------------------------------------------------------- topic clean-up
+
+def test_cleanup_suggestions_are_validated_and_applied_only_when_accepted(owner):
+    calls, answers, sent = owner
+    for name in ("智能体", "AI 智能体", "提示词", "向量库"):
+        add(f"{name} 的内容", topic=name)
+    topics = kn.topics_in_category("ai")
+    number = {t["name"]: n for n, t in enumerate(topics, 1)}
+    answers["brain_organize"] = lambda user: TopicCleanup(merges=[
+        TopicMerge(source=number["AI 智能体"], target=number["智能体"], reason_zh="重复"),
+        TopicMerge(source=number["智能体"], target=number["提示词"], reason_zh="同一主题出现两次"),
+        TopicMerge(source=1, target=1, reason_zh="自己"),
+    ], renames=[TopicRename(topic=number["向量库"], name="向量检索", reason_zh="更准确"),
+                TopicRename(topic=number["提示词"], name="智能体", reason_zh="重名"),
+                TopicRename(topic=number["AI 智能体"], name="新名字", reason_zh="已被合并")])
+    assert organize.queue() == 1
+    run_all(kinds=("organize",))
+    assert calls[0]["lane"] == "backlog" and "<topics>" in calls[0]["user"]
+    pending = wake.list_proposals()
+    assert [(p["kind"], p["payload"].get("from_name") or p["payload"].get("old_name")) for p in pending] == [
+        ("merge", "AI 智能体"), ("rename", "向量库")]
+    assert kn.find_topic("AI 智能体") is not None  # nothing changes before the owner decides
+
+    merge, rename = pending
+    organize.apply(merge["id"])
+    assert kn.find_topic("AI 智能体") is None
+    target = kn.find_topic("智能体")
+    assert target["item_count"] == 2 and target["page_stale"] == 1
+    organize.dismiss(rename["id"])
+    with pytest.raises(ValueError):
+        organize.apply(rename["id"])
+
+    run_all_again = organize.validate(TopicCleanup(renames=[TopicRename(topic=3, name="向量检索", reason_zh="再提一次")]),
+                                      kn.topics_in_category("ai"),
+                                      dismissed={organize.signature(p["kind"], p["payload"]) for p in wake.list_proposals("dismissed")})
+    assert all(s["payload"].get("name") != "向量检索" or s["payload"]["topic"] != rename["payload"]["topic"]
+               for s in run_all_again)
+
+
+def test_rename_refuses_an_existing_name(owner):
+    a, b = add("一", topic="主题一"), add("二", topic="主题二")
+    with pytest.raises(ValueError):
+        kn.rename_topic(kn.find_topic("主题一")["id"], "主题二")
+    renamed = kn.rename_topic(kn.find_topic("主题一")["id"], "新主题", "说明")
+    assert renamed["name"] == "新主题" and renamed["page_stale"] == 1

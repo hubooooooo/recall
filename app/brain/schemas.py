@@ -82,3 +82,45 @@ class Review(BaseModel):
     verdict: Literal["valid", "suspect", "unknown"]
     reason_zh: str = Field(default="", max_length=200)
     newer: Optional[int] = Field(default=None, ge=1, description="推翻或更新它的那条较新内容的编号")
+
+
+# ---------------------------------------------------------------- phase 5 (design §13.6)
+
+class DailyPick(BaseModel):
+    candidate: int = Field(ge=1, description="候选关联编号")
+    note_zh: str = Field(max_length=120, description="一句话说明为什么值得看")
+
+
+class DailyDigest(BaseModel):
+    headline: str = Field(max_length=60, description="日报标题，一句话")
+    picks: list[DailyPick] = Field(default_factory=list, max_length=5)
+
+
+class WeeklySummary(BaseModel):
+    headline: str = Field(max_length=80)
+    gains: list[PagePoint] = Field(default_factory=list, max_length=5, description="本周收获")
+    changes: list[PagePoint] = Field(default_factory=list, max_length=4, description="观点变化")
+    next_week: list[str] = Field(default_factory=list, max_length=3, description="下周建议")
+
+
+class TopicMerge(BaseModel):
+    source: int = Field(ge=1, description="并入别的主题、随后删除的主题编号")
+    target: int = Field(ge=1, description="保留的主题编号")
+    reason_zh: str = Field(max_length=150)
+
+
+class TopicRename(BaseModel):
+    topic: int = Field(ge=1)
+    name: str = Field(max_length=20, description="新名称，2–10 个字")
+    description: str = Field(default="", max_length=120)
+    reason_zh: str = Field(max_length=150)
+
+
+class TopicCleanup(BaseModel):
+    merges: list[TopicMerge] = Field(default_factory=list, max_length=8)
+    renames: list[TopicRename] = Field(default_factory=list, max_length=8)
+
+
+class Draft(BaseModel):
+    title: str = Field(max_length=80)
+    body_md: str = Field(max_length=12000, description="Markdown 正文，用 [n] 标注资料编号")

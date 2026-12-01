@@ -561,3 +561,7 @@ def pair_link():
     """A paired device creates a 10-minute link for another device (e.g. Mac → iPhone)."""
     owner_mod.require_owner()
     return ok({"url": owner_mod.pairing_url(), "expires_in_s": owner_mod.PAIR_TTL_S})
+
+
+# Phase 5 endpoints (digests, actions, topic clean-up, drafts) register on the same router.
+from app.brain import api_wake  # noqa: E402,F401

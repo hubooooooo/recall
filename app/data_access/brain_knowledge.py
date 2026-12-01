@@ -214,6 +214,63 @@ def get_topic(topic_id: int) -> dict | None:
         return _row(session.get(BrainTopic, topic_id))
 
 
+def topics_in_category(category_code: str) -> list[dict]:
+    """A category's topics that hold items, biggest first."""
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainTopic).where(BrainTopic.category_code == category_code,
+                                                        BrainTopic.item_count > 0)
+                               .order_by(BrainTopic.item_count.desc(), BrainTopic.id)).all()
+        return [_row(r) for r in rows]
+
+
+def merge_topics(source_id: int, target_id: int) -> bool:
+    """Move every item of ``source`` into ``target`` and delete ``source`` (owner-approved clean-up)."""
+    uid = _owner()
+    if source_id == target_id:
+        return False
+    with write_session() as session:
+        source, target = session.get(BrainTopic, source_id), session.get(BrainTopic, target_id)
+        if source is None or target is None:
+            return False
+        in_target = set(session.scalars(select(BrainItemTopic.item_id).where(BrainItemTopic.topic_id == target_id)))
+        now = _now()
+        for row in session.scalars(select(BrainItemTopic).where(BrainItemTopic.topic_id == source_id)).all():
+            if row.item_id not in in_target:
+                session.add(BrainItemTopic(user_id=uid, item_id=row.item_id, topic_id=target_id,
+                                           created_at=row.created_at or now))
+            session.delete(row)
+        session.flush()
+        target.item_count = session.scalar(select(func.count(BrainItemTopic.id))
+                                           .where(BrainItemTopic.topic_id == target_id)) or 0
+        target.page_stale = 1
+        target.page_full_at = None  # the next page is a full rewrite with the merged items
+        if source.last_item_at and (target.last_item_at is None or _utc(source.last_item_at) > _utc(target.last_item_at)):
+            target.last_item_at = source.last_item_at
+        session.delete(source)
+        return True
+
+
+def rename_topic(topic_id: int, name: str, description: str | None = None, *, embedding: bytes | None = None) -> dict | None:
+    _owner()
+    name = name.strip()[:128]
+    with write_session() as session:
+        row = session.get(BrainTopic, topic_id)
+        if row is None or not name:
+            return None
+        clash = session.scalar(select(BrainTopic.id).where(BrainTopic.name == name, BrainTopic.id != topic_id))
+        if clash is not None:
+            raise ValueError(f"已经有叫「{name}」的主题了")
+        row.name = name
+        if description is not None:
+            row.description = description[:500]
+        if embedding is not None:
+            row.embedding = embedding
+        row.page_stale = 1
+        session.flush()
+        return _row(row)
+
+
 def topic_items(topic_id: int) -> list[dict]:
     """Items in a topic with when they joined it, newest first."""
     _owner()

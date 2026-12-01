@@ -104,8 +104,21 @@ a.b-topic-row:hover { border-color: var(--border-hover); box-shadow: var(--shado
 a.b-chip:hover { filter: brightness(0.96); }
 .b-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .b-more { display: block; margin: 12px auto; }
+.b-textarea { height: auto; padding: 10px 14px; line-height: 1.6; resize: vertical; width: 100%; box-sizing: border-box; }
+select.b-input { padding-right: 8px; }
+.b-select { flex: none; width: auto; height: 32px; padding: 0 8px; font-size: 14px; }
+.b-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.b-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--text-secondary); }
+.b-field[hidden] { display: none; }
+.b-field .b-input { flex: none; }  /* .b-input is flex: 1, which would collapse it in this column */
+.b-draft h2, .b-draft h3, .b-draft h4 { color: var(--text); margin: 18px 0 8px; font-size: 16px; }
+.b-draft h2:first-child, .b-draft h3:first-child { margin-top: 0; }
+.b-draft ol, .b-draft ul { margin: 0 0 10px; padding-left: 22px; }
+.b-draft p { line-height: 1.75; }
 
 @media (max-width: 600px) {
+  .b-fields { grid-template-columns: 1fr; }
+  .b-nav a { padding: 6px 8px; }
   .b-header { gap: 12px; padding-left: 14px; padding-right: 14px; }
   .b-brand span:last-child { display: none; }
   .b-stats { grid-template-columns: repeat(2, 1fr); }

@@ -383,7 +383,8 @@ def _validate(cfg: GatewayConfig) -> None:
             raise ConfigError(f"task {task!r} has an empty or undeclared model chain")
 
 
-BRAIN_TASKS = ("brain_extract", "brain_link", "brain_answer", "brain_topic_page", "brain_review", "brain_diagnose")
+BRAIN_TASKS = ("brain_extract", "brain_link", "brain_answer", "brain_topic_page", "brain_review", "brain_diagnose",
+               "brain_digest", "brain_weekly", "brain_organize", "brain_output")
 
 
 def _recall_defaults(cfg: GatewayConfig) -> None:

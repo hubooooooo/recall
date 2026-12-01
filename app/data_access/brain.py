@@ -347,6 +347,90 @@ class BrainQuestion(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
 
 
+class BrainAction(Base):
+    """Things the owner could do, taken from an item's insight (requirements §8, design §13.6-6)."""
+
+    __tablename__ = "brain_actions"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    item_id: Mapped[int] = mapped_column(Integer, index=True)
+    text: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open / done / dropped
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None, index=True)
+    reminded: Mapped[int] = mapped_column(Integer, default=0)
+    done_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+
+
+class BrainDigest(Base):
+    """Daily new-link digests and weekly summaries (design §13.6-3/4)."""
+
+    __tablename__ = "brain_digests"
+    __table_args__ = (UniqueConstraint("user_id", "kind", "period_key", name="brain_digest_period"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="daily")  # daily / weekly
+    period_key: Mapped[str] = mapped_column(String(16), default="")  # 2026-11-30 / 2026-W48
+    title: Mapped[str] = mapped_column(Text, default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
+
+
+class BrainOutput(Base):
+    """Drafts written from the owner's collection (requirements §7.2, design §13.6-7)."""
+
+    __tablename__ = "brain_outputs"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="write")  # write / course / think / review
+    form: Mapped[str] = mapped_column(String(32), default="")
+    topic_id: Mapped[int | None] = mapped_column(Integer, default=None)
+    request: Mapped[str] = mapped_column(Text, default="")
+    period_days: Mapped[int | None] = mapped_column(Integer, default=None)
+    status: Mapped[str] = mapped_column(String(16), default="generating")  # generating / draft / final / failed
+    title: Mapped[str] = mapped_column(Text, default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+    sources_json: Mapped[str] = mapped_column(Text, default="[]")  # item ids in source-number order
+    feedback_json: Mapped[str] = mapped_column(Text, default="[]")
+    error: Mapped[str] = mapped_column(Text, default="")
+    model: Mapped[str] = mapped_column(String(64), default="")
+    prompt_version: Mapped[str] = mapped_column(String(48), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, onupdate=_now)
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+
+
+class BrainProposal(Base):
+    """Topic clean-up suggestions that wait for the owner's decision (design §13.6-5)."""
+
+    __tablename__ = "brain_proposals"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="merge")  # merge / rename
+    category_code: Mapped[str] = mapped_column(String(16), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending / applied / dismissed
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(), default=None)
+
+
+class BrainSetting(Base):
+    """Owner preferences the web page can change (push times and switches)."""
+
+    __tablename__ = "brain_settings"
+    __table_args__ = (UniqueConstraint("user_id", "key", name="brain_setting_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    key: Mapped[str] = mapped_column(String(64))
+    value_json: Mapped[str] = mapped_column(Text, default="null")
+
+
 class BrainDeviceToken(Base):
     """iPhone Shortcut tokens; only the SHA-256 of the token is stored."""
     __tablename__ = "brain_device_tokens"
@@ -524,7 +608,8 @@ def delete_item(item_id: int) -> bool:
     with write_session() as session:
         if session.get(BrainItem, item_id) is None:
             return False
-        for model in (BrainContent, BrainInsight, BrainChunk, BrainItemVector, BrainItemTopic, BrainItemConcept):
+        for model in (BrainContent, BrainInsight, BrainChunk, BrainItemVector, BrainItemTopic, BrainItemConcept,
+                      BrainAction):
             session.execute(delete(model).where(model.item_id == item_id))
         session.execute(delete(BrainLink).where(or_(BrainLink.src_item_id == item_id,
                                                     BrainLink.dst_item_id == item_id)))

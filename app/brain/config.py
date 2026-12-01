@@ -93,5 +93,6 @@ def worker_poll_s() -> float:
 def concurrency(kind: str) -> int:
     """Parallel jobs per stage: transcription is CPU/GPU bound, model calls are quota bound."""
     defaults = {"fetch": 2, "transcribe": 1, "understand": 2, "embed": 2, "link": 2, "topic_page": 1, "review": 1,
-                "backfill": 1, "sync": 1, "diagnose": 1, "import": 1, "coarse": 2}
+                "backfill": 1, "sync": 1, "diagnose": 1, "import": 1, "coarse": 2,
+                "digest": 1, "remind": 1, "organize": 1, "output": 2}
     return _int(f"RECALL_CONCURRENCY_{kind.upper()}", defaults.get(kind, 1))

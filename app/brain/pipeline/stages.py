@@ -9,7 +9,7 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
-from app.brain import knowledge, llm
+from app.brain import actions, knowledge, llm
 from app.brain.collectors import browser, ego
 from app.brain.jobs import Deferred, Permanent, handler
 from app.brain.pipeline import chunk, media
@@ -286,6 +286,7 @@ def understand(job: dict):
     if insight.timeliness == "time_sensitive":
         data["review_after"] = datetime.now(timezone.utc) + timedelta(days=insight.review_after_days or 180)
     brain.save_insight(item["id"], data, model=result.model, prompt_version="/".join(EXTRACT_PROMPT))
+    actions.sync_item(item, insight.actions)
     knowledge.organise(item["id"], insight.category, [t.model_dump() for t in insight.topics],
                        [c.model_dump() for c in insight.concepts])
     brain.update_item(item["id"], category_code=insight.category, **({"lang": insight.lang} if insight.lang else {}))
