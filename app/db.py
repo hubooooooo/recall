@@ -69,6 +69,7 @@ def init_db() -> None:
     from app.admin.models import AdminChangeLog, AdminUserFlag  # noqa: F401
     from app.data_access.memory_facts import MemoryFact  # noqa: F401
     from app.data_access.memory_migration import MigrationReceipt  # noqa: F401
+    from app.data_access import brain  # noqa: F401
 
     if ENGINE.dialect.name == "postgresql":
         return  # Schema is provisioned by the owner migration, never the app role.
@@ -77,6 +78,7 @@ def init_db() -> None:
     if outer is not None:
         # Inside BEGIN IMMEDIATE: DDL must use the same connection or it waits on our own lock.
         Base.metadata.create_all(outer.connection())
+        _upgrade_brain(outer.connection())
         return
     with _schema_lock, ENGINE.begin() as connection:
         if not set(Base.metadata.tables) <= set(inspect(connection).get_table_names()):
@@ -84,6 +86,21 @@ def init_db() -> None:
             # database writer before create_all rechecks and creates tables.
             connection.execute(text("BEGIN IMMEDIATE"))
         Base.metadata.create_all(connection)
+        _upgrade_brain(connection)
+
+
+_brain_upgraded: set[str] = set()
+
+
+def _upgrade_brain(connection) -> None:
+    """Add new brain columns to an existing database, once per process and database."""
+    from app.data_access.brain_migrate import add_missing_columns
+
+    key = str(connection.engine.url)
+    if key in _brain_upgraded:
+        return
+    add_missing_columns(connection, Base.metadata)
+    _brain_upgraded.add(key)
 
 
 _memory_lock = threading.Lock()

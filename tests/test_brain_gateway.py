@@ -1,0 +1,145 @@
+"""claude_cli protocol, brain task routing, local embeddings and the brain LLM wrapper."""
+import json
+import os
+import stat
+import sys
+import uuid
+
+import pytest
+from pydantic import BaseModel
+
+from app import db
+from app.data_access import brain, user_scope
+from app.gateway import claude_cli, config as gcfg, providers
+
+FAKE = r'''#!{python}
+import json, os, sys
+args = sys.argv[1:]
+record = {{"args": args, "cwd": os.getcwd(), "stdin": sys.stdin.read(),
+          "has_api_key": "ANTHROPIC_API_KEY" in os.environ, "cwd_files": os.listdir(".")}}
+open({log!r}, "a").write(json.dumps(record) + "\n")
+mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
+if mode == "ok":
+    out = {{"type": "result", "is_error": False, "result": "plain text", "permission_denials": [],
+           "usage": {{"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7}}}}
+    if "--json-schema" in args:
+        out["structured_output"] = {{"summary_zh": "摘要", "points": ["一"]}}
+elif mode == "tool":
+    out = {{"type": "result", "is_error": False, "result": "x", "permission_denials": [{{"tool_name": "Bash"}}]}}
+elif mode == "limit":
+    out = {{"type": "result", "is_error": True, "result": "Claude AI usage limit reached"}}
+    print(json.dumps(out)); sys.exit(1)
+print(json.dumps(out))
+'''
+
+
+@pytest.fixture
+def fake_claude(tmp_path, monkeypatch):
+    log = tmp_path / "calls.jsonl"
+    path = tmp_path / "claude"
+    path.write_text(FAKE.format(python=sys.executable, log=str(log)))
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("RECALL_CLAUDE_BIN", str(path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-leak")
+    gcfg.reset_config_cache()
+
+    def calls():
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    yield calls
+    gcfg.reset_config_cache()
+
+
+SPEC = gcfg.ModelSpec(id="c", model="sonnet", protocol="claude_cli", base_url="cli://claude")
+
+
+def test_cli_runs_without_tools_settings_or_api_key(fake_claude):
+    comp = claude_cli.call_claude_cli(SPEC, system="系统提示", user="不可信的收藏内容", timeout=30)
+    assert comp.content == "plain text" and comp.prompt_tokens == 15 and comp.completion_tokens == 7
+    call = fake_claude()[0]
+    args = call["args"]
+    assert args[args.index("--tools") + 1] == "" and args[args.index("--setting-sources") + 1] == ""
+    assert "--strict-mcp-config" in args and "--mcp-config" not in args
+    assert args[args.index("--max-turns") + 1] == "1" and "--no-session-persistence" in args
+    assert args[args.index("--system-prompt") + 1] == "系统提示" and call["stdin"] == "不可信的收藏内容"
+    assert not call["has_api_key"] and call["cwd_files"] == [] and "recall-claude-" in call["cwd"]
+
+
+def test_cli_structured_output_with_schema(fake_claude):
+    comp = claude_cli.call_claude_cli(SPEC, system="s", user="u", timeout=30, json_schema={"type": "object"})
+    assert json.loads(comp.content) == {"summary_zh": "摘要", "points": ["一"]}
+    args = fake_claude()[0]["args"]
+    assert json.loads(args[args.index("--json-schema") + 1]) == {"type": "object"}
+
+
+@pytest.mark.parametrize("mode,kind", [("tool", "bad_request"), ("limit", "rate_limited")])
+def test_cli_failures_are_classified(fake_claude, monkeypatch, mode, kind):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
+    with pytest.raises(providers.ProviderError) as exc:
+        claude_cli.call_claude_cli(SPEC, system="s", user="u", timeout=30)
+    assert exc.value.kind == kind
+
+
+def test_brain_tasks_route_to_claude_cli_only_when_enabled(fake_claude, monkeypatch):
+    assert "claude-cli-sonnet" not in gcfg.build_config().models
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "1")
+    cfg = gcfg.get_config()
+    chain = cfg.task_chain("brain_extract", "strong")
+    assert chain[0].id == "claude-cli-sonnet" and chain[0].has_key()
+    monkeypatch.setenv("RECALL_CLAUDE_BIN", "/nonexistent/claude")
+    monkeypatch.setattr(claude_cli.shutil, "which", lambda name: None)
+    assert not chain[0].has_key()  # no CLI on this machine -> not "configured"
+
+
+def test_local_embedding_bypasses_proxy_and_needs_no_key(monkeypatch):
+    monkeypatch.setenv("RECALL_EMBED_OLLAMA", "1")
+    gcfg.reset_config_cache()
+    spec = gcfg.get_config().embedding_model("brain_embed")
+    assert (spec.model, spec.base_url, spec.api_key()) == ("bge-m3", "http://127.0.0.1:11434/v1", "local")
+    client = providers._client(spec.base_url, "local")
+    assert client._trust_env is False
+    assert providers._client("https://api.example.com/v1", "k")._trust_env is True
+    gcfg.reset_config_cache()
+
+
+def test_brain_embed_falls_back_to_memory_embed_config(monkeypatch):
+    monkeypatch.delenv("RECALL_EMBED_OLLAMA", raising=False)
+    gcfg.reset_config_cache()
+    assert gcfg.get_config().embedding_model("brain_embed").id == "siliconflow-bge-m3"
+
+
+class Summary(BaseModel):
+    summary_zh: str
+    points: list[str]
+
+
+@pytest.fixture
+def owner():
+    db.init_db()
+    uid = "u-" + uuid.uuid4().hex
+    with user_scope(uid):
+        yield uid
+
+
+def test_brain_llm_wrapper_validates_and_counts_usage(fake_claude, monkeypatch, owner):
+    from app.brain import llm
+
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "1")
+    result = llm.run("brain_extract", "系统", "内容", Summary)
+    assert result.value.summary_zh == "摘要" and result.model == "sonnet" and result.tokens == 22
+    assert brain.usage_for_day() == {"realtime": 1}
+    assert "--json-schema" in fake_claude()[0]["args"]  # the schema reached the CLI
+
+
+def test_brain_llm_quota_and_unconfigured(fake_claude, monkeypatch, owner):
+    from app.brain import llm
+
+    with pytest.raises(llm.BrainLLMError) as exc:
+        llm.run("brain_extract", "s", "u", Summary)
+    assert exc.value.kind == "not_configured" and not exc.value.retryable
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "1")
+    monkeypatch.setenv("RECALL_QUOTA_BACKLOG", "1")
+    llm.run("brain_extract", "s", "u", Summary, lane="backlog")
+    with pytest.raises(llm.BrainLLMError) as exc:
+        llm.run("brain_extract", "s", "u", Summary, lane="backlog")
+    assert exc.value.kind == "quota" and exc.value.retryable
+    llm.run("brain_extract", "s", "u", Summary, lane="realtime")  # the other lane is unaffected

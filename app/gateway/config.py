@@ -25,7 +25,9 @@ from typing import Any, Optional
 
 PROTOCOL_OPENAI = "openai"
 PROTOCOL_ANTHROPIC = "anthropic"
-PROTOCOLS = (PROTOCOL_OPENAI, PROTOCOL_ANTHROPIC)
+# Local Claude Code CLI on the subscription (app.gateway.claude_cli); no API key.
+PROTOCOL_CLAUDE_CLI = "claude_cli"
+PROTOCOLS = (PROTOCOL_OPENAI, PROTOCOL_ANTHROPIC, PROTOCOL_CLAUDE_CLI)
 
 TIERS = ("fast", "strong")
 
@@ -65,6 +67,11 @@ class ModelSpec:
     legacy_tier: str = ""
 
     def api_key(self) -> str:
+        if self.protocol == PROTOCOL_CLAUDE_CLI:
+            from app.gateway import claude_cli
+
+            # Not a secret: the CLI uses its own subscription login.
+            return "claude-cli" if claude_cli.available() else ""
         if self.legacy_tier:
             from app.llm import ModelTier, resolve_tier
 
@@ -73,6 +80,8 @@ class ModelSpec:
             v = (os.getenv(name) or "").strip()
             if v:
                 return v
+        if self.protocol == PROTOCOL_OPENAI and _loopback(self.base_url):
+            return "local"  # Ollama and other local servers ignore the key.
         return ""
 
     def has_key(self) -> bool:
@@ -128,7 +137,9 @@ class GatewayConfig:
     def embedding_model(self, task: str = "memory_embed") -> ModelSpec:
         if task in self.embedding_tasks:
             return self.models[self.embedding_tasks[task]]
-        if task != "memory_embed":
+        if task == "brain_embed" and "memory_embed" in self.embedding_tasks:
+            return self.models[self.embedding_tasks["memory_embed"]]
+        if task not in ("memory_embed", "brain_embed"):
             raise ConfigError(f"unknown embedding task {task!r}")
         return ModelSpec(
             id="siliconflow-bge-m3", model="BAAI/bge-m3", vendor="siliconflow",
@@ -169,6 +180,12 @@ class ConfigError(ValueError):
 
 def _env(name: str) -> str:
     return (os.getenv(name) or "").strip()
+
+
+def _loopback(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    return (urlsplit(url).hostname or "") in ("127.0.0.1", "localhost", "::1")
 
 
 def _float_or_none(v: Any) -> Optional[float]:
@@ -280,7 +297,7 @@ def _parse_model(mid: str, raw: dict[str, Any], providers: dict[str, dict[str, A
         raise ConfigError(f"model {mid!r}: protocol must be one of {PROTOCOLS}")
     base = str(merged.get("base_url") or "").rstrip("/")
     if not base:
-        base = "https://api.anthropic.com" if protocol == PROTOCOL_ANTHROPIC else ""
+        base = {PROTOCOL_ANTHROPIC: "https://api.anthropic.com", PROTOCOL_CLAUDE_CLI: "cli://claude"}.get(protocol, "")
     if not base:
         raise ConfigError(f"model {mid!r}: base_url required")
     key_env = merged.get("api_key_env") or ()
@@ -366,9 +383,36 @@ def _validate(cfg: GatewayConfig) -> None:
             raise ConfigError(f"task {task!r} has an empty or undeclared model chain")
 
 
+BRAIN_TASKS = ("brain_extract", "brain_link", "brain_answer", "brain_topic_page", "brain_review", "brain_diagnose",
+               "brain_digest", "brain_weekly", "brain_organize", "brain_output")
+
+
+def _recall_defaults(cfg: GatewayConfig) -> None:
+    """Second-brain defaults, switched on by RECALL_* flags; LLM_CONFIG_* still overrides them.
+
+    RECALL_LLM_CLAUDE_CLI=1  brain tasks use the local Claude Code CLI (Sonnet), then the strong tier.
+    RECALL_EMBED_OLLAMA=1    brain_embed uses local Ollama bge-m3 (1024 dims, like memory_embed).
+    """
+    if _env("RECALL_LLM_CLAUDE_CLI").lower() in ("1", "true", "yes"):
+        for mid, model in (("claude-cli-sonnet", "sonnet"), ("claude-cli-haiku", "haiku")):
+            cfg.models[mid] = ModelSpec(id=mid, model=model, protocol=PROTOCOL_CLAUDE_CLI, base_url="cli://claude",
+                                        vendor="claude_cli", limit_group="claude_cli", max_concurrency=2,
+                                        timeout=180.0)
+        for task in BRAIN_TASKS:
+            cfg.task_chains[task] = ["claude-cli-sonnet", "strong"]
+        cfg.sources.append("env:RECALL_LLM_CLAUDE_CLI")
+    if _env("RECALL_EMBED_OLLAMA").lower() in ("1", "true", "yes"):
+        base = _env("RECALL_OLLAMA_URL") or "http://127.0.0.1:11434/v1"
+        cfg.models["ollama-bge-m3"] = ModelSpec(id="ollama-bge-m3", model="bge-m3", base_url=base.rstrip("/"),
+                                                vendor="ollama", timeout=30.0)
+        cfg.embedding_tasks["brain_embed"] = "ollama-bge-m3"
+        cfg.sources.append("env:RECALL_EMBED_OLLAMA")
+
+
 def build_config() -> GatewayConfig:
     models, tiers = _legacy_models()
     cfg = GatewayConfig(models=models, tiers=tiers, tasks=dict(DEFAULT_TASK_TIERS), sources=["legacy_env"])
+    _recall_defaults(cfg)
     path = _env("LLM_CONFIG_FILE")
     if path:
         _merge_doc(cfg, _read_file(path), f"file:{path}")
@@ -391,6 +435,7 @@ def build_config() -> GatewayConfig:
 
 _ENV_PREFIXES = (
     "LLM_", "MODEL_", "OPENAI_", "KIMI_", "MOONSHOT_", "DEEPSEEK_", "DASHSCOPE_", "ANTHROPIC_",
+    "RECALL_LLM_", "RECALL_EMBED_", "RECALL_OLLAMA_",
 )
 _cache_lock = threading.Lock()
 _cache: tuple[Any, GatewayConfig] | None = None

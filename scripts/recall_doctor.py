@@ -1,0 +1,162 @@
+"""Check everything Recall needs on this Mac, in plain language.
+
+    python scripts/recall_doctor.py
+
+Each line is ✓ (ok), ! (works but needs attention) or ✗ (broken), with what to
+do. Exit code 1 when anything is broken. Reads configuration from .env.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+results: list[tuple[str, str, str]] = []
+
+
+def report(status: str, name: str, detail: str = "") -> None:
+    results.append((status, name, detail))
+    print(f" {status}  {name}" + (f" — {detail}" if detail else ""))
+
+
+def check_env() -> None:
+    for key, why in (("AUTH_SECRET", "网页会话签名"), ("RECALL_OWNER_USER_ID", "运行 scripts/recall_pair.py --init"),
+                     ("RECALL_PUBLIC_URL", "iPhone 访问用的 https://…ts.net 地址")):
+        report("✓" if os.getenv(key) else ("!" if key == "RECALL_PUBLIC_URL" else "✗"), key,
+               "" if os.getenv(key) else f"未设置（{why}）")
+    for key in ("RECALL_LLM_CLAUDE_CLI", "RECALL_EMBED_OLLAMA"):
+        report("✓" if os.getenv(key) == "1" else "✗", key, "" if os.getenv(key) == "1" else "应设为 1")
+
+
+def check_tools() -> None:
+    from app.brain import config
+
+    for tool, hint in (("ffmpeg", "scripts/recall_setup.sh 会安装"), ("whisper-cli", "scripts/recall_setup.sh 会编译")):
+        path = config.bin_path(tool)
+        found = Path(path).exists() or shutil.which(path)
+        report("✓" if found else "✗", tool, path if found else hint)
+    model = config.whisper_model()
+    report("✓" if model.exists() else "✗", "whisper 模型", str(model) if model.exists() else "缺少 ggml-large-v3-turbo-q5_0.bin")
+
+
+def check_ollama() -> None:
+    import httpx
+
+    base = (os.getenv("RECALL_OLLAMA_URL") or "http://127.0.0.1:11434/v1").removesuffix("/v1")
+    try:
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            tags = client.get(f"{base}/api/tags").json()
+        names = [m["name"] for m in tags.get("models", [])]
+        has = any(n.startswith("bge-m3") for n in names)
+        report("✓" if has else "✗", "Ollama + bge-m3", "运行中" if has else "运行中但没有 bge-m3：ollama pull bge-m3")
+    except Exception as exc:  # noqa: BLE001
+        report("✗", "Ollama", f"连不上 {base}（{type(exc).__name__}）：启动 ollama serve")
+
+
+def check_claude() -> None:
+    from app.gateway import claude_cli
+
+    if not claude_cli.available():
+        report("✗", "Claude Code CLI", "找不到 claude 命令")
+        return
+    try:
+        out = subprocess.run([claude_cli.binary(), "auth", "status"], capture_output=True, text=True, timeout=20)
+        data = json.loads(out.stdout or "{}")
+    except Exception as exc:  # noqa: BLE001
+        report("!", "Claude Code 登录", f"无法读取登录状态（{type(exc).__name__}）")
+        return
+    method = data.get("authMethod") or data.get("auth_method") or ""
+    expires = data.get("loginExpiresAt") or data.get("expiresAt")
+    detail = f"登录方式 {method or '未知'}"
+    status = "✓" if data.get("loggedIn", True) else "✗"
+    if expires:
+        try:
+            when = datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
+            days = (when - datetime.now(timezone.utc)).days
+            detail += f"，{days} 天后过期"
+            if days < 7:
+                status = "!" if days >= 0 else "✗"
+                detail += "：运行 claude 重新登录"
+        except ValueError:
+            pass
+    if method and "api" in method.lower():
+        status, detail = "!", detail + "（走 API 计费，不是订阅额度）"
+    report(status, "Claude Code 登录", detail)
+
+
+def check_browser() -> None:
+    try:
+        import playwright  # noqa: F401
+    except ImportError:
+        report("✗", "采集浏览器", "pip install -r requirements-brain.txt && python -m playwright install chromium")
+        return
+    from app.brain.collectors import browser
+
+    if not browser.available():
+        report("!", "采集浏览器", "还没登录过任何平台：python scripts/recall_login.py")
+        return
+    for platform, name in (("bilibili", "B 站"), ("douyin", "抖音"), ("youtube", "YouTube")):
+        try:
+            ok = browser.logged_in(platform)
+        except Exception as exc:  # noqa: BLE001 - e.g. browser not installed
+            report("✗", f"{name} 登录", f"无法启动采集浏览器（{type(exc).__name__}）：python -m playwright install chromium")
+            return
+        report("✓" if ok else "!", f"{name} 登录", "" if ok else f"未登录：python scripts/recall_login.py {platform}")
+
+
+def check_tailscale() -> None:
+    cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    if not Path(cli).exists():
+        report("!", "Tailscale", "未安装：iPhone 无法从外面访问")
+        return
+    try:
+        serve = subprocess.run([cli, "serve", "status"], capture_output=True, text=True, timeout=15).stdout
+    except Exception:  # noqa: BLE001
+        serve = ""
+    port = os.getenv("PORT", "8787")
+    report("✓" if f"127.0.0.1:{port}" in serve else "!", "tailscale serve",
+           "已发布" if f"127.0.0.1:{port}" in serve else f"未发布：tailscale serve --bg {port}")
+
+
+def check_database() -> None:
+    from app import db
+    from app.brain import config
+    from app.data_access import brain, user_scope
+
+    db.init_db()
+    owner = config.owner_id()
+    if not owner:
+        return
+    with user_scope(owner):
+        stages = brain.stage_counts()
+        usage = brain.usage_for_day()
+    report("✓", "内容库", f"{db.DB_PATH}；已完成 {stages.get('done', 0)} 条，失败 {stages.get('failed', 0)} 条，"
+                       f"今日模型调用 {sum(usage.values())} 次")
+
+
+def main() -> int:
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+    print("Recall 自检\n")
+    for check in (check_env, check_tools, check_ollama, check_claude, check_browser, check_tailscale, check_database):
+        try:
+            check()
+        except Exception as exc:  # noqa: BLE001 - one broken check must not hide the others
+            report("✗", check.__name__.removeprefix("check_"), f"检查出错：{type(exc).__name__}: {exc}")
+    broken = sum(1 for s, _, _ in results if s == "✗")
+    print(f"\n{'全部正常' if not broken else f'{broken} 项需要处理'}")
+    return 1 if broken else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1781,6 +1781,19 @@ def index():
     return _versioned_page("index.html")
 
 
+@app.get("/brain", include_in_schema=False)
+def brain_page():
+    """Recall second brain (static/brain); data comes from the owner-only /api/brain."""
+    return _versioned_page("brain/index.html")
+
+
+@app.get("/brain-sw.js", include_in_schema=False)
+def brain_service_worker():
+    # Served from the root so its scope covers /brain (home-screen app and Web Push).
+    return FileResponse(STATIC / "brain" / "sw.js", media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
+
+
 def main() -> None:
     import uvicorn
 
@@ -1819,3 +1832,6 @@ if __name__ == "__main__":
 
 from app.agent.schedules.api import router as schedules_router
 app.include_router(schedules_router)
+
+from app.brain.api import router as brain_router  # noqa: E402
+app.include_router(brain_router)

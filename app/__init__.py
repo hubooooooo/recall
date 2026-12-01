@@ -3,6 +3,16 @@
 import os as _os
 from pathlib import Path as _Path
 
+# Load the repository's .env before any module reads settings at import time
+# (app.db resolves DATA_DIR on import). Existing environment variables win, and
+# PYTHON_DOTENV_DISABLED=1 (set by the test suite) turns this off.
+try:
+    from dotenv import load_dotenv as _load_dotenv
+
+    _load_dotenv(_Path(__file__).resolve().parent.parent / ".env", override=False)
+except ImportError:  # python-dotenv is optional for library use
+    pass
+
 
 def _read_version() -> str:
     try:

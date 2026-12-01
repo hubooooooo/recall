@@ -1,0 +1,9 @@
+# Second brain (Recall) extras, installed on the always-on Mac on top of requirements.txt:
+#   pip install -r requirements.txt -r requirements-brain.txt -c requirements.lock
+#   python -m playwright install chromium      # the collection browser (design §5.2)
+# Local tools (ffmpeg, whisper.cpp, Ollama) live in ~/RecallData/bin; see scripts/recall_setup.sh.
+yt-dlp==2026.11.23          # Unlicense: metadata, subtitles, audio for YouTube / Bilibili / Douyin / podcasts
+curl_cffi==0.17.0           # MIT: browser impersonation some yt-dlp extractors need
+pywebpush==2.5.0            # MPL-2.0: Web Push to the iPhone home-screen app (V5)
+playwright==1.65.2          # Apache-2.0: the dedicated collection browser
+qrcode==8.2                 # BSD: terminal QR code for the pairing link

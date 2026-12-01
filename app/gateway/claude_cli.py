@@ -1,0 +1,96 @@
+"""Gateway protocol ``claude_cli``: the local Claude Code CLI as a text-in, JSON-out model.
+
+Uses the machine's Claude subscription (``claude -p``) instead of an API key.
+Saved content is untrusted, so the CLI runs with no capabilities (validated in
+V1, docs/第二大脑-验证报告.md):
+
+* ``--tools ""``                  every built-in tool disabled;
+* ``--strict-mcp-config``         no MCP servers (none are passed);
+* ``--setting-sources ""``        user/project settings, hooks and CLAUDE.md ignored;
+* ``--no-session-persistence --max-turns 1``;
+* an empty temporary working directory, and ANTHROPIC_API_KEY removed so the
+  subscription login is used rather than metered API billing.
+
+With a JSON schema, ``--json-schema`` constrains the output; the result is read
+from ``structured_output`` and re-serialised, so the gateway's own validation
+(response_model) still runs on it.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from typing import Any, Optional
+
+from app.gateway.config import ModelSpec
+
+# Fixed flags; tests assert these stay present.
+SAFE_FLAGS = ("--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+              "--no-session-persistence", "--max-turns", "1")
+_STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
+                 "CLAUDE_CODE_USE_VERTEX")
+
+
+def binary() -> str:
+    configured = (os.getenv("RECALL_CLAUDE_BIN") or "").strip()
+    if configured:
+        return configured if os.access(configured, os.X_OK) else ""
+    return shutil.which("claude") or ""
+
+
+def available() -> bool:
+    return bool(binary())
+
+
+def build_command(spec: ModelSpec, system: str, json_schema: Optional[dict[str, Any]] = None) -> list[str]:
+    cmd = [binary(), "-p", "--model", spec.model, *SAFE_FLAGS, "--system-prompt", system]
+    if json_schema is not None:
+        cmd += ["--json-schema", json.dumps(json_schema, ensure_ascii=False)]
+    return cmd
+
+
+def _env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    return env
+
+
+def call_claude_cli(spec: ModelSpec, *, system: str, user: str, timeout: float,
+                    json_schema: Optional[dict[str, Any]] = None, **_: Any):
+    from app.gateway.providers import Completion, ProviderError
+
+    if not available():
+        raise ProviderError("no_key", "claude CLI not found")
+    with tempfile.TemporaryDirectory(prefix="recall-claude-") as cwd:
+        try:
+            proc = subprocess.run(build_command(spec, system, json_schema), input=user, cwd=cwd, env=_env(),
+                                  capture_output=True, text=True, timeout=max(5.0, timeout))
+        except subprocess.TimeoutExpired as exc:
+            raise ProviderError("timeout", "claude CLI timed out") from exc
+        except OSError as exc:
+            raise ProviderError("connect", f"claude CLI failed to start: {type(exc).__name__}") from exc
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        data = {}
+    if proc.returncode != 0 or data.get("is_error"):
+        message = str(data.get("result") or proc.stderr or "")[:200]
+        lowered = message.lower()
+        if "rate" in lowered and "limit" in lowered or "usage limit" in lowered:
+            raise ProviderError("rate_limited", message, retry_after=600)
+        if "login" in lowered or "auth" in lowered or "credential" in lowered:
+            raise ProviderError("auth", message)
+        kind = f" {data['subtype']}" if data.get("subtype") else ""  # e.g. error_max_turns, for the logs
+        raise ProviderError("server", message or f"exit {proc.returncode}{kind}")
+    if data.get("permission_denials"):
+        # The model tried to use a tool despite having none: treat as a failed call.
+        raise ProviderError("bad_request", "claude CLI attempted a tool call")
+    structured = data.get("structured_output")
+    content = json.dumps(structured, ensure_ascii=False) if structured is not None else str(data.get("result") or "")
+    usage = data.get("usage") or {}
+    prompt = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens",
+                                                  "cache_read_input_tokens")) or None
+    return Completion(content=content.strip(), prompt_tokens=prompt,
+                      completion_tokens=usage.get("output_tokens"), finish_reason=str(data.get("subtype") or ""))

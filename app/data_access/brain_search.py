@@ -1,0 +1,159 @@
+"""Full-text (FTS5 trigram) and vector search over the owner's brain content.
+
+The FTS table is a raw SQLite virtual table, so the ScopedSession cannot add
+owner predicates to it: every statement here binds user_id = current_user()
+explicitly. Vector search reuses sqlite-vec when loadable (exact cosine) and
+falls back to Python cosine, like app.data_access.memory_facts.
+SQLite only; the Postgres RLS deployment does not cover the second brain.
+"""
+from __future__ import annotations
+
+import math
+import re
+import struct
+
+from sqlalchemy import func, select, text
+
+from app.data_access import IdentityRequired, current_user
+from app.data_access.brain import BrainChunk, BrainConcept, BrainItem, BrainItemVector, BrainTopic
+from app.data_access.memory_facts import _has_sqlite_vec
+from app.data_access.session import memory_session
+
+FTS_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS brain_fts USING fts5("
+           "title, body, user_id UNINDEXED, item_id UNINDEXED, tokenize='trigram')")
+
+
+def _owner() -> str:
+    uid = current_user()
+    if uid is None:
+        raise IdentityRequired("Brain search requires a user scope")
+    return uid
+
+
+def _ensure(session) -> None:
+    connection = session.connection()
+    if not connection.info.get("brain_fts_ready"):
+        session.execute(text(FTS_DDL))
+        connection.info["brain_fts_ready"] = True
+
+
+def index_item(item_id: int, title: str, body: str) -> None:
+    """(Re)index one item: title plus summary/points/transcript text."""
+    uid = _owner()
+    with memory_session() as session:
+        _ensure(session)
+        session.execute(text("DELETE FROM brain_fts WHERE user_id = :u AND item_id = :i"),
+                        {"u": uid, "i": item_id})
+        session.execute(text("INSERT INTO brain_fts (title, body, user_id, item_id) VALUES (:t, :b, :u, :i)"),
+                        {"t": title or "", "b": body or "", "u": uid, "i": item_id})
+
+
+def remove_item(item_id: int, *, session=None) -> None:
+    uid = _owner()
+    if session is not None:
+        _ensure(session)
+        session.execute(text("DELETE FROM brain_fts WHERE user_id = :u AND item_id = :i"), {"u": uid, "i": item_id})
+        return
+    with memory_session() as own:
+        remove_item(item_id, session=own)
+
+
+def _fts_query(query: str) -> tuple[str, list[str]]:
+    """Split into phrases: >=3 chars go to MATCH (trigram); shorter ones to LIKE."""
+    terms = [t for t in re.findall(r"[\w㐀-鿿]+", query.lower()) if t]
+    long_terms = [t for t in terms if len(t) >= 3]
+    short_terms = [t for t in terms if len(t) < 3]
+    match = " OR ".join('"' + t.replace('"', '""') + '"' for t in long_terms[:16])
+    return match, short_terms[:8]
+
+
+def search_text(query: str, k: int = 20) -> list[dict]:
+    """Return [{item_id, score, snippet}] best first. Score is a positive relevance."""
+    uid = _owner()
+    match, short = _fts_query(query)
+    if (not match and not short) or k <= 0:
+        return []
+    with memory_session() as session:
+        _ensure(session)
+        if match:
+            rows = session.execute(text(
+                "SELECT item_id, -bm25(brain_fts) AS score, snippet(brain_fts, -1, '[', ']', '…', 24) "
+                "FROM brain_fts WHERE brain_fts MATCH :q AND user_id = :u ORDER BY bm25(brain_fts) LIMIT :k"),
+                {"q": match, "u": uid, "k": k}).all()
+        else:
+            like = " AND ".join(f"(title LIKE :p{i} OR body LIKE :p{i})" for i in range(len(short)))
+            params = {f"p{i}": f"%{t}%" for i, t in enumerate(short)}
+            rows = session.execute(text(
+                f"SELECT item_id, 1.0, substr(body, 1, 80) FROM brain_fts WHERE user_id = :u AND {like} "
+                "ORDER BY rowid DESC LIMIT :k"), {"u": uid, "k": k, **params}).all()
+        return [{"item_id": int(i), "score": float(s), "snippet": snip} for i, s, snip in rows]
+
+
+def _cos_dist(a, b) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    norm = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b)) or 1.0
+    return 1.0 - max(-1.0, min(1.0, dot / norm))
+
+
+def _knn(session, model, blob: bytes, k: int, extra=()):
+    predicates = (model.embedding.is_not(None), *extra)
+    if _has_sqlite_vec(session):
+        distance = func.vec_distance_cosine(model.embedding, blob).label("distance")
+        return session.execute(select(model, distance).where(*predicates)
+                               .order_by(distance, model.id).limit(k)).all()
+    query = struct.unpack("<1024f", blob)
+    rows = session.scalars(select(model).where(*predicates)).all()
+    scored = [(r, _cos_dist(query, struct.unpack("<1024f", r.embedding))) for r in rows]
+    return sorted(scored, key=lambda p: (p[1], p[0].id))[:k]
+
+
+def knn_chunks(blob: bytes, k: int = 20, *, item_id: int | None = None) -> list[dict]:
+    """Nearest chunks: [{chunk_id, item_id, distance}] (scoped by ScopedSession)."""
+    _owner()
+    extra = (BrainChunk.item_id == item_id,) if item_id is not None else ()
+    with memory_session() as session:
+        rows = _knn(session, BrainChunk, blob, k, extra)
+        return [{"chunk_id": r.id, "item_id": r.item_id, "distance": float(d)} for r, d in rows]
+
+
+def knn_items(blob: bytes, k: int = 20, *, exclude_item_id: int | None = None) -> list[dict]:
+    """Nearest items by item vector: [{item_id, distance}]."""
+    _owner()
+    extra = (BrainItemVector.item_id != exclude_item_id,) if exclude_item_id else ()
+    with memory_session() as session:
+        rows = _knn(session, BrainItemVector, blob, k, extra)
+        return [{"item_id": r.item_id, "distance": float(d)} for r, d in rows]
+
+
+def knn_topics(blob: bytes, k: int = 5, *, category_code: str | None = None) -> list[dict]:
+    """Nearest topics by their "name：description" vector: [{topic_id, distance}]."""
+    _owner()
+    extra = (BrainTopic.category_code == category_code,) if category_code else ()
+    with memory_session() as session:
+        rows = _knn(session, BrainTopic, blob, k, extra)
+        return [{"topic_id": r.id, "distance": float(d)} for r, d in rows]
+
+
+def knn_concepts(blob: bytes, k: int = 5) -> list[dict]:
+    """Nearest concepts by name vector: [{concept_id, distance}]."""
+    _owner()
+    with memory_session() as session:
+        rows = _knn(session, BrainConcept, blob, k)
+        return [{"concept_id": r.id, "distance": float(d)} for r, d in rows]
+
+
+def item_distances(blob: bytes, item_ids) -> dict[int, float]:
+    """Cosine distance from blob to each listed item's vector (items without one are left out)."""
+    _owner()
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return {}
+    with memory_session() as session:
+        rows = _knn(session, BrainItemVector, blob, len(ids), (BrainItemVector.item_id.in_(ids),))
+        return {r.item_id: float(d) for r, d in rows}
+
+
+def done_item_count() -> int:
+    _owner()
+    with memory_session() as session:
+        return session.scalar(select(func.count(BrainItem.id)).where(BrainItem.stage == "done")) or 0

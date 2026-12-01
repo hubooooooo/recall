@@ -154,6 +154,9 @@ def _run_chain(
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **({"logprobs": True} if logprobs else {}),
+                        # Only the claude_cli protocol can enforce a schema natively.
+                        **({"json_schema": response_model.model_json_schema()}
+                           if response_model is not None and spec.protocol == "claude_cli" else {}),
                     )
             except limiter.Busy as e:
                 err = providers.ProviderError("busy", str(e))

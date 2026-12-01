@@ -1,0 +1,69 @@
+"""Brain model calls: gateway chain, schema-validated output, daily quota, usage.
+
+Brain tasks (brain_extract / brain_link / brain_answer) route through the base
+gateway (app.gateway.core), so the claude_cli protocol, fallbacks, rate limits
+and the usage ledger all apply. Output is validated against a pydantic model;
+with claude_cli the schema is also enforced natively by --json-schema.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TypeVar
+
+from pydantic import BaseModel, ValidationError
+
+from app.brain import budget
+from app.gateway import core
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class BrainLLMError(RuntimeError):
+    def __init__(self, kind: str, message: str = ""):
+        super().__init__(f"{kind}: {message}" if message else kind)
+        self.kind = kind  # not_configured / quota / failed / schema
+
+    @property
+    def retryable(self) -> bool:
+        return self.kind in ("quota", "failed")
+
+
+@dataclass
+class LLMResult:
+    value: BaseModel
+    model: str
+    tokens: int
+
+
+def configured(task: str) -> bool:
+    from app.gateway.config import get_config
+
+    return any(spec.has_key() for spec in get_config().task_chain(task, "strong"))
+
+
+def run(task: str, system: str, user: str, response_model: type[T], *, lane: str = "realtime",
+        timeout: float | None = None) -> LLMResult:
+    if not configured(task):
+        raise BrainLLMError("not_configured", f"{task} has no model (set RECALL_LLM_CLAUDE_CLI=1)")
+    budget.reserve(lane, task)  # raises BrainLLMError("quota") when today's lane quota is used up
+    res = core.complete(system, user, tier="strong", task=task, kind="json", timeout=timeout,
+                        temperature=0.2, response_model=response_model)
+    tokens = sum(int(a.get("prompt_tokens") or 0) + int(a.get("completion_tokens") or 0) for a in res.attempts)
+    budget.record(lane, task, tokens)
+    if res.mode == "mock" or not res.ok:
+        raise BrainLLMError("failed", res.last_error or "no model answered")
+    try:
+        value = response_model.model_validate_json(_strip_fence(res.content))
+    except ValidationError as exc:
+        issues = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['type']}"
+                           for e in exc.errors(include_input=False, include_url=False))
+        raise BrainLLMError("schema", issues[:300]) from None
+    return LLMResult(value=value, model=res.spec.model if res.spec else "", tokens=tokens)
+
+
+def _strip_fence(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        text = text.rsplit("```", 1)[0]
+    return text.strip()

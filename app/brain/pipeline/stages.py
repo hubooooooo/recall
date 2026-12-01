@@ -1,0 +1,411 @@
+"""Stage handlers: fetch → transcribe → understand → embed → link (design §6.3).
+
+Each handler runs inside the owner's user_scope (see app.brain.worker) and
+returns the next job kind, or None when the item is finished.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime, timedelta, timezone
+
+from app.brain import actions, knowledge, llm
+from app.brain.collectors import browser, ego
+from app.brain.jobs import Deferred, Permanent, handler
+from app.brain.pipeline import chunk, media
+from app.brain.schemas import Insight, LinkResult
+from app.data_access import brain, brain_knowledge, brain_search
+from app.gateway import embeddings  # noqa: F401 - tests patch stages.embeddings
+from app.prompts import load_prompt
+from app.tools.prompt_data import UNTRUSTED_DATA_RULE
+
+log = logging.getLogger("app.brain.stages")
+MAX_UNDERSTAND_CHARS = 60_000
+EXTRACT_PROMPT = ("brain.extract", "v2")
+LINK_PROMPT = ("brain.link", "v2")
+
+
+def _item(job: dict) -> dict:
+    item = brain.get_item(job["item_id"])
+    if item is None:
+        raise Permanent("条目已删除")
+    return item
+
+
+def _media_error(exc: media.MediaError):
+    if exc.permanent or exc.needs_login:
+        return Permanent(str(exc))
+    return exc
+
+
+def _merge_meta(item_id: int, extra: dict) -> None:
+    current = (brain.get_content(item_id) or {}).get("raw_meta") or {}
+    brain.save_content(item_id, raw_meta={**current, **extra})
+
+
+# ------------------------------------------------------------------ fetch
+
+def has_audio(info: dict) -> bool:
+    """Generic extractors (e.g. podcast pages) leave acodec unknown: only an explicit "none" means silent."""
+    formats = info.get("formats") or ([info] if info.get("url") else [])
+    return any(f.get("acodec") != "none" and (f.get("url") or f.get("format_id")) for f in formats)
+
+def _fetch_article(item: dict) -> str:
+    from app.crawl import router as crawl_router
+
+    out = crawl_router.route("web", url=item["canonical_url"])
+    items = out.get("items") or []
+    if out.get("status") != "ok" or not items:
+        raise RuntimeError(f"网页抓取失败：{out.get('status')} {'; '.join(map(str, out.get('errors') or []))[:200]}")
+    page = items[0]
+    text = str(page.get("text") or page.get("content") or page.get("summary") or "").strip()
+    if len(text) < 50:
+        raise Permanent("网页正文太短或无法提取")
+    brain.update_item(item["id"], title=str(page.get("title") or item["title"] or "")[:500],
+                      author=str(page.get("author") or page.get("source") or "")[:256])
+    brain.save_content(item["id"], body_text=text, transcript_source="none")
+    return "understand"
+
+
+def _fetch_youtube_page(item: dict):
+    """YouTube through the owner's ego lite: metadata and the captions the page's player loads
+    (design §13.4). Without captions the description is understood; YouTube's own checks are
+    never run by Recall."""
+    from datetime import datetime, timezone
+
+    try:
+        page = ego.youtube_captions(item["external_id"])
+    except ego.EgoError as exc:
+        raise RuntimeError(f"ego lite：{exc}") from None  # retried with backoff
+    if page.get("status") not in ("", "OK"):
+        raise Permanent(f"YouTube 不让播放这个视频：{page.get('reason') or page.get('status')}")
+    fields = {k: v for k, v in dict(title=(page.get("title") or "")[:500], author=(page.get("author") or "")[:256],
+                                     duration_s=float(page["seconds"]) if page.get("seconds") else None,
+                                     cover_url=page.get("thumb") or "").items() if v}
+    if page.get("published"):
+        try:
+            fields["published_at"] = datetime.fromisoformat(page["published"][:10]).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    if fields:
+        brain.update_item(item["id"], **fields)
+    chosen = page.get("chosen") or {}
+    _merge_meta(item["id"], {"description": (page.get("description") or "")[:5000], "extractor": "ego_youtube",
+                             "caption_track": chosen})
+    segments = media.parse_subtitle(page["body"], "json3") if page.get("body") else []
+    if sum(len(s["text"]) for s in segments) >= 50:
+        source = "platform_auto_subtitle" if chosen.get("kind") == "asr" else "platform_subtitle"
+        brain.save_content(item["id"], transcript=segments, transcript_source=source)
+        if chosen.get("lang"):
+            brain.update_item(item["id"], lang=chosen["lang"].split("-")[0])
+        return "understand"
+    if len((page.get("description") or "").strip()) >= 50:
+        brain.save_content(item["id"], body_text=page["description"], transcript_source="none")
+        return "understand"
+    raise Permanent("这个 YouTube 视频没有字幕，简介也太短，暂时没法理解")
+
+
+@handler("fetch")
+def fetch(job: dict):
+    item = _item(job)
+    if item["platform"] == "web":
+        return _fetch_article(item)
+    if item["platform"] == "youtube" and ego.enabled_for("youtube"):
+        return _fetch_youtube_page(item)
+    if item["platform"] == "douyin" and ego.enabled_for("douyin"):
+        synced = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
+        if synced.get("prefetched_text"):  # an image post: its text is what there is
+            brain.save_content(item["id"], body_text=synced["prefetched_text"], transcript_source="none")
+            return "understand"
+        return "transcribe"  # the video page gives metadata and audio together (ego lite)
+    synced = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
+    if synced.get("prefetched_text"):  # a text post read by a collector (e.g. X): nothing to download
+        brain.save_content(item["id"], body_text=synced["prefetched_text"], transcript_source="none")
+        return "understand"
+    try:
+        with browser.cookies_file(item["platform"]) as cookies:
+            info = media.probe(item["canonical_url"], cookies=cookies)
+            meta = media.metadata(info)
+            fields = {k: meta[k] for k in ("title", "author", "duration_s", "published_at", "cover_url") if meta[k]}
+            if meta["lang"]:
+                fields["lang"] = meta["lang"]
+            brain.update_item(item["id"], **fields)
+            _merge_meta(item["id"], {"description": meta["description"], "extractor": info.get("extractor_key"),
+                                     "webpage_url": info.get("webpage_url")})
+            picked = media.pick_subtitle(info)
+            if picked:
+                lang, fmt, source = picked
+                try:
+                    segments = media.download_subtitle(fmt, cookies=cookies)
+                except Exception as exc:  # noqa: BLE001 - fall back to transcription
+                    log.info("subtitle download failed for item %s: %s", item["id"], type(exc).__name__)
+                    segments = []
+                if sum(len(s["text"]) for s in segments) >= 50:
+                    brain.save_content(item["id"], transcript=segments, transcript_source=source)
+                    brain.update_item(item["id"], lang=lang.split("-")[0])
+                    return "understand"
+    except media.MediaError as exc:
+        raise _media_error(exc) from None
+    if not has_audio(info):
+        if len(meta["description"]) >= 50:  # e.g. a text post: understand its text directly
+            brain.save_content(item["id"], body_text=meta["description"], transcript_source="none")
+            return "understand"
+        raise Permanent("这条内容没有音频，也没有可用的文字")
+    return "transcribe"
+
+
+# ------------------------------------------------------------------ transcribe
+
+# Platforms whose audio comes through the collection browser's own player requests
+# (Bilibili's CDN refuses tool downloads even with the owner's login, 2026-11-29).
+PAGE_AUDIO = {"bilibili"}
+
+
+def _page_audio(item: dict):
+    from app.brain.collectors import page_media
+
+    try:
+        return page_media.bilibili_audio(item["canonical_url"])
+    except page_media.PageMediaError as exc:
+        raise (Permanent(str(exc)) if exc.needs_login else media.MediaError(str(exc))) from None
+
+def _douyin_audio(item: dict):
+    """Audio of a Douyin video through the owner's ego lite (design §13.5); None if none."""
+    import uuid
+
+    from app.brain import config
+
+    dest = config.tmp_dir() / f"douyin_{uuid.uuid4().hex}.mp4"
+    try:
+        got = ego.douyin_audio(item["external_id"], str(dest))
+    except ego.EgoError as exc:
+        dest.unlink(missing_ok=True)
+        raise RuntimeError(f"ego lite：{exc}") from None  # retried with backoff
+    if not got.get("found"):
+        dest.unlink(missing_ok=True)
+        raise Permanent("抖音视频页没有给出这条内容（可能已删除或设为私密）")
+    fields = {}
+    if got.get("desc") and not item.get("title"):
+        fields["title"] = got["desc"].split("\n")[0][:80]
+    if got.get("duration") and not item.get("duration_s"):
+        fields["duration_s"] = float(got["duration"]) / 1000
+    if fields:
+        brain.update_item(item["id"], **fields)
+    known = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
+    if len(got.get("desc") or "") > len(known):  # keep the fuller text
+        _merge_meta(item["id"], {"description": got["desc"][:5000]})
+    if not got.get("saved") or not dest.exists():
+        dest.unlink(missing_ok=True)
+        return None
+    return media.to_wav(dest)
+
+
+def _understand_text_instead(item: dict, why: str):
+    text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
+    if len(text.strip()) >= 20:
+        brain.save_content(item["id"], body_text=text, transcript_source="none")
+        return "understand"
+    raise Permanent(f"{why}，文字也太短")
+
+
+@handler("transcribe")
+def transcribe(job: dict):
+    item = _item(job)
+    wav = None
+    try:
+        if item["platform"] == "douyin" and ego.enabled_for("douyin"):
+            wav = _douyin_audio(item)
+            if wav is None:
+                return _understand_text_instead(item, "抖音没有给出这个视频的音频")
+        elif item["platform"] in PAGE_AUDIO:
+            wav = media.to_wav(_page_audio(item))
+        else:
+            with browser.cookies_file(item["platform"]) as cookies:
+                wav = media.download_audio_wav(item["canonical_url"], cookies=cookies)
+        segments, lang = media.transcribe_wav(wav)
+    except media.MediaError as exc:
+        if exc.no_audio:  # a silent video: understand the post text or description instead
+            text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
+            if len(text.strip()) >= 20:
+                brain.save_content(item["id"], body_text=text, transcript_source="none")
+                return "understand"
+            raise Permanent("这段视频没有声音，也没有可用的文字") from None
+        raise _media_error(exc) from None
+    finally:
+        if wav is not None:
+            wav.unlink(missing_ok=True)
+    if not segments:
+        raise Permanent("转写结果为空（可能是纯音乐或没有人声）")
+    brain.save_content(item["id"], transcript=segments, transcript_source="asr")
+    fields = {"lang": lang} if lang else {}
+    if not (brain.get_item(item["id"]) or {}).get("duration_s"):  # re-read: the audio step may have set it
+        fields["duration_s"] = segments[-1]["end"]
+    if fields:
+        brain.update_item(item["id"], **fields)
+    return "understand"
+
+
+# ------------------------------------------------------------------ understand
+
+def source_text(item_id: int) -> str:
+    content = brain.get_content(item_id) or {}
+    transcript = content.get("transcript") or []
+    if transcript:
+        sep = "" if chunk._target("".join(s["text"] for s in transcript[:50])) == 400 else " "
+        return sep.join(s["text"] for s in transcript)
+    return content.get("body_text") or ((content.get("raw_meta") or {}).get("description") or "")
+
+
+@handler("understand")
+def understand(job: dict):
+    item = _item(job)
+    text = source_text(item["id"])
+    if len(text.strip()) < 20:
+        raise Permanent("没有可理解的内容")
+    truncated = len(text) > MAX_UNDERSTAND_CHARS
+    meta = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
+    categories = brain.list_categories()
+    names = {c["code"]: c["name"] for c in categories}
+    by_category: dict[str, list[str]] = {}
+    for t in brain.list_topics(limit=120):
+        by_category.setdefault(t["category_code"], []).append(t["name"])
+    existing = "；".join(f"{names.get(code, code)}：{'、'.join(ts)}" for code, ts in by_category.items())
+    system = load_prompt(*EXTRACT_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE,
+                         categories="、".join(f"{c['code']}（{c['name']}）" for c in categories),
+                         existing_topics=existing or "（暂无）")
+    user = ("<source>\n"
+            f"平台：{item['platform']}\n标题：{item['title']}\n作者：{item['author']}\n"
+            + (f"用户备注：{meta['note']}\n" if meta.get("note") else "")
+            + (f"简介：{meta['description'][:1000]}\n" if meta.get("description") else "")
+            + f"内容{'（过长，只给出前一部分）' if truncated else ''}：\n{text[:MAX_UNDERSTAND_CHARS]}\n</source>")
+    result = llm.run("brain_extract", system, user, Insight, lane=job["lane"])
+    insight: Insight = result.value
+    data = insight.model_dump()
+    data["topics"] = [t["name"] for t in data["topics"]]
+    data["concepts"] = [c["name"] for c in data["concepts"]]
+    if insight.timeliness == "time_sensitive":
+        data["review_after"] = datetime.now(timezone.utc) + timedelta(days=insight.review_after_days or 180)
+    brain.save_insight(item["id"], data, model=result.model, prompt_version="/".join(EXTRACT_PROMPT))
+    actions.sync_item(item, insight.actions)
+    knowledge.organise(item["id"], insight.category, [t.model_dump() for t in insight.topics],
+                       [c.model_dump() for c in insight.concepts])
+    brain.update_item(item["id"], category_code=insight.category, **({"lang": insight.lang} if insight.lang else {}))
+    return "embed"
+
+
+# ------------------------------------------------------------------ embed
+
+_embed = knowledge.embed
+
+
+@handler("embed")
+def embed(job: dict):
+    item = _item(job)
+    content = brain.get_content(item["id"]) or {}
+    insight = brain.get_insight(item["id"]) or {}
+    transcript = content.get("transcript") or []
+    pieces = chunk.from_segments(transcript) if transcript else chunk.from_text(source_text(item["id"]))
+    for piece in pieces:
+        piece["embedding"] = _embed(f"{item['title']}\n{piece['text']}")
+    summary = "\n".join([item["title"], insight.get("summary_zh", ""), *insight.get("points", [])])
+    brain.replace_chunks(item["id"], pieces)
+    brain.set_item_vector(item["id"], _embed(summary))
+    body = "\n".join([insight.get("summary_zh", ""), *insight.get("points", []), *insight.get("concepts", []),
+                      source_text(item["id"])])
+    brain_search.index_item(item["id"], item["title"], body)
+    return "link"
+
+
+# ------------------------------------------------------------------ link
+
+def link_threshold() -> float:
+    """Max cosine distance for a link candidate (bge-m3: related ≈ 0.3–0.4, unrelated ≈ 0.6)."""
+    return float(os.getenv("RECALL_LINK_MAX_DISTANCE") or 0.5)
+
+
+MAX_CANDIDATES = 10
+PLATFORM_NAMES = {"youtube": "YouTube", "bilibili": "B 站", "douyin": "抖音", "xiaoyuzhou": "小宇宙", "x": "X",
+                  "web": "网页"}
+
+
+def _when(item: dict):
+    return item.get("published_at") or item.get("collected_at")
+
+
+def rank_candidates(item: dict, others: dict[int, dict], distances: dict[int, float],
+                    shared: dict[int, int]) -> list[int]:
+    """Design §7.2: similarity, plus a bonus for another platform and for a long time gap."""
+    mine = _when(item)
+
+    def score(oid: int) -> float:
+        other = others[oid]
+        value = 1.0 - distances.get(oid, 0.6) + 0.02 * shared.get(oid, 0)
+        if other.get("platform") != item.get("platform"):
+            value += 0.1
+        theirs = _when(other)
+        if mine and theirs:
+            value += min(0.1, abs((mine - theirs).days) / 730 * 0.1)
+        return value
+    return sorted(others, key=lambda oid: (-score(oid), -oid))[:MAX_CANDIDATES]
+
+
+def _is_older(a: dict, b: dict) -> bool:
+    wa, wb = _when(a), _when(b)
+    return bool(wa and wb and wa < wb)
+
+
+@handler("link")
+def link(job: dict):
+    item = _item(job)
+    vector = brain.get_item_vector(item["id"])
+    if vector is None:
+        return "embed"
+    near = [n for n in brain_search.knn_items(vector, k=20, exclude_item_id=item["id"])
+            if n["distance"] <= link_threshold()]
+    shared = dict(brain_knowledge.items_sharing_concepts(item["id"], k=10))
+    distances = {n["item_id"]: n["distance"] for n in near}
+    missing = [i for i in shared if i not in distances]
+    distances.update(brain_search.item_distances(vector, missing) if missing else {})
+    ids = list(dict.fromkeys([*distances, *shared]))
+    insights = brain.get_insights(ids)
+    others = {i: o for i, o in brain.get_items(ids).items() if i in insights and o.get("stage") == "done"}
+    candidates = [others[i] for i in rank_candidates(item, others, distances, shared)]
+    if not candidates:
+        brain.save_links(item["id"], [])
+        brain.set_recall_note(item["id"], "")
+        return None
+    mine = brain.get_insight(item["id"]) or {}
+    related = brain_knowledge.related_item_count(item["id"])
+    lines = ["<stats>", f"库里和新内容同主题或同概念的旧内容：{related} 条", "</stats>", "<source>", "【新内容】",
+             f"标题：{item['title']}", f"摘要：{mine.get('summary_zh', '')}",
+             "观点：" + "；".join(mine.get("points", [])), "", "【旧内容】"]
+    for i, other in enumerate(candidates, 1):
+        o = insights[other["id"]]
+        when = other.get("collected_at")
+        lines += [f"{i}. 标题：{other['title']}（{PLATFORM_NAMES.get(other['platform'], other['platform'])}，"
+                  f"收藏于 {when:%Y-%m-%d}）" if when else f"{i}. 标题：{other['title']}",
+                  f"   摘要：{o.get('summary_zh', '')}", "   观点：" + "；".join(o.get("points", [])[:4])]
+    lines.append("</source>")
+    system = load_prompt(*LINK_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE)
+    result = llm.run("brain_link", system, "\n".join(lines), LinkResult, lane=job["lane"])
+    judged: LinkResult = result.value
+    links = [{"dst_item_id": candidates[j.candidate - 1]["id"], "relation": j.relation, "strength": j.strength,
+              "rationale_zh": j.rationale_zh}
+             for j in judged.links if 1 <= j.candidate <= len(candidates) and j.strength >= 0.4]
+    brain.save_links(item["id"], links)
+    brain.set_recall_note(item["id"], judged.recall_note_zh)
+    _flag_superseded(item, links, insights, others)
+    return None
+
+
+def _flag_superseded(item: dict, links: list[dict], insights: dict[int, dict], others: dict[int, dict]) -> None:
+    """Design §7.4 trigger one: a newer item updates or contradicts an older, time-sensitive one."""
+    for link in links:
+        if link["relation"] not in ("updates", "contradicts"):
+            continue
+        other = others.get(link["dst_item_id"])
+        if other and (insights.get(other["id"]) or {}).get("timeliness") == "time_sensitive" and _is_older(other, item):
+            brain_knowledge.mark_outdated(other["id"], link["rationale_zh"], superseded_by=item["id"])
+
+
+__all__ = ["fetch", "transcribe", "understand", "embed", "link", "Deferred"]

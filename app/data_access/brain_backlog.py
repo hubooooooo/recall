@@ -1,0 +1,102 @@
+"""Old favourites: coarse items, the daily deep-reading pick, and recent questions
+(requirements §4.5, design §13.5). Acts for current_user(); call inside user_scope(owner).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+from sqlalchemy import func, select
+
+from app.data_access.brain import BrainItem, BrainItemVector, BrainJob, BrainQuestion, _now, _owner
+from app.data_access.brain_search import _knn
+from app.data_access.session import memory_session, write_session
+
+RECENT_DAYS = 90       # tier 1: saved in the last 90 days
+QUESTION_DAYS = 30     # tier 2: close to a question asked in the last 30 days
+QUESTION_DISTANCE = 0.45
+IN_PROGRESS = ("queued", "fetching", "transcribing", "understanding", "embedding", "linking")
+
+
+def record_question(text: str, blob: bytes | None) -> None:
+    uid = _owner()
+    with write_session() as session:
+        session.add(BrainQuestion(user_id=uid, text=(text or "")[:1000], embedding=blob))
+
+
+def recent_question_vectors(*, days: int = QUESTION_DAYS, limit: int = 30, now: datetime | None = None) -> list[bytes]:
+    _owner()
+    since = (now or _now()) - timedelta(days=days)
+    with memory_session() as session:
+        rows = session.scalars(select(BrainQuestion.embedding).where(
+            BrainQuestion.created_at >= since, BrainQuestion.embedding.is_not(None))
+            .order_by(BrainQuestion.id.desc()).limit(limit)).all()
+        return [r for r in rows if r]
+
+
+def _waiting():
+    """Coarse items not yet picked for deep reading."""
+    return (BrainItem.depth == "coarse") & (BrainItem.stage == "coarse")
+
+
+def pick_for_deep_reading(limit: int, *, now: datetime | None = None) -> list[int]:
+    """Today's deep reads, in the requirement's order: recent saves → related to recent
+    questions → the rest, newest first."""
+    _owner()
+    if limit <= 0:
+        return []
+    now = now or _now()
+    questions = recent_question_vectors(now=now)
+    picked: list[int] = []
+    with memory_session() as session:
+        recent = session.scalars(select(BrainItem.id).where(_waiting(), BrainItem.collected_at >= now - timedelta(days=RECENT_DAYS))
+                                 .order_by(BrainItem.collected_at.desc(), BrainItem.id.desc()).limit(limit)).all()
+        picked += list(recent)
+        if len(picked) < limit:
+            waiting = select(BrainItem.id).where(_waiting())
+            scores: dict[int, float] = {}
+            for blob in questions:
+                for row, distance in _knn(session, BrainItemVector, blob, 40, (BrainItemVector.item_id.in_(waiting),)):
+                    if distance <= QUESTION_DISTANCE and row.item_id not in picked:
+                        scores[row.item_id] = min(scores.get(row.item_id, 1.0), float(distance))
+            picked += [i for i, _ in sorted(scores.items(), key=lambda p: (p[1], -p[0]))][: limit - len(picked)]
+        if len(picked) < limit:
+            rest = session.scalars(select(BrainItem.id).where(_waiting(), BrainItem.id.not_in(picked or [0]))
+                                   .order_by(BrainItem.collected_at.desc(), BrainItem.id.desc())
+                                   .limit(limit - len(picked))).all()
+            picked += list(rest)
+    return picked[:limit]
+
+
+def deep_reads_in_progress() -> int:
+    """Coarse items already picked for deep reading and not finished yet."""
+    _owner()
+    with memory_session() as session:
+        return session.scalar(select(func.count(BrainItem.id)).where(
+            BrainItem.depth == "coarse", BrainItem.stage.in_(IN_PROGRESS))) or 0
+
+
+def depth_counts() -> dict[str, dict[str, int]]:
+    """Per platform: deep items done, coarse items waiting, coarse items being read."""
+    _owner()
+    out: dict[str, dict[str, int]] = {}
+    with memory_session() as session:
+        rows = session.execute(select(BrainItem.platform, BrainItem.depth, BrainItem.stage, func.count(BrainItem.id))
+                               .group_by(BrainItem.platform, BrainItem.depth, BrainItem.stage)).all()
+    for platform, depth, stage, count in rows:
+        bucket = out.setdefault(platform, {"deep": 0, "coarse": 0, "reading": 0, "failed": 0})
+        if stage == "failed":
+            bucket["failed"] += count
+        elif depth == "coarse":
+            bucket["reading" if stage in IN_PROGRESS else "coarse"] += count
+        elif stage == "done":
+            bucket["deep"] += count
+    return out
+
+
+def deep_reads_started_since(since: datetime) -> int:
+    """Daily deep reads already started (backlog-lane fetch jobs of coarse items)."""
+    _owner()
+    with memory_session() as session:
+        return session.scalar(select(func.count(BrainJob.id)).join(BrainItem, BrainItem.id == BrainJob.item_id).where(
+            BrainJob.kind == "fetch", BrainJob.lane == "backlog", BrainJob.created_at >= since,
+            BrainItem.depth == "coarse")) or 0

@@ -1,0 +1,107 @@
+"""Topic and concept resolution with local vectors (design §7.1, §13.3-3).
+
+A topic name proposed by the model joins an existing topic when the name is the
+same, or when its "name：description" vector is close to a topic in the same
+category; otherwise it becomes a new topic. Concepts are matched by normalised
+name or alias first, then by vector, so 「检索增强生成」 and 「RAG」 end up as one
+concept. Embeddings come from the local bge-m3 (no model quota is used).
+"""
+from __future__ import annotations
+
+import logging
+from typing import Iterable
+
+from app.brain import config
+from app.brain.jobs import Permanent, handler
+from app.data_access import brain, brain_knowledge as knowledge, brain_search
+from app.gateway import embeddings, providers
+
+log = logging.getLogger("app.brain.knowledge")
+BACKFILL_BATCH = 50
+
+
+def embed(text: str) -> bytes:
+    try:
+        return embeddings.vector_blob(embeddings.embed_for_task(text[:4000], "brain_embed").vector)
+    except providers.ProviderError as exc:
+        if exc.kind == "no_key":
+            raise Permanent("向量模型没有配置：设置 RECALL_EMBED_OLLAMA=1 并启动 Ollama") from None
+        raise
+
+
+def topic_text(name: str, description: str = "") -> str:
+    return f"{name}：{description}" if description else name
+
+
+def resolve_topics(category_code: str, topics: Iterable[dict]) -> list[int]:
+    """[{name, description}] → topic ids, reusing exact or near-synonym topics."""
+    ids: list[int] = []
+    for t in list(topics)[:3]:
+        name = (t.get("name") or "").strip()[:128]
+        if not name:
+            continue
+        description = (t.get("description") or "").strip()
+        found = knowledge.find_topic(name)
+        if found is None:
+            blob = embed(topic_text(name, description))
+            near = brain_search.knn_topics(blob, k=1, category_code=category_code)
+            if near and near[0]["distance"] <= config.topic_merge_distance():
+                found = knowledge.get_topic(near[0]["topic_id"])
+                log.info("topic %r joins %r (distance %.3f)", name, found and found["name"], near[0]["distance"])
+            if found is None:
+                found = knowledge.create_topic(name, category_code, description=description, embedding=blob)
+        if found["id"] not in ids:
+            ids.append(found["id"])
+    return ids
+
+
+def resolve_concepts(concepts: Iterable[dict]) -> list[int]:
+    """[{name, aliases}] → concept ids: same name or alias, then a close vector, else new."""
+    ids: list[int] = []
+    for c in list(concepts)[:8]:
+        name = (c.get("name") or "").strip()
+        aliases = [a for a in (c.get("aliases") or []) if a and a.strip()]
+        if not knowledge.normalise_concept(name):
+            continue
+        found = knowledge.find_concept(name) or next(
+            (hit for hit in (knowledge.find_concept(a) for a in aliases) if hit), None)
+        if found is not None:
+            knowledge.add_concept_aliases(found["id"], [name, *aliases])
+        else:
+            blob = embed(name)
+            near = brain_search.knn_concepts(blob, k=1)
+            if near and near[0]["distance"] <= config.concept_merge_distance():
+                found = {"id": near[0]["concept_id"]}
+                knowledge.add_concept_aliases(found["id"], [name, *aliases])
+            else:
+                found = knowledge.create_concept(name, aliases=aliases, embedding=blob)
+        if found["id"] not in ids:
+            ids.append(found["id"])
+    return ids
+
+
+def organise(item_id: int, category_code: str, topics: Iterable[dict], concepts: Iterable[dict]) -> None:
+    """Attach an item to its resolved topics and concepts."""
+    knowledge.set_item_topics(item_id, resolve_topics(category_code, topics))
+    knowledge.set_item_concepts(item_id, resolve_concepts(concepts))
+
+
+def backfill_needed() -> bool:
+    return bool(knowledge.topics_without_embedding(limit=1) or knowledge.items_without_concepts(limit=1))
+
+
+@handler("backfill")
+def backfill(job: dict):
+    """Give phase-1 data what phase 2 expects: topic vectors and concept links. No model calls."""
+    for topic in knowledge.topics_without_embedding(limit=BACKFILL_BATCH):
+        knowledge.set_topic_embedding(topic["id"], embed(topic_text(topic["name"], topic.get("description") or "")))
+    topics_full = len(knowledge.topics_without_embedding(limit=BACKFILL_BATCH)) >= BACKFILL_BATCH
+    items = knowledge.items_without_concepts(limit=BACKFILL_BATCH)
+    insights = brain.get_insights(items)
+    for item_id in items:
+        names = (insights.get(item_id) or {}).get("concepts") or []
+        concepts = [{"name": n} if isinstance(n, str) else n for n in names]
+        knowledge.set_item_concepts(item_id, resolve_concepts(concepts))
+    if topics_full or len(items) >= BACKFILL_BATCH:  # more left; items whose names all normalise away stay put
+        brain.enqueue_job("backfill", lane="backlog", payload={"round": int(job.get("id") or 0)})
+    return None

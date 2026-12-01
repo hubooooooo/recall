@@ -47,11 +47,16 @@ def embed_for_migration(text: str) -> Embedding:
     return _embed_text(text)
 
 
-def _embed_text(text: str, *, timeout: float | None = None) -> Embedding:
-    spec = get_config().embedding_model("memory_embed")
+def embed_for_task(text: str, task: str, *, timeout: float | None = None) -> Embedding:
+    """Embedding for a named task (e.g. brain_embed), independent of the memory flag."""
+    return _embed_text(text, timeout=timeout, task=task)
+
+
+def _embed_text(text: str, *, timeout: float | None = None, task: str = "memory_embed") -> Embedding:
+    spec = get_config().embedding_model(task)
     api_key = spec.api_key()
     if not api_key:
-        raise providers.ProviderError("no_key", "memory_embed is not configured")
+        raise providers.ProviderError("no_key", f"{task} is not configured")
     data = providers._post(
         spec, spec.base_url.rstrip("/") + "/embeddings",
         {"Authorization": f"Bearer {api_key}"},
