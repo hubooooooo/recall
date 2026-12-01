@@ -329,3 +329,60 @@ def test_a_busy_model_is_retried_before_the_digest_falls_back(owner, monkeypatch
     assert sent == [] and wake.list_digests() == []
     digest.digest_job({"payload": {"kind": "daily", "period": "p"}, "attempts": 6, "max_attempts": 6})
     assert sent[0]["kind"] == "daily_digest" and wake.list_digests()[0]["title"] == "今天发现 1 条新关联"
+
+
+# ---------------------------------------------------------------- nightly backup
+
+def test_backup_copies_checks_and_prunes_only_nightly_copies(tmp_path):
+    import os
+    import sqlite3
+
+    from app.data_access import brain_backup
+
+    source = tmp_path / "profiles.db"
+    with sqlite3.connect(source) as raw:
+        raw.execute("PRAGMA journal_mode=WAL")
+        raw.execute("CREATE TABLE t (x)")
+        raw.execute("INSERT INTO t VALUES ('还在 WAL 里的数据')")
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    manual = dest / "profiles-before-phase4-20261130065607.db"
+    old = dest / "profiles-nightly-20261101-020000.db"
+    for f in (manual, old):
+        f.write_bytes(b"x")
+        os.utime(f, (0, 0))  # far in the past
+    (dest / "profiles-nightly-20261129-020000.db.part").write_bytes(b"crashed")
+    result = brain_backup.backup(dest, keep_days=14, now=datetime(2026, 11, 30, 2, 0), source=source)
+    copy = dest / "profiles-nightly-20261130-020000.db"
+    assert result["path"] == str(copy) and result["pruned"] == [old.name]
+    with sqlite3.connect(copy) as raw:
+        assert raw.execute("SELECT x FROM t").fetchall() == [("还在 WAL 里的数据",)]
+    assert manual.exists() and not old.exists() and not list(dest.glob("*.part"))
+    assert oct(copy.stat().st_mode & 0o777) == "0o600"
+
+
+def test_backup_job_pushes_only_when_the_last_attempt_fails(owner, monkeypatch):
+    from app.brain import backup
+    from app.data_access import brain_backup
+
+    calls, answers, sent = owner
+
+    def broken(*a, **k):
+        raise brain_backup.BackupError("磁盘满了")
+    monkeypatch.setattr(brain_backup, "backup", broken)
+    with pytest.raises(brain_backup.BackupError):
+        backup.backup_job({"attempts": 1, "max_attempts": 3})
+    assert sent == []
+    with pytest.raises(brain_backup.BackupError):
+        backup.backup_job({"attempts": 3, "max_attempts": 3})
+    assert sent[0]["kind"] == "backup_failed" and "磁盘满了" in sent[0]["body"]
+
+
+def test_backup_runs_on_the_first_check_then_nightly(owner):
+    [task] = [t for t in scheduler.TASKS if t.key == "backup"]
+    local = datetime(2026, 12, 2, 22, 0).astimezone()
+    assert scheduler.tick(local, (task,)) == ["backup"]  # right after deploy: a first copy now
+    assert scheduler.tick(local + timedelta(hours=3), (task,)) == []  # 01:00: not yet
+    assert scheduler.tick(local + timedelta(hours=5), (task,)) == ["backup"]  # 03:00: 02:00 passed
+    assert scheduler.tick(local + timedelta(hours=6), (task,)) == []
+    assert brain.job_counts()["backup"] == {"queued": 1}

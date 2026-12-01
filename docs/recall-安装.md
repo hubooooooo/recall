@@ -33,6 +33,7 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 | `RECALL_LLM_CLAUDE_CLI=1` | AI 理解、串联、问答走本机 Claude Code（订阅额度） |
 | `RECALL_EMBED_OLLAMA=1` | 向量走本机 Ollama 的 bge-m3 |
 | `RECALL_QUOTA_REALTIME` / `RECALL_QUOTA_BACKLOG` | 每天模型调用上限：新分享 300、旧收藏 200（默认） |
+| `RECALL_BACKUP_KEEP_DAYS` | 每晚 2 点的数据库备份保留天数，默认 14；备份在 `~/RecallData/backups/profiles-nightly-*.db` |
 | `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |
 | `RECALL_LINK_MAX_DISTANCE` | 关联召回的最大余弦距离，默认 0.5，越小越严格 |
 | `RECALL_DATA_ROOT` | 大文件目录，默认 `~/RecallData` |
@@ -52,6 +53,23 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 | Claude 登录快过期 | 在终端运行 `claude` 重新登录（自检会提前 7 天提醒） |
 | 更新代码后 | `git pull && python scripts/recall_launchd.py install` |
 | 停止并移除服务 | `python scripts/recall_launchd.py uninstall`（数据保留） |
+
+### 备份与恢复
+
+后台每晚 2 点把数据库在线备份到 `~/RecallData/backups/profiles-nightly-日期-时间.db`，保留 14 天；部署后第一次检查时会先备份一次。备份失败会推送通知。整个 `~/RecallData` 再交给 Time Machine。
+
+从备份恢复：
+
+```bash
+python scripts/recall_launchd.py uninstall
+cd ~/RecallData/data
+mv profiles.db profiles.db.broken
+rm -f profiles.db-wal profiles.db-shm
+cp ~/RecallData/backups/profiles-nightly-20261201-020000.db profiles.db
+cd ~/code/recall && python scripts/recall_launchd.py install
+```
+
+把文件名换成要恢复的那一份。
 
 ## 保持常开
 

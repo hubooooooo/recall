@@ -21,9 +21,9 @@ log = logging.getLogger("app.brain.jobs")
 PIPELINE = ("fetch", "transcribe", "understand", "embed", "link")
 # Jobs outside the per-item pipeline: topic pages, outdated reviews, phase-2 backfill,
 # source sync and failure diagnosis (phase 3), old-favourite import and coarse indexing (phase 4),
-# digests, action reminders, topic clean-up and drafts (phase 5).
+# digests, action reminders, topic clean-up and drafts (phase 5), and the nightly backup.
 MAINTENANCE = ("topic_page", "review", "backfill", "sync", "diagnose", "import", "coarse",
-               "digest", "remind", "organize", "output")
+               "digest", "remind", "organize", "output", "backup")
 ALL_KINDS = PIPELINE + MAINTENANCE
 RUNNING_STAGE = {"fetch": "fetching", "transcribe": "transcribing", "understand": "understanding",
                  "embed": "embedding", "link": "linking", "coarse": "embedding"}
@@ -55,7 +55,8 @@ def handlers() -> dict[str, Handler]:
     # Importing the modules registers their handlers. Always import all of them: one
     # module may already be loaded (e.g. knowledge, for the start-up backfill) while
     # the others are not.
-    from app.brain import actions, backlog, diagnose, digest, knowledge, organize, outputs, sync, topics  # noqa: F401
+    from app.brain import (actions, backlog, backup, diagnose, digest, knowledge, organize, outputs,  # noqa: F401
+                           sync, topics)
     from app.brain.pipeline import stages  # noqa: F401
     return {**_REGISTRY, **_HANDLERS}
 

@@ -82,6 +82,11 @@ def queue_digest(kind: str) -> int:
     return 1
 
 
+def queue_backup() -> int:
+    brain.enqueue_job("backup", lane="realtime", payload={}, max_attempts=3)
+    return 1
+
+
 def queue_action_reminders() -> int:
     brain.enqueue_job("remind", lane="realtime", payload={})
     return 1
@@ -97,6 +102,7 @@ def _push(name: str, key: str):
 TASKS = (
     Task("topic_pages", hour=3, run=queue_topic_pages),             # every night at 03:00
     Task("outdated_review", hour=4, weekday=6, run=queue_reviews),  # Sundays at 04:00
+    Task("backup", hour=2, run=queue_backup),  # every night at 02:00 (design §12.2); runs once right after deploy
     # Phase 5 pushes: time and switch come from the settings page.
     Task("daily_digest", hour=_push("daily", "hour"), run=lambda: queue_digest("daily"),
          enabled=_push("daily", "enabled"), catch_up_first=False),
