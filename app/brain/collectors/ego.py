@@ -6,9 +6,17 @@ login stays where the owner already has it: ego lite. Recall drives ego lite thr
 its own CLI (`ego-browser nodejs`), in a task space it opens and closes per run:
 
 * liked videos are read from the owner's "Liked videos" page (the page's own data);
-* for a download that needs the login, the YouTube cookies are read from ego lite
-  right before yt-dlp runs and handed over in a 0600 temp file deleted right after
-  (YouTube rotates its cookies, so a stored copy would stop working anyway).
+* scripts never read cookies: ego lite refuses it (since 0.6.4, 2026-12-01). Whether a
+  platform is signed in is read from its own pages (sent to a login page or not, the
+  list answering or not), and a download that needs a login uses the collection
+  browser's login instead (scripts/recall_login.py).
+
+The network log keeps up to 20 MB per response (a Douyin list answer is about 1 MB; with
+the default buffers the browser sometimes dropped it before the script read it).
+
+Pages are opened with waitUntil "domcontentloaded": every script reads what the page
+loads afterwards, and since 0.6.4 goto() otherwise waits for the full load event, which
+pages such as Douyin's never reach in time.
 
 Read-only, like every collector: nothing is clicked, typed or posted.
 X works the same way: the owner's own profile page, scrolled slowly, with the
@@ -55,6 +63,9 @@ def enabled_for(platform: str) -> bool:
     return platform in platforms and binary() is not None
 
 
+NETWORK_BUFFERS = '{ maxTotalBufferSize: 200000000, maxResourceBufferSize: 20000000 }'
+
+
 def run(script: str, *, timeout: float = 120.0) -> Any:
     """Run an ego-browser Node.js script that calls save(value); returns that value.
 
@@ -64,6 +75,7 @@ def run(script: str, *, timeout: float = 120.0) -> Any:
     exe = binary()
     if not exe:
         raise EgoError("没有找到 ego-browser 命令")
+    script = script.replace("__NETWORK_BUFFERS__", NETWORK_BUFFERS)
     from app.brain import config
     from app.brain.collectors.browser import _profile_lock
 
@@ -128,7 +140,7 @@ _LIKES = _YT_ITEM + """
 const task = await taskSpace("Recall 同步 YouTube 点赞 " + Date.now());
 try {
   const page = task.page("p1");
-  await page.goto("https://www.youtube.com/playlist?list=LL", { timeout: 45000 });
+  await page.goto("https://www.youtube.com/playlist?list=LL", { timeout: 45000, waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.ytInitialData, undefined, { timeout: 20000 });
   const first = await page.evaluate(() => {
     const signedIn = !!(window.ytcfg && ytcfg.get && ytcfg.get("LOGGED_IN"));
@@ -154,8 +166,8 @@ _LIKES_ALL = _YT_ITEM + """
 const task = await taskSpace("Recall 导入 YouTube 点赞 " + Date.now());
 try {
   const page = task.page("p1");
-  await page.cdp("Network.enable", {});
-  await page.goto("https://www.youtube.com/playlist?list=LL", { timeout: 45000 });
+  await page.cdp("Network.enable", __NETWORK_BUFFERS__);
+  await page.goto("https://www.youtube.com/playlist?list=LL", { timeout: 45000, waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.ytInitialData, undefined, { timeout: 20000 });
   const first = await page.evaluate(() => {
     const d = window.ytInitialData || {};
@@ -200,27 +212,24 @@ try {
 }
 """
 
-_COOKIES = """
-const task = await taskSpace("Recall 读取登录状态 " + Date.now());
-try {
-  const page = task.page("p1");
-  await page.goto(__HOME__, { timeout: 30000 });
-  const got = await page.cdp("Network.getCookies", { urls: __URLS__ });
-  await save(got.cookies || []);
-} finally {
-  await task.finish({ keep: [] });
-}
-"""
-
 _X_TIMELINE = """
 const task = await taskSpace("Recall 同步 X 发帖 " + Date.now());
 try {
   const page = task.page("p1");
-  await page.cdp("Network.enable", {});
-  const { cookies } = await page.cdp("Network.getCookies", { urls: ["https://x.com"] });
-  const signedIn = cookies.some((c) => c.name === "auth_token");
-  const uid = (decodeURIComponent((cookies.find((c) => c.name === "twid") || {}).value || "").match(/u=(\\d+)/) || [])[1];
-  if (!signedIn || !uid) { await save({ signedIn: false }); }
+  await page.cdp("Network.enable", __NETWORK_BUFFERS__);
+  // Signed in or not, and where the owner's profile is, from the page itself (ego lite does not
+  // let scripts read cookies): X sends a signed-out visitor from /home to its login flow, and the
+  // signed-in side bar links to the owner's profile.
+  await page.goto("https://x.com/home", { timeout: 45000, waitUntil: "domcontentloaded" });
+  let href = null, loginUrl = null;
+  for (let wait = 0; wait < 20 && !href && !loginUrl; wait++) {
+    const now = (await page.url()).split("?")[0];
+    if (/\\/(login|i\\/flow)/.test(now)) loginUrl = now;
+    else href = await page.evaluate(() => document.querySelector('a[data-testid="AppTabBar_Profile_Link"]')?.getAttribute("href") || null);
+    if (!href && !loginUrl) await page.waitForTimeout(1000);
+  }
+  if (loginUrl) { await save({ signedIn: false, url: loginUrl }); }
+  else if (!href) { await save({ signedIn: true, profileMissing: true, url: (await page.url()).split("?")[0] }); }
   else {
     const floor = Date.parse(__FLOOR__);
     const pattern = new RegExp(__PATTERN__);
@@ -268,7 +277,7 @@ try {
     // older than what we already have, or the page loads nothing more.
     const scanTab = async (url) => {
       const tab = [];
-      await page.goto(url, { timeout: 45000 });
+      await page.goto(url, { timeout: 45000, waitUntil: "domcontentloaded" });
       for (let wait = 0; wait < 10 && !tab.length && !limited; wait++) { await page.waitForTimeout(1000); await collect(tab); }
       let idle = 0;
       for (let screen = 0; screen < __SCREENS__ && tab.length && !limited && Math.min(...tab.flatMap(postDates)) > floor && idle < 2; screen++) {
@@ -284,17 +293,26 @@ try {
       for (const body of tab) await append(body);  // stream: the whole timeline can be tens of MB
       bodies.push(...tab.map(postDates));          // keep only what the loop needs
     };
-    await page.goto(`https://x.com/i/user/${uid}`, { timeout: 45000 });
-    await page.waitForTimeout(3000);
-    const profile = (await page.url()).split("?")[0].replace(/\\/$/, "");
-    if (/\\/(login|i\\/flow)/.test(profile)) { await save({ signedIn: false, url: profile }); }
-    else {
-      await page.events();  // drop what the redirect loaded; scanTab reloads the tab itself
-      for (const tab of __TABS__) {        // "" = 帖子 (own posts); "/reposts" = 转帖 (own tab since 2026)
-        if (!limited) await scanTab(profile + tab);
+    const profile = new URL(href, "https://x.com").href.split("?")[0].replace(/\\/$/, "");
+    // The owner's numeric id: the profile page's own UserByScreenName response names it.
+    let uid = null;
+    const userRequests = [];
+    await page.goto(profile, { timeout: 45000, waitUntil: "domcontentloaded" });
+    for (let wait = 0; wait < 10 && !uid; wait++) {
+      await page.waitForTimeout(1000);
+      for (const e of await page.events()) {
+        if (e.method === "Network.responseReceived" && /\\/UserByScreenName\\b/.test(e.params?.response?.url || "")) userRequests.push(e.params.requestId);
       }
-      await save({ signedIn: true, uid, url: profile, streamed: bodies.length, rateLimited: limited });
+      for (const id of userRequests) {
+        try { uid = uid || JSON.parse((await page.cdp("Network.getResponseBody", { requestId: id })).body)?.data?.user?.result?.rest_id || null; }
+        catch (err) { /* still loading: try again next second; the timeline names the owner too */ }
+      }
     }
+    await page.events();  // drop what this visit loaded; scanTab reloads each tab itself
+    for (const tab of __TABS__) {        // "" = 帖子 (own posts); "/reposts" = 转帖 (own tab since 2026)
+      if (!limited) await scanTab(profile + tab);
+    }
+    await save({ signedIn: true, uid, url: profile, streamed: bodies.length, rateLimited: limited });
   }
 } finally {
   await task.finish({ keep: [] });
@@ -314,11 +332,11 @@ _YT_CAPTIONS = """
 const task = await taskSpace("Recall 读取 YouTube 字幕 " + Date.now());
 try {
   const page = task.page("p1");
-  await page.cdp("Network.enable", {});
+  await page.cdp("Network.enable", __NETWORK_BUFFERS__);
   // Never make a sound on the owner's Mac: mute any media the moment it starts.
   await page.cdp("Page.addScriptToEvaluateOnNewDocument", {
     source: "document.addEventListener('play', (e) => { try { e.target.muted = true; } catch (x) {} }, true);" });
-  await page.goto("https://www.youtube.com/watch?v=" + __VIDEO__, { timeout: 45000 });
+  await page.goto("https://www.youtube.com/watch?v=" + __VIDEO__, { timeout: 45000, waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !!window.ytInitialPlayerResponse && !!document.getElementById("movie_player")?.setOption,
                              undefined, { timeout: 25000 });
   const meta = await page.evaluate((prefs) => {
@@ -387,15 +405,15 @@ _DY_FAVS = """
 const task = await taskSpace("Recall 读取抖音收藏 " + Date.now());
 try {
   const page = task.page("p1");
-  await page.cdp("Network.enable", {});
-  const { cookies } = await page.cdp("Network.getCookies", { urls: ["https://www.douyin.com"] });
-  if (!cookies.some((c) => c.name === "sessionid" || c.name === "sessionid_ss")) { await save({ signedIn: false }); }
-  else {
-    await page.goto("https://www.douyin.com/user/self?showTab=favorite_collection", { timeout: 45000 });
+  await page.cdp("Network.enable", __NETWORK_BUFFERS__);
+  // Signed in or not, from the page itself (ego lite does not let scripts read cookies): the
+  // favourites list answers status_code 0 only to a signed-in visitor.
+  await page.goto("https://www.douyin.com/user/self?showTab=favorite_collection", { timeout: 45000, waitUntil: "domcontentloaded" });
+  {
     const known = new Set(__KNOWN__);
     const want = __WANT__;           // stop once this many favourites were read
     const items = [];
-    let hasMore = true, limited = false;
+    let hasMore = true, limited = false, listed = false, refused = null, seen = 0, unreadable = 0;
     const pending = new Map();
     const toItem = (a) => {
       const audio = (a.video?.bit_rate_audio || [])[0]?.audio_meta;
@@ -406,6 +424,7 @@ try {
     const collect = async () => {
       for (const e of await page.events()) {
         if (e.method === "Network.responseReceived" && e.params.response.url.includes("/aweme/v1/web/aweme/listcollection/")) {
+          seen++;
           if (e.params.response.status === 429) limited = true; else pending.set(e.params.requestId, 0);
         }
       }
@@ -414,33 +433,45 @@ try {
         try {
           const body = JSON.parse((await page.cdp("Network.getResponseBody", { requestId: id })).body);
           pending.delete(id);
+          if (body.status_code) { refused = body.status_code; continue; }  // e.g. 8: not signed in
+          listed = true;
           for (const a of body.aweme_list || []) { items.push(toItem(a)); added++; }
           hasMore = !!body.has_more;
-        } catch (err) { if (tries >= 8) pending.delete(id); else pending.set(id, tries + 1); }
+        } catch (err) { if (tries >= 8) { pending.delete(id); unreadable++; } else pending.set(id, tries + 1); }
       }
       return added;
     };
-    for (let wait = 0; wait < 12 && !items.length; wait++) { await page.waitForTimeout(1000); await collect(); }
-    let idle = 0;
-    const view = await page.evaluate(() => ({ w: innerWidth, h: innerHeight }));
-    while (items.length && hasMore && !limited && items.length < want && !items.some((i) => known.has(i.id)) && idle < 3) {
-      // The list scrolls inside its own container: reach its end (and the window's), like a person would.
-      await page.evaluate(() => {
-        for (const el of document.querySelectorAll("*")) {
-          if (el.scrollHeight > el.clientHeight + 200 && /(auto|scroll)/.test(getComputedStyle(el).overflowY)) el.scrollTop = el.scrollHeight;
-        }
-        window.scrollTo(0, document.scrollingElement.scrollHeight);
-      });
-      await page.mouse.move(Math.floor(view.w / 2), Math.floor(view.h * 0.7));
-      await page.mouse.wheel(0, 1500, { label: "scroll favourites" });
-      let added = 0;
-      for (let wait = 0; wait < 8 && !added; wait++) {
-        await page.waitForTimeout(1500 + Math.floor(Math.random() * 2500));
-        added = await collect();
-      }
-      idle = added ? 0 : idle + 1;
+    for (let wait = 0; wait < 25 && !listed && refused === null && !limited; wait++) { await page.waitForTimeout(1000); await collect(); }
+    if (refused !== null) { await save({ signedIn: false, statusCode: refused }); }
+    else if (!listed) {
+      // No list: a signed-out page offers to log in; otherwise the page did not load its list.
+      const url = (await page.url()).split("?")[0];
+      const loginShown = /login/.test(url) || await page.evaluate(() => [...document.querySelectorAll("button, a, div, span, p")]
+        .some((el) => el.children.length === 0 && /^(登录|扫码登录|请先登录)$/.test(el.textContent.trim())));
+      await save({ signedIn: !loginShown, items: null, rateLimited: limited, url, seen, unreadable });
     }
-    await save({ signedIn: true, items, hasMore, rateLimited: limited });
+    else {
+      let idle = 0;
+      const view = await page.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+      while (items.length && hasMore && !limited && items.length < want && !items.some((i) => known.has(i.id)) && idle < 3) {
+        // The list scrolls inside its own container: reach its end (and the window's), like a person would.
+        await page.evaluate(() => {
+          for (const el of document.querySelectorAll("*")) {
+            if (el.scrollHeight > el.clientHeight + 200 && /(auto|scroll)/.test(getComputedStyle(el).overflowY)) el.scrollTop = el.scrollHeight;
+          }
+          window.scrollTo(0, document.scrollingElement.scrollHeight);
+        });
+        await page.mouse.move(Math.floor(view.w / 2), Math.floor(view.h * 0.7));
+        await page.mouse.wheel(0, 1500, { label: "scroll favourites" });
+        let added = 0;
+        for (let wait = 0; wait < 8 && !added; wait++) {
+          await page.waitForTimeout(1500 + Math.floor(Math.random() * 2500));
+          added = await collect();
+        }
+        idle = added ? 0 : idle + 1;
+      }
+      await save({ signedIn: true, items, hasMore, rateLimited: limited });
+    }
   }
 } finally {
   await task.finish({ keep: [] });
@@ -452,10 +483,10 @@ _DY_AUDIO = """
 const task = await taskSpace("Recall 读取抖音音频 " + Date.now());
 try {
   const page = task.page("p1");
-  await page.cdp("Network.enable", {});
+  await page.cdp("Network.enable", __NETWORK_BUFFERS__);
   await page.cdp("Page.addScriptToEvaluateOnNewDocument", {
     source: "document.addEventListener('play', (e) => { try { e.target.muted = true; } catch (x) {} }, true);" });
-  await page.goto("https://www.douyin.com/video/" + __VIDEO__, { timeout: 45000 });
+  await page.goto("https://www.douyin.com/video/" + __VIDEO__, { timeout: 45000, waitUntil: "domcontentloaded" });
   let detail = null;
   for (let wait = 0; wait < 15 && !detail; wait++) {
     await page.waitForTimeout(1000);
@@ -498,10 +529,6 @@ def douyin_audio(video_id: str, dest: str) -> dict:
     return run(_DY_AUDIO.replace("__VIDEO__", json.dumps(video_id)).replace("__DEST__", json.dumps(dest)), timeout=240)
 
 
-COOKIE_URLS = {"douyin": ["https://www.douyin.com"], "x": ["https://x.com", "https://twitter.com"], "youtube": ["https://www.youtube.com", "https://youtube.com", "https://accounts.google.com",
-                           "https://www.google.com"]}
-
-
 def youtube_likes(limit: int = 50) -> dict:
     return run(_LIKES.replace("__LIMIT__", str(int(limit))))
 
@@ -509,14 +536,3 @@ def youtube_likes(limit: int = 50) -> dict:
 def youtube_all_likes(rounds: int = 60) -> dict:
     """Every liked video the list shows (up to `rounds` loads of about 100)."""
     return run(_LIKES_ALL.replace("__ROUNDS__", str(int(rounds))), timeout=900)
-
-
-def cookies(platform: str) -> list[dict]:
-    """Cookies of one platform from ego lite, in Playwright's cookie format."""
-    urls = COOKIE_URLS.get(platform)
-    if not urls:
-        return []
-    raw = run(_COOKIES.replace("__URLS__", json.dumps(urls)).replace("__HOME__", json.dumps(urls[0] + "/robots.txt")),
-              timeout=60)
-    return [{"name": c["name"], "value": c["value"], "domain": c["domain"], "path": c.get("path") or "/",
-             "secure": bool(c.get("secure")), "expires": c.get("expires") or 0} for c in raw]

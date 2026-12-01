@@ -184,9 +184,63 @@ def test_ego_is_opt_out_and_scripts_close_their_space(monkeypatch):
     monkeypatch.setattr(ego, "binary", lambda: None)
     monkeypatch.setenv("RECALL_EGO_PLATFORMS", "youtube,x")
     assert not ego.enabled_for("x")  # ego lite not installed
-    for script in (ego._LIKES, ego._LIKES_ALL, ego._COOKIES, ego._X_TIMELINE, ego._YT_CAPTIONS, ego._DY_FAVS,
+    for script in (ego._LIKES, ego._LIKES_ALL, ego._X_TIMELINE, ego._YT_CAPTIONS, ego._DY_FAVS,
                    ego._DY_AUDIO):
         assert "finish({ keep: [] })" in script and "click(" not in script and "fill(" not in script
+
+
+def test_ego_scripts_never_read_cookies_and_open_pages_without_the_load_event():
+    """ego lite 0.6.4 refuses cookie reads (2026-12-01), and Recall does not go around it
+    through document.cookie; its goto() waits for the full load unless told otherwise."""
+    from app.brain.collectors import ego
+
+    scripts = [v for k, v in vars(ego).items() if k.startswith("_") and k.isupper() and isinstance(v, str)
+               and "taskSpace" in v]
+    assert len(scripts) >= 6 and not hasattr(ego, "cookies")
+    for script in scripts:
+        assert "Cookies" not in script and "document.cookie" not in script
+        assert 'Network.enable", {})' not in script  # every network log keeps large answers
+        for goto in re.findall(r"page\.goto\([^;]*\);", script):
+            assert 'waitUntil: "domcontentloaded"' in goto, goto
+
+
+def test_x_sign_in_and_owner_come_from_the_pages(monkeypatch):
+    from app.brain.collectors import ego
+
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    answers = {}
+    monkeypatch.setattr(ego, "x_timeline", lambda *a, **k: answers)
+    collector = x.XOwnPosts()
+    for data, kind in (({"signedIn": False, "url": "https://x.com/i/flow/login"}, "auth_expired"),
+                       ({"signedIn": True, "profileMissing": True, "url": "https://x.com/home"}, "schema_changed")):
+        answers.clear()
+        answers.update(data)
+        with pytest.raises(base.CollectorError) as exc:
+            collector.fetch({}, since=NOW - timedelta(days=7))
+        assert exc.value.kind == kind
+    # No uid from UserByScreenName: the timeline names the owner, whose own post is "my view".
+    answers.clear()
+    answers.update({"signedIn": True, "uid": None, "url": "https://x.com/me",
+                    "appended": [timeline(tweet("110", "我对 RAG 的看法：检索质量决定上限，生成只是锦上添花", days=1))]})
+    result = collector.fetch({}, since=NOW - timedelta(days=7))
+    assert [(i.external_id, i.origin) for i in result.items] == [("110", "my_view")]
+
+
+def test_douyin_sign_in_comes_from_the_favourites_list(monkeypatch):
+    from app.brain.collectors import douyin, ego
+
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    for data, kind in (({"signedIn": False, "statusCode": 8}, "auth_expired"),                  # list refused
+                       ({"signedIn": False, "items": None, "url": "https://www.douyin.com/user/self"}, "auth_expired"),
+                       ({"signedIn": True, "items": None, "rateLimited": True}, "rate_limited"),
+                       ({"signedIn": True, "items": None, "seen": 3, "unreadable": 3}, "network"),  # answers dropped
+                       ({"signedIn": True, "items": None}, "schema_changed")):                  # list never loaded
+        monkeypatch.setattr(ego, "douyin_favorites", lambda known, want, data=data: data)
+        with pytest.raises(base.CollectorError) as exc:
+            douyin._read([], 10)
+        assert exc.value.kind == kind, data
+    monkeypatch.setattr(ego, "douyin_favorites", lambda known, want: {"signedIn": True, "items": [], "hasMore": False})
+    assert douyin._read([], 10)["items"] == []  # signed in with no favourites is not an error
 
 
 def test_x_reposts_tab_and_posts_tab_together():
