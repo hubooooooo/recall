@@ -79,6 +79,24 @@ def test_quota_defers_without_spending_attempts(owner, monkeypatch):
     assert brain.get_item(item_id)["error"].startswith("今天的模型额度用完了")
 
 
+
+def test_a_busy_model_defers_without_spending_attempts(owner, monkeypatch):
+    """Both Claude slots taken by other jobs: wait a few minutes, however often it happens."""
+    from datetime import datetime, timedelta
+
+    def busy(job):
+        raise BrainLLMError("busy", "claude-cli-sonnet:busy: concurrency")
+    monkeypatch.setitem(jobs._HANDLERS, "fetch", busy)
+    item_id = item()
+    before = datetime.utcnow()
+    Worker(owner).drain()
+    [job] = brain.item_jobs(item_id)
+    assert (job["status"], job["attempts"]) == ("queued", 0)
+    run_after = job["run_after"] if isinstance(job["run_after"], datetime) else datetime.fromisoformat(str(job["run_after"]))
+    wait = run_after.replace(tzinfo=None) - before
+    assert timedelta(minutes=2) < wait < timedelta(minutes=6)
+    assert brain.get_item(item_id)["stage"] == "queued" and brain.get_item(item_id)["error"] == ""
+
 def test_deferred_and_deleted_items(owner, monkeypatch):
     monkeypatch.setitem(jobs._HANDLERS, "fetch", lambda job: (_ for _ in ()).throw(jobs.Deferred(300, "busy")))
     item_id = item()

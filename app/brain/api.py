@@ -294,7 +294,8 @@ def ask(body: AskBody):
         raise HTTPException(503, detail={"code": "model_not_configured", "message": "问答模型没有配置"})
 
     def failed(exc: Exception) -> dict:
-        message = "今天的模型额度用完了" if isinstance(exc, llm.BrainLLMError) and exc.kind == "quota" else "回答失败，请稍后再试"
+        kind = exc.kind if isinstance(exc, llm.BrainLLMError) else ""
+        message = {"quota": "今天的模型额度用完了", "busy": "模型正在忙别的任务，过一两分钟再问"}.get(kind, "回答失败，请稍后再试")
         return {"type": "error", "message": message}
 
     if not body.stream:

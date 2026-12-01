@@ -327,6 +327,14 @@ def test_a_busy_model_is_retried_before_the_digest_falls_back(owner, monkeypatch
     with pytest.raises(llm.BrainLLMError):
         digest.digest_job({"payload": {"kind": "daily", "period": "p"}, "attempts": 1, "max_attempts": 6})
     assert sent == [] and wake.list_digests() == []
+
+    def all_slots_taken(user):
+        raise llm.BrainLLMError("busy", "claude-cli-sonnet:busy: concurrency")
+    answers["brain_digest"] = all_slots_taken
+    with pytest.raises(llm.BrainLLMError):  # busy is waited for even on the last attempt
+        digest.digest_job({"payload": {"kind": "daily", "period": "p"}, "attempts": 6, "max_attempts": 6})
+    assert sent == []
+    answers["brain_digest"] = busy
     digest.digest_job({"payload": {"kind": "daily", "period": "p"}, "attempts": 6, "max_attempts": 6})
     assert sent[0]["kind"] == "daily_digest" and wake.list_digests()[0]["title"] == "今天发现 1 条新关联"
 
