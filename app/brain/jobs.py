@@ -5,11 +5,13 @@ Each pipeline stage is one job kind; a handler returns the next kind to queue
 
 * Deferred(seconds)  — try again later without spending an attempt (quota, busy tool);
 * Permanent(message) — retrying cannot help (unsupported link, content removed).
+A model that is busy (every slot taken) or out of today's quota defers the same way.
 Any other exception is retried with backoff until max_attempts, then the item fails.
 """
 from __future__ import annotations
 
 import logging
+import random
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
@@ -25,6 +27,7 @@ PIPELINE = ("fetch", "transcribe", "understand", "embed", "link")
 MAINTENANCE = ("topic_page", "review", "backfill", "sync", "diagnose", "import", "coarse",
                "digest", "remind", "organize", "output", "backup")
 ALL_KINDS = PIPELINE + MAINTENANCE
+BUSY_DELAY_S = (180, 300)  # every model slot taken: try again in 3-5 minutes, spread out
 RUNNING_STAGE = {"fetch": "fetching", "transcribe": "transcribing", "understand": "understanding",
                  "embed": "embedding", "link": "linking", "coarse": "embedding"}
 
@@ -94,6 +97,11 @@ def run_job(job: dict) -> str:
             brain.defer_job(job["id"], seconds_until_tomorrow(), str(exc))
             if item_id is not None:
                 brain.update_item(item_id, stage="queued", error="今天的模型额度用完了，明天继续")
+            return "deferred"
+        if exc.kind == "busy":
+            brain.defer_job(job["id"], random.randint(*BUSY_DELAY_S), str(exc))
+            if item_id is not None:
+                brain.update_item(item_id, stage="queued", error="")
             return "deferred"
         return _failed(job, exc, permanent=not exc.retryable)
     except Permanent as exc:

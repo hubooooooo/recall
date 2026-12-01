@@ -90,9 +90,9 @@ def _pick(link: dict, items: dict[int, dict], note: str) -> dict:
 
 
 def _give_up(exc: llm.BrainLLMError, retry: bool) -> None:
-    """Fall back to the model-free digest, unless the failure is passing (e.g. the model is busy)
-    and the job still has attempts left: then re-raise so the job is retried later."""
-    if retry and exc.kind == "failed":
+    """Fall back to the model-free digest, unless the failure is passing: a busy model is always
+    waited for (the job is deferred), other failures only while the job has attempts left."""
+    if exc.kind == "busy" or (retry and exc.kind == "failed"):
         raise exc
     log.info("digest without a model: %s", exc)
 

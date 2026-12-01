@@ -225,8 +225,8 @@ def output_job(job: dict):
     try:
         generate(output_id)
     except llm.BrainLLMError as exc:  # the page is waiting: say why instead of retrying tomorrow
-        if exc.kind == "failed" and not last:
-            raise  # passing (e.g. the model is busy with another draft): the job is retried with backoff
+        if exc.kind == "busy" or (exc.kind == "failed" and not last):
+            raise  # passing: a busy model defers the job, another failure is retried with backoff
         message = "今天的模型额度用完了，明天再试" if exc.kind == "quota" else f"生成失败：{exc}"
         store.update_output(output_id, status="failed", error=message[:500])
     except Exception as exc:  # noqa: BLE001 - any failure ends the wait with a message

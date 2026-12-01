@@ -21,11 +21,11 @@ T = TypeVar("T", bound=BaseModel)
 class BrainLLMError(RuntimeError):
     def __init__(self, kind: str, message: str = ""):
         super().__init__(f"{kind}: {message}" if message else kind)
-        self.kind = kind  # not_configured / quota / failed / schema
+        self.kind = kind  # not_configured / quota / busy / failed / schema
 
     @property
     def retryable(self) -> bool:
-        return self.kind in ("quota", "failed")
+        return self.kind in ("quota", "busy", "failed")
 
 
 @dataclass
@@ -48,6 +48,10 @@ def run(task: str, system: str, user: str, response_model: type[T], *, lane: str
     budget.reserve(lane, task)  # raises BrainLLMError("quota") when today's lane quota is used up
     res = core.complete(system, user, tier="strong", task=task, kind="json", timeout=timeout,
                         temperature=0.2, response_model=response_model)
+    if res.attempts and all(a.get("error") == "busy" for a in res.attempts):
+        # Every model slot was taken (e.g. two drafts are being written): nothing was sent, so
+        # nothing is counted against the quota. Callers wait a few minutes and try again.
+        raise BrainLLMError("busy", res.last_error or "all model slots are in use")
     tokens = sum(int(a.get("prompt_tokens") or 0) + int(a.get("completion_tokens") or 0) for a in res.attempts)
     budget.record(lane, task, tokens)
     if res.mode == "mock" or not res.ok:

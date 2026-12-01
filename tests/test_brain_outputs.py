@@ -262,3 +262,11 @@ def test_a_busy_model_keeps_the_draft_waiting_until_the_last_attempt(owner, monk
     outputs.output_job({"payload": {"output_id": out["id"]}, "attempts": 6, "max_attempts": 6})
     assert store.get_output(out["id"])["status"] == "failed"
     assert brain.job_counts()["output"]["queued"] == 1 and outputs.MAX_ATTEMPTS == 6
+
+    def all_slots_taken(*a, **k):
+        raise llm.BrainLLMError("busy", "claude-cli-sonnet:busy: concurrency")
+    monkeypatch.setattr(outputs.llm, "run", all_slots_taken)
+    again = outputs.start(kind="write", topic_id=kn.find_topic("写作")["id"])
+    with pytest.raises(llm.BrainLLMError):  # even on the last attempt: busy is waited for, not a failure
+        outputs.output_job({"payload": {"output_id": again["id"]}, "attempts": 6, "max_attempts": 6})
+    assert store.get_output(again["id"])["status"] == "generating"

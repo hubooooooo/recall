@@ -143,3 +143,24 @@ def test_brain_llm_quota_and_unconfigured(fake_claude, monkeypatch, owner):
         llm.run("brain_extract", "s", "u", Summary, lane="backlog")
     assert exc.value.kind == "quota" and exc.value.retryable
     llm.run("brain_extract", "s", "u", Summary, lane="realtime")  # the other lane is unaffected
+
+
+def test_a_busy_model_raises_busy_without_spending_quota(fake_claude, monkeypatch, owner):
+    """Every slot taken (e.g. two drafts in progress): nothing reached the model, so the call is
+    'busy', not 'failed', and today's quota is untouched; a real failure still counts."""
+    from app.brain import llm
+    from app.gateway import core
+
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "1")
+    busy = core.Result(attempts=[{"error": "busy"}, {"error": "busy"}],
+                       last_error="claude-cli-sonnet:busy: concurrency")
+    monkeypatch.setattr(llm.core, "complete", lambda *a, **k: busy)
+    with pytest.raises(llm.BrainLLMError) as exc:
+        llm.run("brain_link", "s", "u", Summary, lane="backlog")
+    assert exc.value.kind == "busy" and exc.value.retryable
+    assert brain.usage_for_day() == {}
+    failed = core.Result(attempts=[{"error": "busy"}, {"error": "server"}], last_error="claude-cli-sonnet:server: exit 1")
+    monkeypatch.setattr(llm.core, "complete", lambda *a, **k: failed)
+    with pytest.raises(llm.BrainLLMError) as exc:
+        llm.run("brain_link", "s", "u", Summary, lane="backlog")
+    assert exc.value.kind == "failed" and brain.usage_for_day() == {"backlog": 1}
