@@ -65,7 +65,7 @@ def make_digest(body: DigestBody):
     from app.brain import digest
 
     owner_mod.require_owner()
-    job = brain.enqueue_job("digest", lane="realtime",
+    job = brain.enqueue_job("digest", lane="realtime", max_attempts=digest.MAX_ATTEMPTS,
                             payload={"kind": body.kind, "period": digest.period_key(body.kind), "manual": True})
     return ok({"queued": True, "job_id": job["id"]})
 

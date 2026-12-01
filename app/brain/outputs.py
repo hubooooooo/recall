@@ -36,6 +36,7 @@ MAX_REVIEW_SOURCES = 40
 MAX_MY_VIEWS = 15
 DETAILED = 25
 TIMEOUT_S = 300.0
+MAX_ATTEMPTS = 6  # a busy model is retried with backoff before the draft is marked failed
 CITE = re.compile(r"\[(\d+)\]")
 
 
@@ -64,7 +65,7 @@ def start(*, kind: str, form: str = "", topic_id: int | None = None, request: st
     else:
         period_days = None
     row = store.create_output(kind=kind, form=form, topic_id=topic_id, request=request, period_days=period_days)
-    brain.enqueue_job("output", lane="realtime", payload={"output_id": row["id"]})
+    brain.enqueue_job("output", lane="realtime", payload={"output_id": row["id"]}, max_attempts=MAX_ATTEMPTS)
     return row
 
 
@@ -78,7 +79,7 @@ def revise(output_id: int, feedback: str = "") -> dict:
     if feedback.strip():
         notes.append(feedback.strip()[:1000])
     row = store.update_output(output_id, status="generating", feedback=notes, error="")
-    brain.enqueue_job("output", lane="realtime", payload={"output_id": output_id})
+    brain.enqueue_job("output", lane="realtime", payload={"output_id": output_id}, max_attempts=MAX_ATTEMPTS)
     return row
 
 
@@ -220,9 +221,12 @@ def generate(output_id: int) -> dict | None:
 @handler("output")
 def output_job(job: dict):
     output_id = int((job.get("payload") or {}).get("output_id") or 0)
+    last = int(job.get("attempts") or 1) >= int(job.get("max_attempts") or 1)
     try:
         generate(output_id)
     except llm.BrainLLMError as exc:  # the page is waiting: say why instead of retrying tomorrow
+        if exc.kind == "failed" and not last:
+            raise  # passing (e.g. the model is busy with another draft): the job is retried with backoff
         message = "今天的模型额度用完了，明天再试" if exc.kind == "quota" else f"生成失败：{exc}"
         store.update_output(output_id, status="failed", error=message[:500])
     except Exception as exc:  # noqa: BLE001 - any failure ends the wait with a message

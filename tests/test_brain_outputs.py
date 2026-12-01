@@ -246,3 +246,19 @@ def test_digest_action_and_settings_endpoints(client, auth, api_owner):
     [proposal] = client.get("/api/brain/proposals", headers=headers).json()["data"]
     gone = client.post(f"/api/brain/proposals/{proposal['id']}", json={"decision": "apply"}, headers=headers)
     assert gone.status_code == 409 and gone.json()["detail"]["message"] == "主题已经不存在了"
+
+
+def test_a_busy_model_keeps_the_draft_waiting_until_the_last_attempt(owner, monkeypatch):
+    calls, answers = owner
+    add("素材")
+    out = outputs.start(kind="write", topic_id=kn.find_topic("写作")["id"])
+
+    def busy(*a, **k):
+        raise llm.BrainLLMError("failed", "busy")
+    monkeypatch.setattr(outputs.llm, "run", busy)
+    with pytest.raises(llm.BrainLLMError):
+        outputs.output_job({"payload": {"output_id": out["id"]}, "attempts": 1, "max_attempts": 6})
+    assert store.get_output(out["id"])["status"] == "generating"
+    outputs.output_job({"payload": {"output_id": out["id"]}, "attempts": 6, "max_attempts": 6})
+    assert store.get_output(out["id"])["status"] == "failed"
+    assert brain.job_counts()["output"]["queued"] == 1 and outputs.MAX_ATTEMPTS == 6

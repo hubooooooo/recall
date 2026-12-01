@@ -28,6 +28,7 @@ FALLBACK_PICKS = 3
 RELATION_WEIGHT = {"contradicts": 1.0, "updates": 0.9, "extends": 0.7, "supports": 0.6, "same_concept": 0.4}
 RELATION_ZH = {"contradicts": "观点矛盾", "updates": "更新了旧内容", "extends": "延伸", "supports": "互相支持",
                "same_concept": "讲同一个概念"}
+MAX_ATTEMPTS = 6  # a busy or failing model is retried with backoff (about half an hour) before the fallback
 WEEKLY_SOURCES = 40
 WEEKLY_DETAILED = 25
 
@@ -88,7 +89,15 @@ def _pick(link: dict, items: dict[int, dict], note: str) -> dict:
             "dst": _brief(items[link["dst_item_id"]])}
 
 
-def build_daily(*, now: datetime | None = None, user_id: str | None = None) -> dict | None:
+def _give_up(exc: llm.BrainLLMError, retry: bool) -> None:
+    """Fall back to the model-free digest, unless the failure is passing (e.g. the model is busy)
+    and the job still has attempts left: then re-raise so the job is retried later."""
+    if retry and exc.kind == "failed":
+        raise exc
+    log.info("digest without a model: %s", exc)
+
+
+def build_daily(*, now: datetime | None = None, user_id: str | None = None, retry: bool = False) -> dict | None:
     """The day's digest payload, or None when there is no new link."""
     now = now or _now()
     links = wake.undigested_links(since=now - LOOKBACK)
@@ -110,7 +119,7 @@ def build_daily(*, now: datetime | None = None, user_id: str | None = None) -> d
                     picks.append(_pick(ranked[p.candidate - 1], items, p.note_zh))
             headline, model = result.value.headline, result.model
         except llm.BrainLLMError as exc:
-            log.info("daily digest without a model: %s", exc)
+            _give_up(exc, retry)
         if not picks:  # no model, or it picked nothing valid: the best-scored links
             picks = [_pick(l, items, "") for l in ranked[:FALLBACK_PICKS]]
             headline = ""
@@ -125,8 +134,8 @@ def build_daily(*, now: datetime | None = None, user_id: str | None = None) -> d
             "link_ids": [l["id"] for l in links]}
 
 
-def daily(*, period: str, push: bool, now: datetime | None = None) -> dict | None:
-    payload = build_daily(now=now, user_id=current_user())
+def daily(*, period: str, push: bool, now: datetime | None = None, retry: bool = False) -> dict | None:
+    payload = build_daily(now=now, user_id=current_user(), retry=retry)
     if payload is None:
         if not push:  # asked for on the page: say so instead of showing nothing
             return wake.save_digest("daily", period, "今天还没有新关联", {"headline": "今天还没有新关联", "picks": []})
@@ -186,7 +195,7 @@ def _weekly_sources(since: datetime, until: datetime) -> tuple[list[dict], list[
     return list(chosen.values()), changes, outdated
 
 
-def build_weekly(*, now: datetime | None = None, user_id: str | None = None) -> dict | None:
+def build_weekly(*, now: datetime | None = None, user_id: str | None = None, retry: bool = False) -> dict | None:
     until = now or _now()
     since = until - timedelta(days=7)
     stats = weekly_stats(since, until)
@@ -231,7 +240,7 @@ def build_weekly(*, now: datetime | None = None, user_id: str | None = None) -> 
             gains, shifts, next_week = points(value.gains), points(value.changes), list(value.next_week)
             headline, model = value.headline, result.model
         except llm.BrainLLMError as exc:
-            log.info("weekly summary without a model: %s", exc)
+            _give_up(exc, retry)
         if not gains:  # statistics only, plus what was read
             gains = [{"text": (insights.get(i["id"]) or {}).get("summary_zh", "")[:120] or i.get("title") or "",
                       "items": [i["id"]]} for i in items[:5] if i.get("stage") == "done"]
@@ -251,8 +260,8 @@ def build_weekly(*, now: datetime | None = None, user_id: str | None = None) -> 
             "since": since.isoformat(), "until": until.isoformat()}
 
 
-def weekly(*, period: str, push: bool, now: datetime | None = None) -> dict | None:
-    payload = build_weekly(now=now, user_id=current_user())
+def weekly(*, period: str, push: bool, now: datetime | None = None, retry: bool = False) -> dict | None:
+    payload = build_weekly(now=now, user_id=current_user(), retry=retry)
     if payload is None:
         if not push:
             return wake.save_digest("weekly", period, "本周没有新内容", {"headline": "本周没有新内容", "gains": []})
@@ -274,8 +283,9 @@ def digest_job(job: dict):
     kind = payload.get("kind") or "daily"
     period = payload.get("period") or period_key(kind)
     push = not payload.get("manual")
+    retry = int(job.get("attempts") or 1) < int(job.get("max_attempts") or 1)
     if kind == "weekly":
-        weekly(period=period, push=push)
+        weekly(period=period, push=push, retry=retry)
     else:
-        daily(period=period, push=push)
+        daily(period=period, push=push, retry=retry)
     return None

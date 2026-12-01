@@ -314,3 +314,18 @@ def test_rename_refuses_an_existing_name(owner):
         kn.rename_topic(kn.find_topic("主题一")["id"], "主题二")
     renamed = kn.rename_topic(kn.find_topic("主题一")["id"], "新主题", "说明")
     assert renamed["name"] == "新主题" and renamed["page_stale"] == 1
+
+
+def test_a_busy_model_is_retried_before_the_digest_falls_back(owner, monkeypatch):
+    calls, answers, sent = owner
+    a, b = add("新"), add("旧")
+    link(a, b, "contradicts", 0.9, "理由")
+
+    def busy(user):
+        raise llm.BrainLLMError("failed", "claude-cli-sonnet:busy: concurrency")
+    answers["brain_digest"] = busy
+    with pytest.raises(llm.BrainLLMError):
+        digest.digest_job({"payload": {"kind": "daily", "period": "p"}, "attempts": 1, "max_attempts": 6})
+    assert sent == [] and wake.list_digests() == []
+    digest.digest_job({"payload": {"kind": "daily", "period": "p"}, "attempts": 6, "max_attempts": 6})
+    assert sent[0]["kind"] == "daily_digest" and wake.list_digests()[0]["title"] == "今天发现 1 条新关联"

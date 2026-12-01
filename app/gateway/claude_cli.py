@@ -82,7 +82,8 @@ def call_claude_cli(spec: ModelSpec, *, system: str, user: str, timeout: float,
             raise ProviderError("rate_limited", message, retry_after=600)
         if "login" in lowered or "auth" in lowered or "credential" in lowered:
             raise ProviderError("auth", message)
-        raise ProviderError("server", message or f"exit {proc.returncode}")
+        kind = f" {data['subtype']}" if data.get("subtype") else ""  # e.g. error_max_turns, for the logs
+        raise ProviderError("server", message or f"exit {proc.returncode}{kind}")
     if data.get("permission_denials"):
         # The model tried to use a tool despite having none: treat as a failed call.
         raise ProviderError("bad_request", "claude CLI attempted a tool call")

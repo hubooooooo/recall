@@ -75,7 +75,10 @@ def _local_period(kind: str, now_local: datetime) -> str:
 
 
 def queue_digest(kind: str) -> int:
-    brain.enqueue_job("digest", lane="realtime", payload={"kind": kind, "period": _local_period(kind, datetime.now().astimezone())})
+    from app.brain.digest import MAX_ATTEMPTS
+
+    brain.enqueue_job("digest", lane="realtime", payload={"kind": kind, "period": _local_period(kind, datetime.now().astimezone())},
+                      max_attempts=MAX_ATTEMPTS)
     return 1
 
 
