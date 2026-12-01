@@ -43,6 +43,8 @@ def _read(known: list[str], want: int) -> dict:
     if not data.get("items") and data.get("rateLimited"):
         raise CollectorError("rate_limited", "抖音暂时限制了访问，稍后再试")
     if not isinstance(data.get("items"), list):
+        if data.get("seen"):  # the list was loaded, but the browser no longer had its answers
+            raise CollectorError("network", f"收藏页加载了 {data['seen']} 次收藏列表，但一次也没读到内容，下次同步再试")
         raise CollectorError("schema_changed", "收藏页没有加载收藏列表")
     return data
 

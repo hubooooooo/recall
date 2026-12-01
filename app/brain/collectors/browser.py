@@ -129,15 +129,8 @@ def cookies_file(platform: str) -> Iterator[Optional[str]]:
     if platform not in NEEDS_COOKIES or not available():
         yield None
         return
+    # Only this browser's own login: ego lite does not let scripts read its cookies (0.6.4+).
     cookies = read_cookies(platform)
-    if not _has_login(cookies, platform):
-        from app.brain.collectors import ego
-
-        if ego.enabled_for(platform):  # e.g. YouTube: signed in in the owner's ego lite, not here
-            try:
-                cookies = ego.cookies(platform) or cookies
-            except ego.EgoError:
-                pass
     if not cookies:
         yield None
         return

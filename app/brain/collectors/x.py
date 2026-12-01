@@ -155,6 +155,15 @@ def from_payloads(payloads: list, source: dict, *, since: datetime, owner: str) 
     return FetchResult(items=items, cursor=cursor, found=len(tweets), sample={"timeline": shape(payloads[0])})
 
 
+def _check_ego(data: dict) -> None:
+    """What ego lite saw on X's own pages: signed out (sent to the login flow), or signed in
+    but without the side-bar link to the owner's profile (X changed its page)."""
+    if data.get("profileMissing"):
+        raise CollectorError("schema_changed", "X 首页上没有找到「个人资料」链接，X 可能改版了")
+    if not data.get("signedIn") or "/login" in (data.get("url") or ""):
+        raise CollectorError("auth_expired", "ego lite 里没有登录 X，或 X 登录已失效")
+
+
 IMPORT_SCREENS = 40  # per tab and batch for the import (about 800 posts)
 EPOCH = datetime(2006, 1, 1, tzinfo=timezone.utc)
 
@@ -178,8 +187,7 @@ class XOwnPosts:
             data = ego.x_timeline(EPOCH.isoformat(), TIMELINE.pattern, IMPORT_SCREENS, tabs=(tab,))
         except ego.EgoError as exc:
             raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
-        if not data.get("signedIn"):
-            raise CollectorError("auth_expired", "ego lite 里没有登录 X")
+        _check_ego(data)
         payloads = data.get("appended") or []
         if not payloads:
             if data.get("rateLimited"):
@@ -199,10 +207,7 @@ class XOwnPosts:
                 data = ego.x_timeline(floor.isoformat(), TIMELINE.pattern, MAX_SCREENS)
             except ego.EgoError as exc:
                 raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
-            if not data.get("signedIn"):
-                raise CollectorError("auth_expired", "ego lite 里没有登录 X")
-            if "/login" in (data.get("url") or ""):
-                raise CollectorError("auth_expired", "X 登录已失效")
+            _check_ego(data)
             owner = str(data.get("uid") or "") or owner_from_payloads(data.get("appended") or [])
             return from_payloads(data.get("appended") or [], source, since=since, owner=owner)
         with browser.session() as context:
