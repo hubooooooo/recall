@@ -148,3 +148,16 @@ def test_usage_counts_per_lane(owner):
     brain.record_usage("brain_extract", lane="realtime")
     brain.record_usage("brain_link", lane="backlog")
     assert brain.usage_for_day() == {"realtime": 2, "backlog": 1}
+
+
+def test_string_columns_fit_the_postgres_isolation_samples():
+    """tests/test_pg_rls.py writes "<owner>-<column>" into every column; Postgres enforces
+    VARCHAR lengths that SQLite ignores, so check them here too."""
+    from sqlalchemy import String
+
+    from app.db import Base
+
+    short = [f"{name}.{c.name}" for name, table in Base.metadata.tables.items() if name.startswith("brain_")
+             for c in table.columns
+             if isinstance(c.type, String) and c.type.length and len(f"A-{c.name}") > c.type.length]
+    assert short == []
