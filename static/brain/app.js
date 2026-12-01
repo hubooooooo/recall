@@ -1001,19 +1001,28 @@ async function route() {
   }
 }
 
-async function boot() {
+// A pairing link (#pair=…) pairs this browser. It arrives either on a fresh load or pasted into a
+// tab where Recall is already open; the latter only changes the hash, so it is checked on both.
+async function pairFromHash() {
   const pair = location.hash.match(/^#pair=([\w.\-]+)$/);
-  if (pair) {
-    history.replaceState(null, "", "/brain#/");
-    try {
-      await api("/pair", { method: "POST", body: { code: pair[1] } });
-      toast("配对成功");
-    } catch (err) { toast(err.message); }
-  } else {
+  if (!pair) return false;
+  history.replaceState(null, "", "/brain#/");
+  try {
+    await api("/pair", { method: "POST", body: { code: pair[1] } });
+    toast("配对成功");
+  } catch (err) { toast(err.message); }
+  return true;
+}
+
+async function boot() {
+  if (!(await pairFromHash())) {
     // Renew the 30-day session cookie on every visit.
     await fetch("/api/session", { method: "POST", credentials: "same-origin" }).catch(() => {});
   }
-  window.addEventListener("hashchange", route);
+  window.addEventListener("hashchange", async () => {
+    await pairFromHash();
+    route();
+  });
   // Coming back to the app (e.g. after sharing from another app on iPhone): show fresh data.
   let hiddenAt = 0;
   document.addEventListener("visibilitychange", () => {
