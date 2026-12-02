@@ -4,7 +4,6 @@ import uuid
 
 import pytest
 from sqlalchemy import select
-from langgraph.checkpoint.base import empty_checkpoint
 
 from app import db
 from app.data_access import IdentityRequired, NotFound, current_user, system_scope, user_scope
