@@ -3,12 +3,12 @@ import os
 
 from . import optional
 from ..errors import CrawlError
-from ..http import USER_AGENT, resolve_public
+from ..http import USER_AGENT, public_url
 
 
 def fetch_web(name, ctx, params):
     url = params.get("url", "")
-    resolve_public(url)
+    public_url(url)  # the address itself is checked by ctx.get, with or without the crawl proxy
     if name == "web.trafilatura":
         extractor = optional("trafilatura")
         response = ctx.get(url)

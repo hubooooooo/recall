@@ -30,6 +30,15 @@ export function GraphPage() {
   const [unsupported, setUnsupported] = useState(false);
   const [reading, setReading] = useState(false);  // phones: the reading sheet covers the scene, so it opens on request
   const model = useMemo(() => (data ? buildModel(data) : null), [data]);
+  // The scene is rebuilt only when the graph's shape changes (topics, their categories, which topics
+  // connect). Deleting or confirming one saved item refreshes the counts, which must not throw the
+  // camera back and recreate the WebGL context; the panel beside it always reads the latest model.
+  const shape = useMemo(() => (data ? JSON.stringify([
+    data.categories.map((c) => [c.code, c.topics.map((t) => t.id).sort((a, b) => a - b)]),
+    data.links.map((l) => (l.a < l.b ? `${l.a}-${l.b}` : `${l.b}-${l.a}`)).sort(),
+  ]) : ""), [data]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const sceneModel = useMemo(() => model, [shape]);
   const wide = useMediaQuery("(min-width: 1024px)");
 
   const select = (id: string | null, replace = false) => {
@@ -46,9 +55,9 @@ export function GraphPage() {
 
   // One scene per graph; React state reaches it through its methods.
   useEffect(() => {
-    if (!model || !container.current) return;
+    if (!sceneModel || !container.current) return;
     try {
-      scene.current = createTopicScene(container.current, model, (id) => selectLatest.current(id));
+      scene.current = createTopicScene(container.current, sceneModel, (id) => selectLatest.current(id));
     } catch {
       setUnsupported(true);  // no WebGL on this device
       return;
@@ -57,7 +66,7 @@ export function GraphPage() {
     scene.current.setSelected(current.current);
     return () => { scene.current?.destroy(); scene.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model]);
+  }, [sceneModel]);
 
   useEffect(() => {
     current.current = selected;

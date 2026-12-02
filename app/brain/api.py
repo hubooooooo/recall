@@ -51,6 +51,24 @@ def pair(body: PairBody, request: Request):
     return response
 
 
+@router.post("/sessions/sign-out-others")
+def sign_out_other_devices(request: Request):
+    """Every browser session minted before now stops working (a lost phone, a shared computer);
+    this device gets a fresh one. Shortcut device tokens are separate (see /devices)."""
+    import time
+
+    from app.data_access import brain_wake
+    from app.session_identity import SESSIONS_VALID_AFTER
+
+    owner = owner_mod.require_owner()
+    brain_wake.set_setting(SESSIONS_VALID_AFTER, int(time.time()))
+    response = JSONResponse(ok({"signed_out_others": True}))
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(SESSION_COOKIE, mint_user_token(owner), httponly=True, samesite="lax",
+                        secure=secure, max_age=30 * 24 * 3600, path="/")
+    return response
+
+
 @router.get("/me")
 def me():
     owner_mod.require_owner()
@@ -361,7 +379,7 @@ class AskBody(BaseModel):
 
 
 @router.post("/ask")
-def ask(body: AskBody):
+def ask(body: AskBody, request: Request):
     import json
 
     from fastapi.responses import StreamingResponse
@@ -394,8 +412,12 @@ def ask(body: AskBody):
     # One thread produces the events inside the owner's scope for the whole answer;
     # the response only relays them (a sync generator would hop between contexts).
     pending: queue.Queue = queue.Queue()
+    stopped = threading.Event()
 
     def produce():
+        from app.gateway import cancel
+
+        cancel.bind(stopped)  # the owner pressed stop (or closed the page): end the model call too
         with user_scope(owner):
             try:
                 for event in answer.ask_events(body.question, user_id=owner, item_id=body.item_id):
@@ -408,8 +430,22 @@ def ask(body: AskBody):
     threading.Thread(target=produce, name="brain-ask", daemon=True).start()
 
     async def events():
-        while (event := await run_in_threadpool(pending.get)) is not None:
-            yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+        # Wait in short steps: a thread-pool wait cannot be cancelled, so a client that went away
+        # (stop pressed, page closed) would only be noticed after the model had finished. Moving
+        # between pages keeps the stream open, so an answer left behind still finishes.
+        try:
+            while True:
+                try:
+                    event = await run_in_threadpool(pending.get, True, 0.5)
+                except queue.Empty:
+                    if await request.is_disconnected():
+                        return
+                    continue
+                if event is None:
+                    return
+                yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+        finally:
+            stopped.set()  # ends the model call (app.gateway.cancel) if it is still running
 
     return StreamingResponse(events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

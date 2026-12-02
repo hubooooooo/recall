@@ -16,11 +16,18 @@ def remaining(lane: str) -> int:
 
 
 def reserve(lane: str, task: str) -> None:
+    """Take one call of today's lane quota before the call is made (atomic across processes)."""
     from app.brain.llm import BrainLLMError
 
-    if remaining(lane) <= 0:
+    if not brain.reserve_usage(task, lane=lane, quota=config.daily_quota(lane)):
         raise BrainLLMError("quota", f"{lane} lane used its daily quota ({config.daily_quota(lane)} calls)")
 
 
 def record(lane: str, task: str, tokens: int) -> None:
-    brain.record_usage(task, lane=lane, est_tokens=tokens)
+    """The reserved call was made: add its tokens (the call itself is already counted)."""
+    brain.record_usage(task, lane=lane, est_tokens=tokens, calls=0)
+
+
+def release(lane: str, task: str) -> None:
+    """The reserved call was never sent (every model slot was busy): give it back."""
+    brain.record_usage(task, lane=lane, calls=-1)

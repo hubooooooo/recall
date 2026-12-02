@@ -1080,7 +1080,8 @@ def delete_push_subscription(endpoint: str) -> bool:
 
 # ---------------------------------------------------------------- usage
 
-def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day: str | None = None) -> None:
+def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day: str | None = None,
+                 calls: int = 1) -> None:
     uid = _owner()
     day = day or _now().astimezone().strftime("%Y-%m-%d")
     with write_session() as session:
@@ -1089,8 +1090,28 @@ def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day:
         if row is None:
             row = BrainUsage(user_id=uid, day=day, lane=lane, task=task)
             session.add(row)
-        row.calls = (row.calls or 0) + 1
+        row.calls = max(0, (row.calls or 0) + int(calls))
         row.est_tokens = (row.est_tokens or 0) + int(est_tokens)
+
+
+def reserve_usage(task: str, *, lane: str, quota: int, day: str | None = None) -> bool:
+    """Count one call against the lane's daily quota if any is left; False when it is used up.
+    Check and count are one write transaction (BEGIN IMMEDIATE), so the web service and the
+    worker cannot both take the last call."""
+    uid = _owner()
+    day = day or _now().astimezone().strftime("%Y-%m-%d")
+    with write_session() as session:
+        used = session.scalar(select(func.sum(BrainUsage.calls)).where(BrainUsage.day == day,
+                                                                       BrainUsage.lane == lane)) or 0
+        if used >= quota:
+            return False
+        row = session.scalar(select(BrainUsage).where(BrainUsage.day == day, BrainUsage.lane == lane,
+                                                      BrainUsage.task == task))
+        if row is None:
+            row = BrainUsage(user_id=uid, day=day, lane=lane, task=task, calls=0, est_tokens=0)
+            session.add(row)
+        row.calls = (row.calls or 0) + 1
+        return True
 
 
 def insight_stats(*, months: int = 12, days: int = 14, now: datetime | None = None) -> dict:
@@ -1138,4 +1159,4 @@ def usage_for_day(day: str | None = None) -> dict[str, int]:
     with memory_session() as session:
         rows = session.execute(select(BrainUsage.lane, func.sum(BrainUsage.calls))
                                .where(BrainUsage.day == day).group_by(BrainUsage.lane)).all()
-        return {lane: int(calls or 0) for lane, calls in rows}
+        return {lane: int(calls) for lane, calls in rows if calls}  # a refunded reservation leaves 0

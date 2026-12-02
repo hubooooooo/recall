@@ -295,3 +295,29 @@ def test_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
     assert client.post("/api/brain/push/subscribe", json={**sub, "keys": {"auth": "a"}}, headers=h).status_code == 422
     assert client.post("/api/brain/push/test", headers=h).json()["data"]["delivered"] == 1
     assert client.get("/api/brain/notifications", headers=h).json()["data"][0]["kind"] == "test"
+
+
+def test_signing_out_other_devices(owner, monkeypatch):
+    """The lost phone's session stops working (and cannot renew itself); this device stays signed in."""
+    import time
+
+    from app import auth
+    from app.auth import mint_user_token
+    from starlette.testclient import TestClient
+    from app.main import app
+
+    RawTestClient = TestClient.__mro__[1] if TestClient.__name__ == "SessionTestClient" else TestClient
+    real = time.time()
+    monkeypatch.setattr(auth.time, "time", lambda: real - 60)  # both sessions are a minute old
+    lost_phone, this_mac = mint_user_token(owner), mint_user_token(owner)
+    monkeypatch.setattr(auth.time, "time", lambda: real)
+    with RawTestClient(app) as phone, RawTestClient(app) as mac:
+        phone.cookies.set("ja_session", lost_phone)
+        mac.cookies.set("ja_session", this_mac)
+        assert phone.get("/api/brain/me").status_code == 200
+        r = mac.post("/api/brain/sessions/sign-out-others")
+        assert r.status_code == 200 and "ja_session" in r.cookies
+        assert mac.get("/api/brain/me").status_code == 200  # the fresh cookie
+        assert phone.get("/api/brain/me").status_code == 401
+        phone.post("/api/session")  # trying to renew: it only gets an anonymous session
+        assert phone.get("/api/brain/me").status_code == 403
