@@ -43,7 +43,6 @@ def test_bind_page_flow(browser, mock_text_channel):
     token = _bind_link("mock_text", "wx_web")
     info = browser.get("/api/channels/link", params={"t": token, "purpose": "bind"})
     assert info.status_code == 200 and info.json()["channel"] == "mock_text"
-    assert browser.get("/bind").status_code == 200
 
     uid = _web_session(browser)
     r = browser.post("/api/channels/bind/complete", json={"token": token})
@@ -87,7 +86,6 @@ def test_sandbox_submit_updates_profile_without_leaking(client, mock_text_channe
     out = send("mock_text", "wx_sb", "隐私")
     assert out["status"] == "sandbox_link"
     token = token_from(out["reply_struct"]["links"][0]["url"])
-    assert client.get("/sandbox").status_code == 200
 
     bad = client.post("/api/sandbox/submit", json={"token": token, "phone": "123"})
     assert bad.status_code == 400
@@ -348,18 +346,6 @@ def test_privacy_detect_and_redact():
     hotline = "北京心理危机研究与干预中心 010-82951332，或 12356"
     assert detect_pii(hotline) == [] and redact(hotline) == hotline
     assert detect_pii("薪资 30-40k，5年经验，订单号 20240101") == []
-
-
-def test_static_pages_use_design_system_and_no_pre():
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parent.parent / "static"
-    for name in ("bind.html", "sandbox.html"):
-        html = (root / name).read_text(encoding="utf-8")
-        assert "/static/design.css" in html and "btn btn-primary" in html
-        assert "<pre" not in html
-    assert 'class="draft-body"' in (root / "sandbox.html").read_text(encoding="utf-8")
-    assert "maskId(data.user_id)" in (root / "bind.html").read_text(encoding="utf-8")
 
 
 def test_mask_never_returns_raw_short_id():

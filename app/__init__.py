@@ -24,4 +24,3 @@ def _read_version() -> str:
 __version__ = _read_version()
 # Optional build stamp (set by deploy: GIT_SHA=$(git rev-parse --short HEAD)).
 GIT_SHA = (_os.getenv("GIT_SHA") or "").strip()[:12]
-VERSION_TOKEN = "__APP_VERSION__"

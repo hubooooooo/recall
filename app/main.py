@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app import GIT_SHA, VERSION_TOKEN, __version__
+from app import GIT_SHA, __version__
 from app import confirm_store, db, turn_results
 from app.auth import require_user
 from app.agent.harness.admin import AdminPrincipal, AuditedAdminRoute, require_admin, require_scope
@@ -1611,16 +1611,6 @@ def api_sandbox_draft(t: str = Query(...)) -> dict[str, Any]:
         }
 
 
-@app.get("/bind", include_in_schema=False)
-def bind_page():
-    return _versioned_page("bind.html")
-
-
-@app.get("/sandbox", include_in_schema=False)
-def sandbox_page():
-    return _versioned_page("sandbox.html")
-
-
 # ----- Channel ingress: Feishu (long connection preferred; HTTP fallback) + WeChat (OpenClaw) -----
 
 _channel_pool = None
@@ -1744,47 +1734,26 @@ async def webhook_openclaw_wechat(request: Request) -> dict[str, Any]:
         }
 
 
-_VERSIONED_SUFFIXES = (".html", ".js", ".css")
-
-
-def _versioned_text(path: Path) -> str:
-    """Single source of truth: VERSION file → every __APP_VERSION__ token in static assets."""
-    return path.read_text(encoding="utf-8").replace(VERSION_TOKEN, __version__)
-
-
 class VersionedStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):  # type: ignore[override]
         resp = await super().get_response(path, scope)
-        if path.replace("\\", "/").startswith("app/assets/"):
-            # The built front end names every file after a hash of its contents (app/assets/index-1a2b.js):
-            # served as they are, cached for good, revalidated never.
-            if resp.status_code == 200:
-                resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-            return resp
-        if resp.status_code == 200 and path.endswith(_VERSIONED_SUFFIXES) and isinstance(resp, FileResponse):
-            from fastapi.responses import Response as _Resp
-
-            media = resp.media_type or "text/plain"
-            return _Resp(_versioned_text(Path(resp.path)), media_type=media, headers={"Cache-Control": "no-cache"})
+        # The built front end names every file after a hash of its contents (app/assets/index-1a2b.js):
+        # served as they are, cached for good, revalidated never.
+        if path.replace("\\", "/").startswith("app/assets/") and resp.status_code == 200:
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return resp
-
-
-def _versioned_page(name: str):
-    from fastapi.responses import HTMLResponse
-
-    page = STATIC / name
-    if not page.exists():
-        raise HTTPException(404, f"static/{name} missing")
-    return HTMLResponse(_versioned_text(page))
 
 
 if STATIC.exists():
     app.mount("/static", VersionedStaticFiles(directory=str(STATIC)), name="static")
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 def index():
-    return _versioned_page("index.html")
+    # The old chat page is gone; the second brain is the only page.
+    from fastapi.responses import RedirectResponse
+
+    return RedirectResponse("/brain")
 
 
 @app.get("/brain", include_in_schema=False)
@@ -1816,24 +1785,6 @@ def main() -> None:
     host = os.getenv("HOST", "0.0.0.0")
     port = int(os.getenv("PORT", "8787"))
     uvicorn.run("app.main:app", host=host, port=port, reload=False)
-
-
-@app.get("/admin", include_in_schema=False)
-@app.get("/admin/{path:path}", include_in_schema=False)
-def admin_spa(path: str = ""):
-    from app.agent.harness.admin import admin_configured
-
-    if not admin_configured():
-        raise HTTPException(503, "管理后台未启用")
-    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-               "Referrer-Policy": "no-referrer", "Content-Security-Policy":
-               "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-               "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"}
-    if path in {"admin.js", "admin.css"}:
-        return FileResponse(STATIC / "admin" / path, headers=headers)
-    if path and path not in {"users", "routes", "prompts", "audit", "login"}:
-        raise HTTPException(404)
-    return FileResponse(STATIC / "admin" / "index.html", headers=headers)
 
 
 @app.api_route("/api/admin/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],

@@ -524,16 +524,3 @@ def test_chat_unknown_write_outcome_does_not_claim_success(uid, monkeypatch):
     response = respond(uid, 'schedule.create', '合成测试：创建任务')
     assert response['messages'][0]['content'] == '结果尚未确认，请到顶部「定时」查看任务状态，不要重复操作。'
     assert 'schedule_proposal' not in response
-
-
-@pytest.mark.parametrize('browser_tz', ['UTC', 'America/Los_Angeles'])
-def test_schedule_ui_confirmation_persistence_and_timezone(browser_tz):
-    import os
-    import subprocess
-    from pathlib import Path
-
-    result = subprocess.run(
-        ['node', 'tests/unit/schedules_ui.mjs'], cwd=Path(__file__).resolve().parents[1],
-        env={**os.environ, 'TZ': browser_tz}, capture_output=True, text=True, timeout=20,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
