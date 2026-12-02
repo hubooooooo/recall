@@ -51,7 +51,7 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 | 看日志 | `tail -f ~/RecallData/logs/com.recall.worker.log` |
 | 平台登录失效 | `python scripts/recall_login.py bilibili` |
 | Claude 登录快过期 | 在终端运行 `claude` 重新登录（自检会提前 7 天提醒） |
-| 更新代码后 | `git pull && python scripts/recall_launchd.py install` |
+| 更新代码后 | `git pull && python scripts/recall_launchd.py install`；`requirements*.txt` 有变化时，中间加一步 `bash scripts/recall_setup.sh`（装新依赖，已装的会跳过） |
 | 改了前端（`web/`）后 | `cd web && npm install && npm run build`（打包到 `static/app`，再提交；只更新代码时不需要） |
 | 停止并移除服务 | `python scripts/recall_launchd.py uninstall`（数据保留） |
 

@@ -431,6 +431,38 @@ class BrainSetting(Base):
     value_json: Mapped[str] = mapped_column(Text, default="null")
 
 
+class BrainThread(Base):
+    """A conversation with the second brain, kept here so every device shows the same history."""
+
+    __tablename__ = "brain_threads"
+    __table_args__ = (UniqueConstraint("user_id", "key", name="brain_thread_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    key: Mapped[str] = mapped_column(String(64))  # the client's conversation id (AG-UI threadId)
+    title: Mapped[str] = mapped_column(Text, default="")
+    about_item_id: Mapped[int | None] = mapped_column(Integer, default=None)  # "只问这一条" as last asked
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, index=True)
+
+
+class BrainThreadMessage(Base):
+    """One question or reply of a conversation. Replies keep their validated citations in meta."""
+
+    __tablename__ = "brain_thread_messages"
+    __table_args__ = (UniqueConstraint("user_id", "thread_id", "key", name="brain_thread_message_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    thread_id: Mapped[int] = mapped_column(Integer, index=True)
+    key: Mapped[str] = mapped_column(String(64))  # message id: the client's for questions, ours for replies
+    role: Mapped[str] = mapped_column(String(16), default="user")  # user / assistant
+    kind: Mapped[str] = mapped_column(String(16), default="text")  # text / error / stopped
+    content: Mapped[str] = mapped_column(Text, default="")
+    meta_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(), default=_now)
+
+
 class BrainDeviceToken(Base):
     """iPhone Shortcut tokens; only the SHA-256 of the token is stored."""
     __tablename__ = "brain_device_tokens"

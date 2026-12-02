@@ -9,6 +9,7 @@ every other route requires the session user to be the configured owner.
 from __future__ import annotations
 
 import ipaddress
+import logging
 import secrets
 from typing import Optional
 
@@ -20,6 +21,9 @@ from pydantic import BaseModel, Field
 from app.auth import SESSION_COOKIE, mint_user_token
 from app.brain import config, intake, owner as owner_mod
 from app.data_access import brain, brain_backlog, brain_knowledge as knowledge, brain_sync, system_scope, user_scope
+
+log = logging.getLogger("app.brain.api")
+
 
 def _no_store(response: Response) -> None:
     # Private, changing data: the home-screen app must never show a cached copy.
@@ -378,11 +382,74 @@ class AskBody(BaseModel):
     user_id: Optional[str] = None  # injected by SessionIdentityMiddleware
 
 
-@router.post("/ask")
-def ask(body: AskBody, request: Request):
-    import json
+def ask_failure(exc: Exception) -> tuple[str, str]:
+    """(kind, what to tell the owner) for an answer that failed."""
+    from app.brain import llm
+
+    kind = exc.kind if isinstance(exc, llm.BrainLLMError) else ""
+    message = {"quota": "今天的模型额度用完了", "busy": "模型正在忙别的任务，过一两分钟再问",
+               "limited": "模型额度暂时用完了（订阅限流），过一会儿再问"}.get(kind, "回答失败，请稍后再试")
+    return kind or "failed", message
+
+
+def sse_relay(request: Request, owner: str, produce):
+    """A text/event-stream response of the SSE frames that produce(stopped) yields.
+
+    One thread runs produce inside the owner's scope for the whole answer; the response only
+    relays the frames (a sync generator would hop between contexts). ``stopped`` is set once the
+    client is gone — stop pressed or page closed — which also ends the model call
+    (app.gateway.cancel). produce reports its own failures as frames; one that still raises just
+    ends the stream."""
+    import queue
+    import threading
 
     from fastapi.responses import StreamingResponse
+    from starlette.concurrency import run_in_threadpool
+
+    pending: queue.Queue = queue.Queue()
+    stopped = threading.Event()
+
+    def run():
+        from app.gateway import cancel
+
+        cancel.bind(stopped)
+        with user_scope(owner):
+            try:
+                for frame in produce(stopped):
+                    pending.put(frame)
+            except Exception:  # noqa: BLE001 - never a broken stream
+                log.exception("answer stream failed")
+            finally:
+                pending.put(None)
+
+    threading.Thread(target=run, name="brain-ask", daemon=True).start()
+
+    async def frames():
+        # Wait in short steps: a thread-pool wait cannot be cancelled, so a client that went away
+        # (stop pressed, page closed) would only be noticed after the model had finished. Moving
+        # between pages keeps the stream open, so an answer left behind still finishes.
+        try:
+            while True:
+                try:
+                    frame = await run_in_threadpool(pending.get, True, 0.5)
+                except queue.Empty:
+                    if await request.is_disconnected():
+                        return
+                    continue
+                if frame is None:
+                    return
+                yield frame
+        finally:
+            stopped.set()
+
+    return StreamingResponse(frames(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.post("/ask")
+def ask(body: AskBody, request: Request):
+    """One question, no conversation: kept for pages loaded before /agui existed."""
+    import json
 
     from app.brain import answer, llm
 
@@ -392,63 +459,23 @@ def ask(body: AskBody, request: Request):
     if not llm.configured("brain_answer"):
         raise HTTPException(503, detail={"code": "model_not_configured", "message": "问答模型没有配置"})
 
-    def failed(exc: Exception) -> dict:
-        kind = exc.kind if isinstance(exc, llm.BrainLLMError) else ""
-        message = {"quota": "今天的模型额度用完了", "busy": "模型正在忙别的任务，过一两分钟再问",
-                   "limited": "模型额度暂时用完了（订阅限流），过一会儿再问"}.get(kind, "回答失败，请稍后再试")
-        return {"type": "error", "message": message}
-
     if not body.stream:
         try:
             return ok(answer.ask(body.question, user_id=owner, item_id=body.item_id))
         except llm.BrainLLMError as exc:
-            raise HTTPException(502, detail={"code": exc.kind, "message": failed(exc)["message"]}) from None
+            raise HTTPException(502, detail={"code": exc.kind, "message": ask_failure(exc)[1]}) from None
 
-    import queue
-    import threading
+    def sse(event: dict) -> str:
+        return f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
 
-    from starlette.concurrency import run_in_threadpool
-
-    # One thread produces the events inside the owner's scope for the whole answer;
-    # the response only relays them (a sync generator would hop between contexts).
-    pending: queue.Queue = queue.Queue()
-    stopped = threading.Event()
-
-    def produce():
-        from app.gateway import cancel
-
-        cancel.bind(stopped)  # the owner pressed stop (or closed the page): end the model call too
-        with user_scope(owner):
-            try:
-                for event in answer.ask_events(body.question, user_id=owner, item_id=body.item_id):
-                    pending.put(event)
-            except Exception as exc:  # noqa: BLE001 - report as an event, never a broken stream
-                pending.put(failed(exc))
-            finally:
-                pending.put(None)
-
-    threading.Thread(target=produce, name="brain-ask", daemon=True).start()
-
-    async def events():
-        # Wait in short steps: a thread-pool wait cannot be cancelled, so a client that went away
-        # (stop pressed, page closed) would only be noticed after the model had finished. Moving
-        # between pages keeps the stream open, so an answer left behind still finishes.
+    def produce(stopped):
         try:
-            while True:
-                try:
-                    event = await run_in_threadpool(pending.get, True, 0.5)
-                except queue.Empty:
-                    if await request.is_disconnected():
-                        return
-                    continue
-                if event is None:
-                    return
-                yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
-        finally:
-            stopped.set()  # ends the model call (app.gateway.cancel) if it is still running
+            for event in answer.ask_events(body.question, user_id=owner, item_id=body.item_id):
+                yield sse(event)
+        except Exception as exc:  # noqa: BLE001 - report as an event, never a broken stream
+            yield sse({"type": "error", "message": ask_failure(exc)[1]})
 
-    return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return sse_relay(request, owner, produce)
 
 
 @router.get("/topics")
@@ -670,5 +697,7 @@ def pair_link():
     return ok({"url": owner_mod.pairing_url(), "expires_in_s": owner_mod.PAIR_TTL_S})
 
 
-# Phase 5 endpoints (digests, actions, topic clean-up, drafts) register on the same router.
+# Phase 5 endpoints (digests, actions, topic clean-up, drafts) register on the same router,
+# and so do the conversations (threads, the AG-UI run endpoint).
 from app.brain import api_wake  # noqa: E402,F401
+from app.brain import api_chat  # noqa: E402,F401

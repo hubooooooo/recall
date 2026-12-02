@@ -8,5 +8,7 @@ python-dotenv==1.2.4
 sqlalchemy==2.1.4
 sqlite-vec==0.1.9
 uvicorn[standard]==0.54.0
+# AG-UI protocol: event models and SSE encoder for /api/brain/agui (MIT; depends on pydantic only)
+ag-ui-protocol==1.0.0
 # Crawl policy file (config/crawl_policy.yaml)
 PyYAML==6.0.3

@@ -103,9 +103,9 @@ export type Citation = {
   quote: string;
 };
 
+/** What one answer run tells the page: progress lines, then the answer or an error. */
 export type AskEvent =
-  | { type: "status"; message: string }
-  | { type: "sources"; count: number; titles: string[] }
+  | { type: "status"; message: string; titles: string[] }
   | { type: "answer"; answer_zh: string; citations: Citation[]; insufficient: boolean; sources: number }
   | { type: "error"; message: string };
 
@@ -119,39 +119,85 @@ export const coverUrl = (item: { id: number; cover_url?: string }) =>
 
 // ---------------------------------------------------------------- streaming answers
 
-/** POST /ask with stream=true; yields the server's events (status → sources → answer). */
-export async function* askStream(question: string, itemId: number | null, signal: AbortSignal): AsyncGenerator<AskEvent> {
-  const res = await fetch("/api/brain/ask", {
+// The AG-UI events (https://docs.ag-ui.com) /api/brain/agui sends for one run; see app/brain/api_chat.py.
+type AguiEvent =
+  | { type: "ACTIVITY_SNAPSHOT"; activityType: string; content: { message?: string; titles?: string[] } }
+  | { type: "TEXT_MESSAGE_CONTENT"; delta: string }
+  | { type: "CUSTOM"; name: string; value: { citations?: Citation[]; insufficient?: boolean; sources?: number } }
+  | { type: "RUN_ERROR"; message: string }
+  | { type: "RUN_FINISHED" }
+  | { type: "RUN_STARTED" | "TEXT_MESSAGE_START" | "TEXT_MESSAGE_END" };
+
+/** The JSON payloads of a text/event-stream body, one per "data:" line. */
+async function* sseEvents<T>(body: ReadableStream<Uint8Array>): AsyncGenerator<T> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut: number;
+      while ((cut = buffer.indexOf("\n\n")) >= 0) {
+        const chunk = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        for (const line of chunk.split("\n")) {
+          if (line.startsWith("data: ")) {
+            try {
+              yield JSON.parse(line.slice(6)) as T;
+            } catch {
+              /* a malformed line: skip it */
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    reader.cancel().catch(() => {});  // the caller stopped reading: let the connection go
+  }
+}
+
+const randomId = () => (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`);
+
+/**
+ * Ask a question in a conversation: one AG-UI run. The server keeps the conversation under
+ * threadId and reads a follow-up against the turns it stored, so only the new question is sent.
+ * Ends with an "answer" or an "error"; a stream that ends with neither was cut off.
+ */
+export async function* runChat(
+  threadId: string, question: { id?: string; text: string }, itemId: number | null, signal: AbortSignal,
+): AsyncGenerator<AskEvent> {
+  const res = await fetch("/api/brain/agui", {
     method: "POST",
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ question, item_id: itemId ?? undefined, stream: true }),
+    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({
+      threadId, runId: randomId(), state: {}, tools: [], context: [],
+      messages: [{ id: question.id || randomId(), role: "user", content: question.text }],
+      forwardedProps: itemId === null ? {} : { item_id: itemId },
+    }),
     signal,
   });
   if (!res.ok || !res.body) {
     const data = await res.json().catch(() => ({}));
     throw new ApiError(res.status, data.detail);
   }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let cut: number;
-    while ((cut = buffer.indexOf("\n\n")) >= 0) {
-      const chunk = buffer.slice(0, cut);
-      buffer = buffer.slice(cut + 2);
-      for (const line of chunk.split("\n")) {
-        if (line.startsWith("data: ")) {
-          try {
-            yield JSON.parse(line.slice(6)) as AskEvent;
-          } catch {
-            /* a malformed line: skip it */
-          }
-        }
-      }
+  let text = "";
+  let answer: { citations?: Citation[]; insufficient?: boolean; sources?: number } = {};
+  for await (const event of sseEvents<AguiEvent>(res.body)) {
+    if (event.type === "ACTIVITY_SNAPSHOT" && event.activityType === "recall.progress") {
+      yield { type: "status", message: event.content.message || "", titles: event.content.titles || [] };
+    } else if (event.type === "TEXT_MESSAGE_CONTENT") {
+      text += event.delta;
+    } else if (event.type === "CUSTOM" && event.name === "recall.answer") {
+      answer = event.value;
+    } else if (event.type === "RUN_ERROR") {
+      yield { type: "error", message: event.message };
+      return;
+    } else if (event.type === "RUN_FINISHED") {
+      yield { type: "answer", answer_zh: text, citations: answer.citations || [], insufficient: !!answer.insufficient, sources: answer.sources || 0 };
+      return;
     }
   }
 }

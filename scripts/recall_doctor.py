@@ -93,6 +93,15 @@ def check_claude() -> None:
     report(status, "Claude Code 登录", detail)
 
 
+def check_chat() -> None:
+    try:
+        import ag_ui.core  # noqa: F401 - /api/brain/agui needs it (requirements.txt)
+    except ImportError:
+        report("✗", "对话接口", "缺少 ag-ui-protocol，提问会失败：bash scripts/recall_setup.sh")
+        return
+    report("✓", "对话接口", "ag-ui-protocol 已安装")
+
+
 def check_browser() -> None:
     try:
         import playwright  # noqa: F401
@@ -151,7 +160,8 @@ def main() -> int:
     except ImportError:
         pass
     print("Recall 自检\n")
-    for check in (check_env, check_tools, check_ollama, check_claude, check_browser, check_tailscale, check_database):
+    for check in (check_env, check_tools, check_ollama, check_claude, check_chat, check_browser, check_tailscale,
+                  check_database):
         try:
             check()
         except Exception as exc:  # noqa: BLE001 - one broken check must not hide the others

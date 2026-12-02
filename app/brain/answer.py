@@ -4,6 +4,10 @@ retrieve → answer with numbered sources → validate citations → leak guard.
 Citations that point at a missing source are dropped, quotes that are not
 verbatim in their source are cleared, and [n] markers without a valid source
 are removed from the text, so every remaining citation is checkable.
+
+A follow-up question is read against the conversation before it (design §13.8):
+the earlier turns steer the search and tell the model what "它" or "第二点" means,
+but the reply is still written from this turn's sources only.
 """
 from __future__ import annotations
 
@@ -14,10 +18,14 @@ from app.brain import backlog, llm, retrieval
 from app.brain.schemas import Answer
 from app.data_access import brain_backlog
 from app.prompts import load_prompt
-from app.tools.prompt_data import UNTRUSTED_DATA_RULE
+from app.tools.prompt_data import UNTRUSTED_DATA_RULE, data_block
 
-ANSWER_PROMPT = ("brain.answer", "v3")
+ANSWER_PROMPT = ("brain.answer", "v4")
 NO_SOURCES = "你的收藏里还没有和这个问题相关的内容。"
+HISTORY_TURNS = 3  # questions (with their replies) a follow-up is read against
+HISTORY_QUESTION_CHARS = 300
+HISTORY_REPLY_CHARS = 500  # older replies: the gist is enough
+HISTORY_LAST_REPLY_CHARS = 2400  # the latest one nearly whole: "第三点" must still be in it
 
 
 def _clock(seconds: float | None) -> str:
@@ -60,6 +68,22 @@ def build_context(found: retrieval.Retrieved) -> str:
     return "\n\n".join(lines)
 
 
+def build_history(history: list[dict]) -> str:
+    """Earlier turns as a <memory> block, oldest first; "" when there are none. Source markers
+    are removed: those numbers belonged to that turn's sources, not to this one's."""
+    turns = [t for t in history if (t.get("content") or "").strip()]
+    last_reply = max((n for n, t in enumerate(turns) if t["role"] == "assistant"), default=-1)
+    lines = []
+    for n, turn in enumerate(turns):
+        text = turn["content"].strip()
+        if turn["role"] == "assistant":
+            text = re.sub(r"\[\d+\]", "", text)
+            lines.append("答：" + text[:HISTORY_LAST_REPLY_CHARS if n == last_reply else HISTORY_REPLY_CHARS])
+        else:
+            lines.append("问：" + text[:HISTORY_QUESTION_CHARS])
+    return data_block("memory", "（这次对话里之前的问答，旧的在前）\n" + "\n".join(lines)) if lines else ""
+
+
 def validate(answer: Answer, found: retrieval.Retrieved) -> dict:
     total = len(found.passages)
     citations, seen = [], set()
@@ -79,12 +103,18 @@ def validate(answer: Answer, found: retrieval.Retrieved) -> dict:
             "insufficient": answer.insufficient or not citations}
 
 
-def ask_events(question: str, *, user_id: str, item_id: int | None = None) -> Iterator[dict]:
-    """Yield progress events, ending with {"type": "answer", ...}. Runs in the owner's scope."""
+def ask_events(question: str, *, user_id: str, item_id: int | None = None,
+               history: list[dict] | None = None) -> Iterator[dict]:
+    """Yield progress events, ending with {"type": "answer", ...}. Runs in the owner's scope.
+    history: the conversation so far, oldest first, as {role, content, items} (items: what a
+    reply cited); see brain_threads.history."""
     from app.agent.harness.guardrails import guard_text
 
+    history = (history or [])[-HISTORY_TURNS * 2:]
+    earlier = next((t["content"] for t in reversed(history) if t["role"] == "user"), "")
+    cited = next((t.get("items") or [] for t in reversed(history) if t["role"] == "assistant"), [])
     yield {"type": "status", "message": "正在你的收藏里查找…"}
-    found = retrieval.search(question, item_id=item_id)
+    found = retrieval.search(question, item_id=item_id, earlier=earlier, keep_items=cited)
     if item_id is None:
         brain_backlog.record_question(question, found.query_vector)  # read related old favourites first
     if not found.passages:
@@ -96,7 +126,8 @@ def ask_events(question: str, *, user_id: str, item_id: int | None = None) -> It
     about = f"（主题：{'、'.join(t['name'] for t in found.topics)}）" if found.topics else ""
     yield {"type": "status", "message": f"找到 {len(titles)} 条相关收藏{about}，正在整理回答…"}
     system = load_prompt(*ANSWER_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE)
-    user = f"{build_context(found)}\n\n<request>{question}</request>"
+    memory = build_history(history)
+    user = "\n\n".join(part for part in (build_context(found), memory, f"<request>{question}</request>") if part)
     result = llm.run("brain_answer", system, user, Answer, lane="realtime")
     checked = validate(result.value, found)
     checked["answer_zh"] = guard_text(checked["answer_zh"], user_id=user_id, inputs=(question,), where="brain_answer")
@@ -108,8 +139,8 @@ def ask_events(question: str, *, user_id: str, item_id: int | None = None) -> It
     yield {"type": "answer", **checked, "sources": len(found.passages), "model": result.model}
 
 
-def ask(question: str, *, user_id: str, item_id: int | None = None) -> dict:
+def ask(question: str, *, user_id: str, item_id: int | None = None, history: list[dict] | None = None) -> dict:
     final = {}
-    for event in ask_events(question, user_id=user_id, item_id=item_id):
+    for event in ask_events(question, user_id=user_id, item_id=item_id, history=history):
         final = event
     return final
