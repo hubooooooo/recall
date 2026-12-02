@@ -1,5 +1,6 @@
 """Trails (design §13.9): saved items in the order they appeared and the links between them.
 Read-only and model-free: the links are the ones the pipeline already stored."""
+import math
 import uuid
 from datetime import datetime, timezone
 
@@ -7,7 +8,8 @@ import pytest
 
 from app import db
 from app.brain import knowledge, trails
-from app.data_access import brain, brain_knowledge as kn, user_scope
+from app.data_access import brain, brain_knowledge as kn, brain_search, user_scope
+from app.gateway.embeddings import vector_blob
 
 
 @pytest.fixture
@@ -154,3 +156,102 @@ def test_item_detail_says_which_linked_items_came_before(client, auth, owner):
     links = client.get(f"/api/brain/items/{this}", headers=auth(owner)).json()["data"]["links"]
     assert [(l["other"]["id"], l["earlier"], l["rationale_zh"]) for l in links] == [
         (earlier, True, "较晚那条延伸了较早那条。"), (later, False, "较晚那条的数字比较早那条新。")]
+
+
+# ---------------------------------------------------------------- items that were not deep-read
+
+def toward(first, second=0.0):
+    """A unit vector whose cosine with the first axis is ``first`` and with the second ``second``:
+    its distance to an item lying on an axis is one minus that."""
+    return [first, second, math.sqrt(max(0.0, 1.0 - first * first - second * second))]
+
+
+def beside(parts, cosine):
+    """A unit vector at ``cosine`` to ``parts``, leaning away along an axis of its own."""
+    return [p * cosine for p in parts] + [math.sqrt(1.0 - cosine * cosine)]
+
+
+def read(title, published, parts):
+    item = add(title, published)
+    brain.set_item_vector(item, vector_blob(list(parts) + [0.0] * (1024 - len(parts))))
+    return item
+
+
+def skimmed(title, published, parts=None):
+    """An old favourite that was only skimmed: a vector of its title, no insight, topic or link."""
+    row, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex, canonical_url=f"https://e.com/{uuid.uuid4().hex}",
+                               via="import", depth="coarse")
+    brain.update_item(row["id"], title=title, stage="coarse", published_at=published)
+    if parts is not None:
+        brain.set_item_vector(row["id"], vector_blob(list(parts) + [0.0] * (1024 - len(parts))))
+    return row["id"]
+
+
+@pytest.fixture(params=["sqlite-vec", "python"])
+def library(request, owner, monkeypatch):
+    """A topic with two deep-read items on different axes, another topic, and skimmed items around
+    them; once with sqlite-vec and once with the pure-Python distances."""
+    with user_scope(owner):
+        topic, other = (knowledge.resolve_topics("ai", [{"name": n}])[0] for n in ("算力", "别的"))
+        ids = {"a": read("精读甲", day(2), toward(1.0)), "b": read("精读乙", day(6), toward(0.0, 1.0)),
+               "elsewhere": read("别的主题的精读", day(3), beside(toward(0.67, 0.62), 0.76)),  # 0.24 from 和甲乙都相近
+               "very_near": skimmed("和甲几乎一样", day(4), toward(0.75)),        # 0.25 from 甲
+               "two_near": skimmed("和甲乙都相近", day(8), toward(0.67, 0.62)),   # 0.33 from 甲, 0.38 from 乙
+               "one_near": skimmed("只和甲相近", day(5), toward(0.67)),           # 0.33 from 甲 alone
+               "far": skimmed("离得远", day(7), toward(0.55)),                    # 0.45
+               "no_vector": skimmed("还没有向量", day(1))}
+        kn.set_item_topics(ids["a"], [topic])
+        kn.set_item_topics(ids["b"], [topic])
+        kn.set_item_topics(ids["elsewhere"], [other])
+    if request.param == "python":  # after the topics exist: naming them goes through the vector index too
+        monkeypatch.setattr(brain_search, "_has_sqlite_vec", lambda session: False)
+    return {**ids, "topic": topic, "other": other, "owner": owner}
+
+
+def test_skimmed_items_hang_on_a_trail_by_closeness(library):
+    with user_scope(library["owner"]):
+        trail = trails.topic_trail(library["topic"])
+        loose, total = trails.loose_items(trail)
+        closest, counted = trails.loose_items(trail, 1)
+    assert [i["id"] for i in trail] == [library["a"], library["b"]]  # the trail proper is unchanged
+    # very close to one item, or close to two; one item at a middling distance is not enough
+    assert [i["id"] for i in loose] == [library["very_near"], library["two_near"]] and total == 2
+    assert all(i["loose"] and i["prev"] == [] and i["stage"] == "coarse" for i in loose)
+    near = loose[1]["near"]
+    assert [n["item_id"] for n in near] == [library["a"], library["b"]]
+    assert [n["distance"] for n in near] == pytest.approx([0.33, 0.38], abs=0.005)
+    assert [i["id"] for i in closest] == [library["very_near"]] and counted == 2
+
+
+@pytest.mark.parametrize("distances, hangs", [
+    ([0.29], True), ([0.31], False), ([0.34, 0.39], True), ([0.34, 0.41], False), ([0.36, 0.36], False),
+    ([0.45, 0.29, 0.9], True), ([], False),
+])
+def test_the_rule_for_hanging_on(distances, hangs):
+    assert trails.hangs_on(distances) is hangs
+
+
+def test_trail_endpoint_merges_skimmed_items_in_time_order(client, auth, library):
+    h = auth(library["owner"])
+    data = client.get(f"/api/brain/topics/{library['topic']}/trail", headers=h).json()["data"]
+    assert [(i["id"], bool(i.get("loose"))) for i in data["items"]] == [
+        (library["a"], False), (library["very_near"], True), (library["b"], False), (library["two_near"], True)]
+    assert (data["loose"], data["loose_total"], data["links"]) == (2, 2, 0)
+    none = client.get(f"/api/brain/topics/{library['topic']}/trail", params={"loose_limit": 0}, headers=h).json()["data"]
+    assert [i["id"] for i in none["items"]] == [library["a"], library["b"]] and (none["loose"], none["loose_total"]) == (0, 2)
+    assert client.get(f"/api/brain/topics/{library['topic']}/trail", params={"loose_limit": -3}, headers=h).status_code == 200
+
+
+def test_item_detail_of_a_skimmed_item_names_what_it_is_close_to(client, auth, library):
+    h = auth(library["owner"])
+    detail = lambda key: client.get(f"/api/brain/items/{library[key]}", headers=h).json()["data"]  # noqa: E731
+    two = detail("two_near")
+    # nearest first: the other topic's item (0.24), then 甲 (0.33); 乙 at 0.38 only counts towards the trail
+    assert [(s["other"]["id"], s["earlier"]) for s in two["similar"]] == [(library["elsewhere"], True), (library["a"], True)]
+    assert [s["distance"] for s in two["similar"]] == pytest.approx([0.24, 0.33], abs=0.005)
+    assert [t["id"] for t in two["trails"]] == [library["other"], library["topic"]] and two["links"] == []
+    one = detail("one_near")  # close to 甲, but hangs on no trail
+    assert [s["other"]["id"] for s in one["similar"]] == [library["a"]] and one["trails"] == []
+    assert (detail("far")["similar"], detail("far")["trails"]) == ([], [])
+    assert (detail("no_vector")["similar"], detail("no_vector")["trails"]) == ([], [])
+    assert (detail("a")["similar"], detail("a")["trails"]) == ([], [])  # deep-read items have judged links instead

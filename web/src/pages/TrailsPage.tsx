@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpDown, ChevronRight, CornerLeftDown, CornerLeftUp } from "lucide-react";
+import { ArrowLeft, ArrowUpDown, ChevronRight, CornerLeftDown, CornerLeftUp, Eye, EyeOff } from "lucide-react";
 import { Cover } from "@/components/Cover";
 import { Page, PageHeader } from "@/components/PageHeader";
 import { Badge, PlatformMark } from "@/components/ui/badge";
@@ -15,6 +15,8 @@ const PAGE = 12;
 const TOPICS_SHOWN = 14;
 const TOPICS_SHOWN_NARROW = 6;  // phones: the list of what was read comes sooner
 const FRESH_DAYS = 14;
+const LOOSE_DEFAULT = 40;  // what the server includes unless asked for more (app.brain.trails.LOOSE_PER_TOPIC)
+const ALL_LOOSE = 400;
 
 const relation = (code: string) => RELATIONS[code] || { name: code, tone: "muted" as const };
 
@@ -177,8 +179,14 @@ export function TrailPage() {
   const [params] = useSearchParams();
   const focus = /^\d+$/.test(params.get("focus") || "") ? Number(params.get("focus")) : null;
   const [itemId, openItem] = useItemParam();
+  const [allLoose, setAllLoose] = useState(false);  // every not-deep-read item hanging on, not just the closest
+  const [showLoose, setShowLoose] = useState(true);
   const { data, isLoading, error } = useQuery({
-    queryKey: ["trail", topicId], queryFn: () => api<TopicTrail>(`/topics/${topicId}/trail`), staleTime: 60_000,
+    queryKey: ["trail", topicId, allLoose],
+    queryFn: () => api<TopicTrail>(`/topics/${topicId}/trail${query({ loose_limit: allLoose ? ALL_LOOSE : null })}`),
+    staleTime: 60_000,
+    // Asking for all of them keeps the page in place; another topic starts from its own loading state.
+    placeholderData: (previous, last) => (last?.queryKey[1] === topicId ? previous : undefined),
   });
   const [newestFirst, setNewestFirst] = useState(false);
   const [lit, setLit] = useState<number | null>(focus);
@@ -198,15 +206,19 @@ export function TrailPage() {
 
   const { topic } = data;
   const titles = new Map(data.items.map((i) => [i.id, i.title || i.canonical_url]));
-  const ordered = newestFirst ? [...data.items].reverse() : data.items;
-  const first = appearedAt(data.items[0] || {}), last = appearedAt(data.items[data.items.length - 1] || {});
+  const read = data.items.filter((i) => !i.loose);
+  const looseShown = data.loose ?? 0, looseTotal = data.loose_total ?? 0;
+  const visible = showLoose ? data.items : read;
+  const ordered = newestFirst ? [...visible].reverse() : visible;
+  const first = appearedAt(visible[0] || {}), last = appearedAt(visible[visible.length - 1] || {});
   let year = 0;
   return (
     <Page>
       <Link to="/app/trails" className="inline-flex items-center gap-1 text-[13px] text-muted hover:text-ink"><ArrowLeft className="size-3.5" /> 脉络</Link>
       <div className="mt-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px] text-muted">
         {data.category && <Badge>{data.category.name}</Badge>}
-        <span>{data.items.length} 条收藏</span>
+        <span>{read.length} 条精读</span>
+        {looseTotal > 0 && <span>{looseTotal} 条未精读</span>}
         {first && last && <span>{yearMonth(first)} 至 {yearMonth(last)}</span>}
         <span>{data.links} 处前后关联</span>
       </div>
@@ -214,8 +226,24 @@ export function TrailPage() {
       {topic.description && <p className="mt-1 text-[14px] leading-relaxed text-muted">{topic.description}</p>}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" onClick={() => setNewestFirst(!newestFirst)}><ArrowUpDown /> {newestFirst ? "从晚到早" : "从早到晚"}</Button>
+        {looseTotal > 0 && (
+          <Button size="sm" variant={showLoose ? "soft" : "outline"} aria-pressed={showLoose} onClick={() => setShowLoose(!showLoose)}>
+            {showLoose ? <Eye /> : <EyeOff />} 未精读的
+          </Button>
+        )}
         <Link to={`/app/topics/${topic.id}`} className="inline-flex h-8 items-center px-2 text-[13px] text-accent-ink hover:underline">打开主题页 →</Link>
       </div>
+      {looseTotal > 0 && showLoose && (
+        <p className="mt-3 rounded-lg bg-sidebar px-3 py-2 text-[13px] leading-relaxed text-muted">
+          虚线框里是还没精读的收藏，只按相似度挂在这里，和前后内容的关系没有判断过；点开可以让它现在精读。
+          {looseShown < looseTotal ? (
+            <> 这里是最相近的 {looseShown} 条，共 {looseTotal} 条。
+              <button type="button" onClick={() => setAllLoose(true)} className="ml-1 text-accent-ink hover:underline">全部显示</button></>
+          ) : allLoose && looseTotal > LOOSE_DEFAULT ? (
+            <button type="button" onClick={() => setAllLoose(false)} className="ml-1 text-accent-ink hover:underline">只看最相近的</button>
+          ) : null}
+        </p>
+      )}
 
       {data.items.length === 0 && <p className="mt-10 text-center text-[14px] text-muted">这个主题下还没有内容。</p>}
       <ol className="mt-7">
@@ -232,8 +260,12 @@ export function TrailPage() {
                   <Rail /><div />
                 </div>
               )}
-              <TrailNode item={item} titles={titles} newestFirst={newestFirst} lit={lit === item.id} open={itemId === item.id}
-                onOpen={openItem} onJump={jump} />
+              {item.loose ? (
+                <LooseNode item={item} titles={titles} lit={lit === item.id} open={itemId === item.id} onOpen={openItem} onJump={jump} />
+              ) : (
+                <TrailNode item={item} titles={titles} newestFirst={newestFirst} lit={lit === item.id} open={itemId === item.id}
+                  onOpen={openItem} onJump={jump} />
+              )}
             </li>
           );
         })}
@@ -242,11 +274,45 @@ export function TrailPage() {
   );
 }
 
-function Rail({ dot, lit }: { dot?: boolean; lit?: boolean }) {
+function Rail({ dot, lit, hollow }: { dot?: boolean; lit?: boolean; hollow?: boolean }) {
   return (
     <div className="relative">
       <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-line-strong" />
-      {dot && <span className={cn("absolute left-1/2 top-[18px] size-[9px] -translate-x-1/2 rounded-full ring-[3px] ring-bg", lit ? "bg-accent" : "bg-ink-2")} />}
+      {dot && <span className={cn("absolute left-1/2 -translate-x-1/2 rounded-full ring-[3px] ring-bg",
+        hollow ? "top-[14px] size-[9px] border-[1.5px] border-faint bg-bg" : "top-[18px] size-[9px] bg-ink-2",
+        lit && (hollow ? "border-accent" : "bg-accent"))} />}
+    </div>
+  );
+}
+
+/** An item that was not deep-read: on the trail by similarity alone, so it shows what it is near, not what it continues. */
+function LooseNode({ item, titles, lit, open, onOpen, onJump }: {
+  item: TrailItem; titles: Map<number, string>; lit: boolean; open: boolean; onOpen: (id: number) => void; onJump: (id: number) => void;
+}) {
+  const at = appearedAt(item);
+  const date = at ? new Date(at) : null;
+  const near = item.near?.[0];
+  return (
+    <div className={COLUMNS}>
+      <div className="whitespace-nowrap pt-2.5 text-right text-[11.5px] tabular-nums text-faint sm:text-[12.5px]">{date ? `${date.getMonth() + 1}月${date.getDate()}日` : ""}</div>
+      <Rail dot hollow lit={lit} />
+      <div className="pb-4">
+        <button type="button" onClick={() => onOpen(item.id)}
+          className={cn("group block w-full rounded-xl border border-dashed border-line-strong px-3.5 py-2 text-left transition-colors hover:bg-panel",
+            lit && "border-accent/70 bg-accent-soft/40", open && "border-accent/70")}>
+          <span className="line-clamp-1 text-[14px] leading-snug text-ink-2 group-hover:text-accent-ink">{item.title || item.canonical_url}</span>
+          <span className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted">
+            <PlatformMark platform={item.platform} />
+            {item.author && <span className="max-w-40 truncate">{item.author}</span>}
+            <Badge tone="outline">未精读</Badge>
+          </span>
+        </button>
+        {near && titles.has(near.item_id) && (
+          <button type="button" onClick={() => onJump(near.item_id)} className="mt-1 block pl-1 text-left text-[12.5px] leading-relaxed text-muted hover:text-accent-ink">
+            和《{clip(titles.get(near.item_id), 30)}》相近
+          </button>
+        )}
+      </div>
     </div>
   );
 }

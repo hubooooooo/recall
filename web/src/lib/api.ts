@@ -87,6 +87,8 @@ export type ItemDetail = {
   topics: TopicRef[];
   concepts: { id: number; name: string }[];
   links: ItemLink[];
+  similar?: SimilarItem[];                 // not deep-read: what it is close to, in place of links
+  trails?: { id: number; name: string }[];  // not deep-read: the topics whose trail it hangs on
   transcript: { start: number; end: number; text: string }[];
   body_text: string;
   transcript_source: string;
@@ -227,13 +229,18 @@ export type TopicDetail = {
 
 // Trails (app/brain/api_trails.py): items in the order they appeared, and the links between them.
 export type TrailLink = { link_id: number; item_id: number; relation: string; strength: number; rationale_zh: string };
-export type TrailItem = Item & { prev: TrailLink[]; outside: number };
+/** loose: not deep-read, hung on the trail by similarity alone; near: the trail's deep-read items it is closest to. */
+export type TrailItem = Item & { prev: TrailLink[]; outside: number; loose?: boolean; near?: { item_id: number; distance: number }[] };
 export type TopicTrail = {
   topic: { id: number; name: string; description: string; item_count: number; category_code: string };
   category: { code: string; name: string } | null;
   items: TrailItem[];
   links: number;
+  loose?: number;        // loose items included
+  loose_total?: number;  // loose items there are
 };
+/** For an item that was not deep-read: a deep-read item it sits close to. */
+export type SimilarItem = { other: Item; distance: number; earlier: boolean };
 export type FeedLink = { link_id: number; item: Item; relation: string; strength: number; rationale_zh: string };
 export type FeedItem = Item & {
   read_at: string | null; recall_note_zh: string; prev: FeedLink[]; next: FeedLink[]; prev_count: number; next_count: number;

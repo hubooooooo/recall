@@ -176,6 +176,81 @@ def knn_concepts(blob: bytes, k: int = 5) -> list[dict]:
         return [{"concept_id": r.id, "distance": float(d)} for r, d in rows]
 
 
+def item_vectors(item_ids) -> dict[int, bytes]:
+    """The stored vector of each listed item (items without one are left out)."""
+    _owner()
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return {}
+    with memory_session() as session:
+        rows = session.execute(select(BrainItemVector.item_id, BrainItemVector.embedding)
+                               .where(BrainItemVector.item_id.in_(ids), BrainItemVector.embedding.is_not(None))).all()
+        return {int(item_id): blob for item_id, blob in rows}
+
+
+PROBES_PER_SCAN = 32
+
+
+def distances_at_stage(probes: dict[int, bytes], *, stage: str, max_distance: float) -> dict[int, dict[int, float]]:
+    """Every item at ``stage`` against a set of vectors: {item_id: {probe key: cosine distance}},
+    keeping only distances within max_distance (items with none are left out).
+
+    One scan of the item vectors per PROBES_PER_SCAN probes; a join of the vector table with
+    itself is not possible here (the data layer does not scope aliases of a private table)."""
+    _owner()
+    keys = list(probes)
+    out: dict[int, dict[int, float]] = {}
+    if not keys:
+        return out
+    with memory_session() as session:
+        staged = (BrainItemVector.embedding.is_not(None), BrainItem.stage == stage)
+        if _has_sqlite_vec(session):
+            for start in range(0, len(keys), PROBES_PER_SCAN):
+                batch = keys[start:start + PROBES_PER_SCAN]
+                columns = [func.vec_distance_cosine(BrainItemVector.embedding, probes[key]).label(f"d{n}")
+                           for n, key in enumerate(batch)]
+                rows = session.execute(select(BrainItemVector.item_id, *columns)
+                                       .join(BrainItem, BrainItem.id == BrainItemVector.item_id).where(*staged)).all()
+                for row in rows:
+                    for key, distance in zip(batch, row[1:]):
+                        if distance is not None and distance <= max_distance:
+                            out.setdefault(int(row[0]), {})[key] = float(distance)
+            return out
+        unpacked = {key: struct.unpack("<1024f", blob) for key, blob in probes.items()}
+        rows = session.execute(select(BrainItemVector.item_id, BrainItemVector.embedding)
+                               .join(BrainItem, BrainItem.id == BrainItemVector.item_id).where(*staged)).all()
+        for item_id, blob in rows:
+            vector = struct.unpack("<1024f", blob)
+            for key, probe in unpacked.items():
+                distance = _cos_dist(probe, vector)
+                if distance <= max_distance:
+                    out.setdefault(int(item_id), {})[key] = distance
+        return out
+
+
+def nearest_at_stage(blob: bytes, *, stage: str, k: int = 20, max_distance: float | None = None,
+                     exclude_item_id: int | None = None) -> list[dict]:
+    """Nearest items at ``stage`` by item vector: [{item_id, distance}], nearest first."""
+    _owner()
+    predicates = [BrainItemVector.embedding.is_not(None), BrainItem.stage == stage]
+    if exclude_item_id:
+        predicates.append(BrainItemVector.item_id != exclude_item_id)
+    with memory_session() as session:
+        if _has_sqlite_vec(session):
+            distance = func.vec_distance_cosine(BrainItemVector.embedding, blob).label("distance")
+            rows = session.execute(select(BrainItemVector.item_id, distance)
+                                   .join(BrainItem, BrainItem.id == BrainItemVector.item_id).where(*predicates)
+                                   .order_by(distance, BrainItemVector.item_id).limit(k)).all()
+            found = [(int(i), float(d)) for i, d in rows]
+        else:
+            query = struct.unpack("<1024f", blob)
+            rows = session.execute(select(BrainItemVector.item_id, BrainItemVector.embedding)
+                                   .join(BrainItem, BrainItem.id == BrainItemVector.item_id).where(*predicates)).all()
+            found = sorted(((int(i), _cos_dist(query, struct.unpack("<1024f", b))) for i, b in rows),
+                           key=lambda p: (p[1], p[0]))[:k]
+    return [{"item_id": i, "distance": d} for i, d in found if max_distance is None or d <= max_distance]
+
+
 def item_distances(blob: bytes, item_ids) -> dict[int, float]:
     """Cosine distance from blob to each listed item's vector (items without one are left out)."""
     _owner()
