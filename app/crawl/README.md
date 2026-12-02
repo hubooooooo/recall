@@ -41,9 +41,9 @@ are process-wide. Multi-host deployments need a shared quota/rate service.
 ## Optional dependencies and Python 3.10
 
 Core import does not import any heavy parser. Missing extras return
-`not_configured`; web/search kinds try their ordered fallbacks. Install optional
-parsers/browser from `requirements-crawl.txt`; Crawl4AI additionally needs its
-Playwright Chromium installation. No browsers or dependencies are installed by
+`not_configured`; web/search kinds try their ordered fallbacks. Recall installs
+none of the optional parsers (trafilatura, crawl4ai): articles go through the
+`web` route's jina fallback. No browsers or dependencies are installed by
 application import or tool execution.
 
 The pinned [Crawl4AI 0.6.3](https://pypi.org/project/Crawl4AI/0.6.3/) supports Python

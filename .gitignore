@@ -13,21 +13,11 @@ dist/
 build/
 .pytest_cache/
 .mypy_cache/
-docs/feishu_create*.json
-docs/wb_preview/
-docs/feishu_create.json
-docs/feishu_create_v2.json
 
-data/
 *.log
-data/feishu_ws.log
 
 # Golden reports
 golden-report.*
-
-# Generated intent artifacts (python scripts/embed_intents.py / calibrate_intents.py)
-intents/exemplar-vectors.json
-intents/calibration-report.json
 
 # new front end (web/): dependencies stay local; the build lands in static/app
 web/node_modules/

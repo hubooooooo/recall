@@ -153,7 +153,3 @@ def item_distances(blob: bytes, item_ids) -> dict[int, float]:
         return {r.item_id: float(d) for r, d in rows}
 
 
-def done_item_count() -> int:
-    _owner()
-    with memory_session() as session:
-        return session.scalar(select(func.count(BrainItem.id)).where(BrainItem.stage == "done")) or 0

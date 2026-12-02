@@ -8,7 +8,7 @@
 - ``gliner`` — GLiNER (``GLINER_MODEL``, default ``urchade/gliner_multi_pii-v1``).
 - ``auto`` — presidio, then gliner, then regex.
 
-ML backends are optional installs (``requirements-pii.txt``). If one cannot load
+ML backends are optional installs (presidio-analyzer or gliner; Recall ships neither). If one cannot load
 or raises, detection silently falls back to regex for that call and the reason is
 reported by ``backend_info()``.
 """

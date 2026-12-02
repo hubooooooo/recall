@@ -411,17 +411,6 @@ def ask(body: AskBody):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-# ------------------------------------------------------------ dashboard helpers
-
-@router.get("/links/recent")
-def recent_links(limit: int = 12):
-    owner_mod.require_owner()
-    links = brain.recent_links(limit=max(1, min(limit, 50)))
-    items = brain.get_items({l["src_item_id"] for l in links} | {l["dst_item_id"] for l in links})
-    return ok([{**l, "src": items.get(l["src_item_id"]), "dst": items.get(l["dst_item_id"])}
-               for l in links if l["src_item_id"] in items and l["dst_item_id"] in items])
-
-
 @router.get("/topics")
 def topics():
     owner_mod.require_owner()
@@ -611,17 +600,6 @@ def push_subscribe(body: SubscribeBody):
     if not body.endpoint.startswith("https://") or not {"p256dh", "auth"} <= set(body.keys):
         raise HTTPException(422, detail={"code": "bad_subscription", "message": "订阅信息不完整"})
     brain.save_push_subscription(body.endpoint, body.keys, body.device_name or "设备")
-    return ok({"devices": _devices()})
-
-
-class UnsubscribeBody(BaseModel):
-    endpoint: str = Field(min_length=10, max_length=2000)
-
-
-@router.delete("/push/subscribe")
-def push_unsubscribe(body: UnsubscribeBody):
-    owner_mod.require_owner()
-    brain.delete_push_subscription(body.endpoint)
     return ok({"devices": _devices()})
 
 
