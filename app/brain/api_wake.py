@@ -35,17 +35,6 @@ def digests(kind: Optional[str] = None, limit: int = 30):
     return ok([{k: v for k, v in d.items() if k != "payload"} for d in rows])
 
 
-@router.get("/digests/latest")
-def latest_digest():
-    """The newest daily digest and weekly summary, for the home page."""
-    owner_mod.require_owner()
-    out = {}
-    for kind in ("daily", "weekly"):
-        rows = wake.list_digests(kind, limit=1)
-        out[kind] = {k: v for k, v in rows[0].items() if k != "payload"} if rows else None
-    return ok(out)
-
-
 @router.get("/digests/{digest_id}")
 def digest_detail(digest_id: int):
     owner_mod.require_owner()

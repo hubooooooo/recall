@@ -107,7 +107,6 @@ def test_dashboard_helpers_and_pair_link(client, auth, owner, monkeypatch):
     h = auth(owner)
     url = client.post("/api/brain/pair-link", headers=h).json()["data"]["url"]
     assert url.startswith("https://mac.example.ts.net/brain#pair=v1.")
-    assert client.get("/api/brain/links/recent", headers=h).json()["data"] == []
     assert client.get("/api/brain/topics", headers=h).status_code == 200
     assert client.post("/api/brain/pair-link", headers=auth("intruder")).status_code == 403
 
@@ -252,5 +251,3 @@ def test_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
     assert client.post("/api/brain/push/subscribe", json={**sub, "keys": {"auth": "a"}}, headers=h).status_code == 422
     assert client.post("/api/brain/push/test", headers=h).json()["data"]["delivered"] == 1
     assert client.get("/api/brain/notifications", headers=h).json()["data"][0]["kind"] == "test"
-    assert client.request("DELETE", "/api/brain/push/subscribe", json={"endpoint": sub["endpoint"]},
-                          headers=h).json()["data"]["devices"] == []

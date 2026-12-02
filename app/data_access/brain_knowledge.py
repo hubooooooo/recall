@@ -71,12 +71,6 @@ def add_concept_aliases(concept_id: int, aliases: Iterable[str]) -> None:
             row.aliases_json = _dumps(sorted(have | new))
 
 
-def set_concept_embedding(concept_id: int, blob: bytes) -> None:
-    _owner()
-    with write_session() as session:
-        session.execute(update(BrainConcept).where(BrainConcept.id == concept_id).values(embedding=blob))
-
-
 def set_item_concepts(item_id: int, concept_ids: Iterable[int]) -> None:
     """Replace an item's concepts and refresh the affected concepts' item counts."""
     uid = _owner()
@@ -280,15 +274,6 @@ def topic_items(topic_id: int) -> list[dict]:
                                .where(BrainItemTopic.topic_id == topic_id)
                                .order_by(BrainItem.collected_at.desc(), BrainItem.id.desc())).all()
         return [{**_row(item), "joined_at": _utc(joined)} for item, joined in rows]
-
-
-def mark_topics_stale(topic_ids: Iterable[int]) -> None:
-    ids = sorted({int(t) for t in topic_ids})
-    if not ids:
-        return
-    _owner()
-    with write_session() as session:
-        session.execute(update(BrainTopic).where(BrainTopic.id.in_(ids)).values(page_stale=1))
 
 
 def stale_topics(limit: int = 40, *, min_items: int = 2) -> list[dict]:

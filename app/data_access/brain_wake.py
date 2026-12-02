@@ -6,7 +6,7 @@ Acts for current_user(); call inside user_scope(owner).
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from sqlalchemy import delete, func, select, update
@@ -90,12 +90,6 @@ def list_actions(status: str = "open", *, limit: int = 50, offset: int = 0) -> l
         else:
             query = query.order_by(BrainAction.done_at.desc(), BrainAction.id.desc())
         return _with_items(session, session.scalars(query.offset(offset).limit(limit)).all())
-
-
-def get_action(action_id: int) -> dict | None:
-    _owner()
-    with memory_session() as session:
-        return _row(session.get(BrainAction, action_id))
 
 
 def set_action_status(action_id: int, status: str, *, now: datetime | None = None) -> dict | None:
@@ -367,5 +361,3 @@ def void_proposals_for_topic(topic_id: int) -> None:
                 row.status, row.decided_at = "void", _now()
 
 
-def since_days(days: int, now: datetime | None = None) -> datetime:
-    return (now or _now()) - timedelta(days=days)

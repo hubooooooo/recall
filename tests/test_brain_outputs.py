@@ -221,8 +221,8 @@ def test_digest_action_and_settings_endpoints(client, auth, api_owner):
         daily = wake.save_digest("daily", "2026-11-30", "今天的标题", {"headline": "今天的标题", "picks": []})
         weekly = wake.save_digest("weekly", "2026-W48", "本周", {"headline": "本周", "gains": []})
         wake.add_proposal("rename", "edu", {"topic": 1, "old_name": "a", "name": "b"}, "理由")
-    latest = client.get("/api/brain/digests/latest", headers=headers).json()["data"]
-    assert latest["daily"]["id"] == daily["id"] and latest["weekly"]["id"] == weekly["id"]
+    listing = client.get("/api/brain/digests", headers=headers).json()["data"]
+    assert {d["id"] for d in listing} == {daily["id"], weekly["id"]} and all("payload" not in d for d in listing)
     detail = client.get(f"/api/brain/digests/{weekly['id']}", headers=headers).json()["data"]
     assert detail["headline"] == "本周" and detail["proposals"][0]["category"] == "教育与内容创作"
     queued = client.post("/api/brain/digests", json={"kind": "daily"}, headers=headers).json()["data"]

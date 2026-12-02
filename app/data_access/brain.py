@@ -809,31 +809,12 @@ def save_links(src_item_id: int, links: list[dict]) -> int:
         return n
 
 
-def links_among(item_ids: Iterable[int]) -> list[dict]:
-    """Links whose both ends are in the given items (e.g. one topic's), strongest first."""
-    ids = sorted({int(i) for i in item_ids})
-    if not ids:
-        return []
-    _owner()
-    with memory_session() as session:
-        rows = session.scalars(select(BrainLink).where(BrainLink.src_item_id.in_(ids), BrainLink.dst_item_id.in_(ids))
-                               .order_by(BrainLink.strength.desc(), BrainLink.id)).all()
-        return [_row(r) for r in rows]
-
-
 def links_for(item_id: int) -> list[dict]:
     _owner()
     with memory_session() as session:
         rows = session.scalars(select(BrainLink).where(or_(BrainLink.src_item_id == item_id,
                                                            BrainLink.dst_item_id == item_id))
                                .order_by(BrainLink.strength.desc())).all()
-        return [_row(r) for r in rows]
-
-
-def recent_links(*, limit: int = 20) -> list[dict]:
-    _owner()
-    with memory_session() as session:
-        rows = session.scalars(select(BrainLink).order_by(BrainLink.id.desc()).limit(limit)).all()
         return [_row(r) for r in rows]
 
 

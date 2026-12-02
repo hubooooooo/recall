@@ -378,13 +378,3 @@ def make_session_factory(engine, *, system_engine=None):
                         info={"system_engine": system_engine})
 
 
-@contextmanager
-def migration_session(engine):
-    """Join speculative writes, otherwise bind a scoped migration to its DB."""
-    from app.db import _memory_session
-    existing = _memory_session.get()
-    if existing is not None:
-        yield existing
-    else:
-        with ScopedSession(engine) as session, session.begin():
-            yield session
