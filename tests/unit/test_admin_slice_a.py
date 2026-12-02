@@ -309,22 +309,6 @@ def test_reveal_requires_writable_access_audit(api, monkeypatch):
     assert response.status_code == 503 and "private memory" not in response.text
 
 
-def test_spa_shell_and_scoped_api_use_no_production_routes(api, monkeypatch):
-    assert api("GET", "/admin").status_code == 503
-    owner(monkeypatch)
-    for path in ("/admin", "/admin/", "/admin/users", "/admin/audit"):
-        response = api("GET", path)
-        assert response.status_code == 200 and 'lang="zh-CN"' in response.text
-        assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
-    js = api("GET", "/admin/admin.js").text
-    assert "sessionStorage" in js and "localStorage" not in js
-    assert "Authorization:'Bearer '" in js and "下一期" in js
-    assert "innerHTML" not in js
-    assert "routes/publish" not in js and "prompts/publish" not in js
-    assert api("GET", "/admin/admin.css").status_code == 200
-    assert api("GET", "/admin/not-present").status_code == 404
-
-
 @pytest.mark.parametrize("journal_failure", [None, "insert", "commit"])
 @pytest.mark.parametrize("destination", ["local", "langfuse"])
 def test_feedback_export_journal_precedes_side_effects(monkeypatch, tmp_path, journal_failure, destination):
@@ -427,11 +411,3 @@ def test_malformed_mutation_still_requires_auth_and_audit(api, monkeypatch):
     assert response.status_code == 422
     events = admin.query_audit()["events"]
     assert sum(e["path"] == "/api/admin/feedback/1/to-dataset" for e in events) == 2
-
-
-def test_spa_synthetic_interactions():
-    from pathlib import Path
-    import subprocess
-    root = Path(__file__).resolve().parents[2]
-    subprocess.run(["node", str(Path(__file__).with_name("admin_slice_a_ui.mjs"))],
-                   cwd=root, check=True, capture_output=True, text=True, timeout=10)

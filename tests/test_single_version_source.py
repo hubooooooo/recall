@@ -25,14 +25,8 @@ def test_no_hardcoded_versions_in_sources():
     assert not offenders, offenders
 
 
-def test_health_and_pages_serve_file_version(client):
+def test_health_serves_file_version(client):
     assert client.get("/health").json()["version"] == VERSION
-    html = client.get("/").text
-    assert "__APP_VERSION__" not in html
-    assert f'content="{VERSION}"' in html and f"?v={VERSION}" in html and f"v{VERSION}" in html
-    js = client.get("/static/js/app.js").text
-    assert "__APP_VERSION__" not in js and f"?v={VERSION}" in js
-    for page in ("/bind", "/sandbox"):
-        r = client.get(page)
-        if r.status_code == 200:
-            assert "__APP_VERSION__" not in r.text
+    # The old chat page is gone: / leads to the second brain.
+    r = client.get("/", follow_redirects=False)
+    assert r.status_code in (302, 307) and r.headers["location"] == "/brain"
