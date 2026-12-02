@@ -62,7 +62,19 @@ export function markAnswerPending(id: string, on: boolean) {
   if (on) pending.add(id); else pending.delete(id);
   listeners.forEach((fn) => fn());
 }
-export function saveFinishedAnswer(record: ChatRecord) {
-  finished.set(record.id, finishedRevision(record.id) + 1);
-  saveChat(record);
+// The answer's own history is a snapshot from when it was asked; the stored conversation may have
+// grown since (another answer that finished in the background). Merge by message id into the latest
+// copy instead of writing the snapshot back, so nothing saved in between is lost.
+export function saveFinishedAnswer(
+  id: string, history: ThreadMessageLike[], answer: ThreadMessageLike, fields: Pick<ChatRecord, "title" | "aboutItem">,
+) {
+  const latest = getChat(id);
+  const messages = [...(latest?.messages || [])];
+  const known = new Set(messages.map((m) => m.id).filter(Boolean));
+  for (const m of history) {
+    if (!m.id || !known.has(m.id)) { messages.push(m); if (m.id) known.add(m.id); }
+  }
+  messages.push(answer);
+  finished.set(id, finishedRevision(id) + 1);
+  saveChat({ ...latest, id, title: latest?.title || fields.title, aboutItem: latest?.aboutItem ?? fields.aboutItem, updatedAt: Date.now(), messages });
 }

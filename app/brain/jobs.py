@@ -28,6 +28,7 @@ MAINTENANCE = ("topic_page", "review", "backfill", "sync", "diagnose", "import",
                "digest", "remind", "organize", "output", "backup")
 ALL_KINDS = PIPELINE + MAINTENANCE
 BUSY_DELAY_S = (180, 300)  # every model slot taken: try again in 3-5 minutes, spread out
+BROWSER_BUSY_DELAY_S = (120, 240)  # another task holds the collection browser / ego lite
 LIMITED_DELAY_S = (1800, 2400)  # the provider rate-limits (Claude usage limit): try again in 30-40 minutes
 RUNNING_STAGE = {"fetch": "fetching", "transcribe": "transcribing", "understand": "understanding",
                  "embed": "embedding", "link": "linking", "coarse": "embedding"}
@@ -73,6 +74,7 @@ def seconds_until_tomorrow() -> int:
 
 def run_job(job: dict) -> str:
     """Run one leased job inside the owner's scope; returns its outcome for logging."""
+    from app.brain.collectors.browser import BrowserBusy
     from app.brain.llm import BrainLLMError
 
     kind, item_id = job["kind"], job.get("item_id")
@@ -112,10 +114,21 @@ def run_job(job: dict) -> str:
         return _failed(job, exc, permanent=not exc.retryable)
     except Permanent as exc:
         return _failed(job, exc, permanent=True)
+    except BrowserBusy as exc:
+        # The collection browser or ego lite is held by a long sync/import: wait, don't spend attempts.
+        brain.defer_job(job["id"], random.randint(*BROWSER_BUSY_DELAY_S), str(exc))
+        if item_id is not None:
+            brain.update_item(item_id, stage="queued", error="")
+        return "deferred"
     except Exception as exc:  # noqa: BLE001 - every failure is recorded on the job
         log.warning("brain job %s (%s) failed: %s", job["id"], kind, type(exc).__name__)
         return _failed(job, exc, permanent=False)
     brain.finish_job(job["id"])
+    if item_id is not None and brain.get_item(item_id) is None:
+        # Deleted while this job ran (a model call takes a while): drop what the job just wrote
+        # (insight, topics, chunks, vectors…) and queue nothing more.
+        brain.purge_orphan_rows(item_id)
+        return "gone"
     if item_id is not None:
         if next_kind:
             brain.enqueue_job(next_kind, item_id=item_id, lane=job["lane"], priority=job["priority"])

@@ -105,8 +105,8 @@ function ChatThread({ chatId }: { chatId: string }) {
         }
         inflight.current = false;
         if (!mounted.current) {
-          saveFinishedAnswer({ id: chatId, title: titleOf(history), updatedAt: Date.now(), aboutItem: about.current,
-            messages: [...history, { role: "assistant", content: final as ThreadMessageLike["content"] }] });
+          saveFinishedAnswer(chatId, history, { id: newChatId(), role: "assistant", content: final as ThreadMessageLike["content"] },
+            { title: titleOf(history), aboutItem: about.current });
           markAnswerPending(chatId, false);
         }
         push(final, true);
@@ -139,12 +139,16 @@ function ChatThread({ chatId }: { chatId: string }) {
   // Arrived with a question (from search): ask it right away.
   useEffect(() => {
     const q = params.get("q");
-    if (q && !record) {
+    if (q && !record && !isAnswerPending(chatId)) {
       runtime.thread.append(q);
       setParams((p) => { const n = new URLSearchParams(p); n.delete("q"); return n; }, { replace: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // An answer from an earlier visit is still on its way: no new question until it lands (the page
+  // reloads with it then), so the two never race to save the conversation.
+  const pending = isAnswerPending(chatId);
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -152,19 +156,19 @@ function ChatThread({ chatId }: { chatId: string }) {
         <MobileChatBar current={chatId} />
         <ThreadPrimitive.Viewport className="scroll-quiet flex flex-1 flex-col overflow-y-auto">
           <div className="mx-auto w-full max-w-[780px] flex-1 px-4 pt-8 sm:px-6">
-            {isAnswerPending(chatId) && (
+            {pending && (
               <p className="mb-4 flex items-center gap-2 rounded-lg bg-sidebar px-3 py-2 text-[13.5px] text-muted">
                 <LoaderCircle className="size-4 animate-spin text-accent" /> 上一个问题还在回答，答完会自动出现在这里
               </p>
             )}
-            <ThreadPrimitive.Empty><Welcome /></ThreadPrimitive.Empty>
+            {!pending && <ThreadPrimitive.Empty><Welcome /></ThreadPrimitive.Empty>}
             <ThreadPrimitive.Messages>
               {({ message }) => (message.role === "user" ? <UserMessage /> : <AssistantMessage />)}
             </ThreadPrimitive.Messages>
           </div>
           <ThreadPrimitive.ViewportFooter className="sticky bottom-0 bg-gradient-to-t from-bg via-bg/95 to-bg/0 pt-6">
             <div className="mx-auto w-full max-w-[780px] px-4 pb-4 sm:px-6">
-              <Composer about={about} />
+              <Composer about={about} pending={pending} />
             </div>
           </ThreadPrimitive.ViewportFooter>
         </ThreadPrimitive.Viewport>
@@ -301,7 +305,7 @@ function SourcesPart({ data }: { data: { citations: Citation[] } }) {
 
 // ---------------------------------------------------------------- composer
 
-function Composer({ about }: { about: React.MutableRefObject<number | null> }) {
+function Composer({ about, pending }: { about: React.MutableRefObject<number | null>; pending: boolean }) {
   const [params, setParams] = useSearchParams();
   const [aboutId, setAboutId] = useState(about.current);
   const { data, isError } = useQuery({ queryKey: ["item", aboutId], queryFn: () => api<ItemDetail>(`/items/${aboutId}`), enabled: aboutId !== null, retry: false });
@@ -321,10 +325,12 @@ function Composer({ about }: { about: React.MutableRefObject<number | null> }) {
         </div>
       )}
       <ComposerPrimitive.Root className="flex items-end gap-2 rounded-2xl border border-line-strong bg-panel p-2 shadow-[0_4px_20px_rgba(0,0,0,.05)] focus-within:border-accent/50">
-        <ComposerPrimitive.Input rows={1} autoFocus placeholder="问问你的收藏…"
+        <ComposerPrimitive.Input rows={1} autoFocus disabled={pending} placeholder={pending ? "上一个问题还在回答，答完再问" : "问问你的收藏…"}
           className="max-h-40 min-h-10 flex-1 resize-none bg-transparent px-2.5 py-2 text-[15px] leading-relaxed text-ink outline-none placeholder:text-faint" />
         <ThreadPrimitive.If running={false}>
-          <ComposerPrimitive.Send asChild><Button size="icon" variant="default" aria-label="发送"><ArrowUp /></Button></ComposerPrimitive.Send>
+          {pending
+            ? <Button size="icon" variant="default" aria-label="发送" disabled><ArrowUp /></Button>
+            : <ComposerPrimitive.Send asChild><Button size="icon" variant="default" aria-label="发送"><ArrowUp /></Button></ComposerPrimitive.Send>}
         </ThreadPrimitive.If>
         <ThreadPrimitive.If running>
           <ComposerPrimitive.Cancel asChild><Button size="icon" variant="outline" aria-label="停止"><Square className="fill-current" /></Button></ComposerPrimitive.Cancel>

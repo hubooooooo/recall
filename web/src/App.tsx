@@ -5,11 +5,33 @@ import { ChatIndex, ChatPage } from "@/pages/ChatPage";
 import { LibraryPage } from "@/pages/LibraryPage";
 
 // Chat and the library load with the app; the other pages (graph, charts…) load when first opened.
-// After a new build the old page's files are gone: reload once to pick up the new build.
+// A page that fails to load is either a network blip or an old build whose files were pruned. Only
+// the latter is fixed by reloading: ask for the current page and compare its entry file with ours.
+// Otherwise the error reaches PageError, which offers a retry.
+const ENTRY = /\/static\/app\/assets\/index-[\w-]+\.js/;
+const loadedEntry = () =>
+  Array.from(document.querySelectorAll<HTMLScriptElement>("script[type=module][src]")).map((s) => s.src.match(ENTRY)?.[0]).find(Boolean);
+
+async function buildChanged(): Promise<boolean> {
+  try {
+    const res = await fetch("/app", { cache: "no-store", credentials: "same-origin" });
+    if (!res.ok) return false;
+    const current = (await res.text()).match(ENTRY)?.[0];
+    const mine = loadedEntry();
+    return Boolean(current && mine && current !== mine);
+  } catch {
+    return false;  // offline: reloading would not help
+  }
+}
+
 const page = <K extends string>(load: () => Promise<Record<K, React.ComponentType>>, name: K) =>
-  lazy(() => load().then((m) => ({ default: m[name] }), (err) => {
+  lazy(() => load().then((m) => ({ default: m[name] }), async (err) => {
     const last = Number(sessionStorage.getItem("recall.reloadedAt") || 0);
-    if (Date.now() - last > 30_000) { sessionStorage.setItem("recall.reloadedAt", String(Date.now())); location.reload(); }
+    if (Date.now() - last > 30_000 && await buildChanged()) {
+      sessionStorage.setItem("recall.reloadedAt", String(Date.now()));
+      location.reload();
+      return new Promise<never>(() => {});  // keep the loading state until the page goes away
+    }
     throw err;
   }));
 const GraphPage = page(() => import("@/pages/GraphPage"), "GraphPage");

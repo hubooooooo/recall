@@ -47,6 +47,9 @@ def plist(label: str, spec: dict) -> bytes:
         "Label": label, "ProgramArguments": spec["args"], "WorkingDirectory": str(ROOT),
         "EnvironmentVariables": spec["env"], "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False}, "ThrottleInterval": 30,
+        # On stop the worker lets running jobs finish (a model call takes up to ~3 minutes);
+        # launchd's default 20 s would kill them half-way.
+        "ExitTimeOut": 180,
         "StandardOutPath": str(logs / f"{label}.log"), "StandardErrorPath": str(logs / f"{label}.log"),
     })
 

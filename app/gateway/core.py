@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 import re
@@ -14,6 +15,8 @@ from pydantic import BaseModel, ValidationError
 
 from app.gateway import limiter, providers, usage
 from app.gateway.config import GatewayConfig, ModelSpec, get_config
+
+log = logging.getLogger("app.gateway")
 
 _now = time.monotonic
 _sleep = time.sleep
@@ -210,6 +213,8 @@ def _run_chain(
             from app.agent.harness.redact import redact_text
 
             res.last_error = redact_text(f"{spec.id}:{err}", max_len=200)
+            if err.kind != "busy":  # the usage line has only the kind; the reason is needed to fix it
+                log.warning("%s attempt %d failed: %s", task or tier, attempt, res.last_error)
             if err.kind == "schema":
                 if schema_failures < 2:
                     continue

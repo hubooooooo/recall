@@ -80,8 +80,9 @@ def test_search_returns_the_matching_items_with_their_passage(client, auth, owne
         b = add("bilibili", title="Ollama 入门")
         items = brain.get_items([a, b])
 
-    def fake_search(query, *, max_items=6, chunks_per_item=2, item_id=None):
+    def fake_search(query, *, max_items=6, chunks_per_item=2, item_id=None, survey=True):
         assert max_items == 20 and chunks_per_item == 1
+        assert survey is False  # the page asked for 20: a "what do I know" query must not cut it to 10
         return retrieval.Retrieved(items=items, passages=[
             retrieval.Passage(item_id=b, kind="chunk", text="用 Ollama 在本机运行模型", t_start=65.0),
             retrieval.Passage(item_id=a, kind="summary", text="摘要：本地部署"),
@@ -133,3 +134,19 @@ def test_the_committed_build_matches_the_source_layout():
     index = (ROOT / "static" / "app" / "index.html").read_text(encoding="utf-8")
     for ref in re.findall(r'(?:src|href)="/static/app/(assets/[^"]+)"', index):
         assert (ROOT / "static" / "app" / ref).exists(), ref
+
+
+def test_list_and_number_edges_answer_cleanly(client, auth, owner):
+    h = auth(owner)
+    assert client.get("/api/brain/items", params={"limit": 0}, headers=h).status_code == 200
+    with user_scope(owner):
+        for _ in range(3):
+            add("bilibili", title="分页")
+    page = client.get("/api/brain/items", params={"limit": 500}, headers=h).json()["data"]
+    assert page["next_before_id"] is None and len(page["items"]) <= 200
+    huge = 10 ** 20
+    assert client.get(f"/api/brain/items/{huge}", headers=h).status_code == 400
+    assert client.get("/api/brain/items", params={"before_id": huge}, headers=h).status_code == 400
+    r = client.patch("/api/brain/settings/push", content='{"daily": {"hour": 1e999}}',
+                     headers={**h, "Content-Type": "application/json"})
+    assert r.status_code == 400

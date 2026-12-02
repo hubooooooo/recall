@@ -155,6 +155,33 @@ def test_changed_api_is_diagnosed_then_pushed(env, monkeypatch):
     assert view["diagnosis"]["cause_zh"] == "字段改名" and view["error_kind"] == "schema_changed"
 
 
+def test_a_failure_episode_is_diagnosed_once(env, monkeypatch):
+    """A source that never worked fails the same way every sync: one diagnosis, not one per sync."""
+    fake, src, pushes = env
+    diagnosed = []
+
+    def fake_llm(task, system, user, model, *, lane="realtime", timeout=None):
+        diagnosed.append(task)
+        return llm.LLMResult(value=diagnose.Diagnosis(cause_zh="字段改名", summary_zh="需改采集器",
+                                                      options=[{"plan_zh": "改字段映射"}]), model="m", tokens=1)
+    monkeypatch.setattr(diagnose.llm, "run", fake_llm)
+    fake.error = base.CollectorError("schema_changed", "奇怪的回答", sample={"x": "int"})
+    for _ in range(3):
+        brain_sync.update_source(src["id"], next_run_at=NOW - timedelta(minutes=1))
+        sync.queue_due()
+        run()
+    assert diagnosed == ["brain_diagnose"] and not pushes  # never worked: shown on the page, not pushed
+    fake.error, fake.result = None, base.FetchResult(items=[], cursor={})
+    brain_sync.update_source(src["id"], next_run_at=NOW - timedelta(minutes=1))
+    sync.queue_due()
+    run()  # works again: the episode ends
+    fake.error = base.CollectorError("schema_changed", "又坏了", sample={"x": "int"})
+    brain_sync.update_source(src["id"], next_run_at=NOW - timedelta(minutes=1))
+    sync.queue_due()
+    run()
+    assert diagnosed == ["brain_diagnose", "brain_diagnose"]  # a new episode is diagnosed again
+
+
 def test_busy_browser_defers_without_counting_a_failure(env):
     fake, src, pushes = env
     fake.error = browser.BrowserBusy("busy")

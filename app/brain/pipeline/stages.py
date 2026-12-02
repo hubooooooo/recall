@@ -39,8 +39,7 @@ def _media_error(exc: media.MediaError):
 
 
 def _merge_meta(item_id: int, extra: dict) -> None:
-    current = (brain.get_content(item_id) or {}).get("raw_meta") or {}
-    brain.save_content(item_id, raw_meta={**current, **extra})
+    brain.save_content(item_id, raw_meta=extra)  # merged with what is stored, in one transaction
 
 
 # ------------------------------------------------------------------ fetch

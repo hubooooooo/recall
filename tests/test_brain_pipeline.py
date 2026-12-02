@@ -268,6 +268,24 @@ def test_unconfigured_embedding_is_permanent(env, monkeypatch):
     assert brain.get_item(item_id)["stage"] == "failed" and "Ollama" in brain.get_item(item_id)["error"]
 
 
+def test_unreachable_embedding_waits_instead_of_failing(env, monkeypatch):
+    """Ollama not up yet (e.g. right after a restart): the item waits; attempts are not spent."""
+    from app.gateway.providers import ProviderError
+    uid, _ = env
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "t", "description": "文字内容" * 30,
+                                                                   "formats": []})
+
+    def down(text, task):
+        raise ProviderError("connect", "ConnectError: connection refused")
+    monkeypatch.setattr(stages.embeddings, "embed_for_task", down)
+    item_id = share("https://youtu.be/e", "t")
+    Worker(uid).drain()
+    item = brain.get_item(item_id)
+    assert item["stage"] == "queued" and "Ollama" in item["error"]
+    waiting = [j for j in brain.item_jobs(item_id) if j["status"] == "queued"]
+    assert waiting and waiting[0]["attempts"] == 0
+
+
 def test_prompts_render_with_rule():
     from app.prompts import load_prompt
     from app.tools.prompt_data import UNTRUSTED_DATA_RULE

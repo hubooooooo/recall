@@ -52,6 +52,26 @@ def test_bilibili_first_sync_window_cursor_and_folders():
     assert not any(p.get("media_id") == "22" for _, p in calls) and again.config["folders"]["22"]["enabled"] is False
 
 
+def test_bilibili_folder_with_more_than_one_run_of_news_is_read_to_the_end():
+    """Over MAX_PAGES new favourites in one folder: the next run continues; nothing is skipped."""
+    per, pages_n = bilibili.PAGE_SIZE, bilibili.MAX_PAGES + 2
+    fresh = [media(f"BV{n:03d}", 0.001 * (n + 1)) for n in range(per * pages_n)]  # newest first
+    pages = {("11", pn): {"medias": fresh[(pn - 1) * per: pn * per], "has_more": pn < pages_n}
+             for pn in range(1, pages_n + 1)}
+    pages[("22", 1)] = {"medias": [], "has_more": False}
+    old_cursor = {"folders": {"11": ts(30), "22": ts(30)}}
+    call, _ = fake_call(pages)
+    first = bilibili.collect(call, "42", {"cursor": old_cursor}, since=NOW - timedelta(days=7))
+    assert len(first.items) == per * bilibili.MAX_PAGES
+    assert first.cursor["folders"]["11"] == ts(30)  # not moved past what is still unread
+    assert first.cursor["pending"]["11"]["pn"] == bilibili.MAX_PAGES + 1
+    call, _ = fake_call(pages)
+    second = bilibili.collect(call, "42", {"cursor": first.cursor}, since=NOW - timedelta(days=7))
+    seen = {i.external_id for i in first.items} | {i.external_id for i in second.items}
+    assert seen == {m["bvid"] for m in fresh}
+    assert second.cursor == {"folders": {"11": fresh[0]["fav_time"], "22": ts(30)}}
+
+
 def test_bilibili_error_codes():
     assert bilibili.check(200, json.dumps({"code": 0, "data": {"x": 1}})) == {"x": 1}
     kinds = {code: None for code in (-101, -412, -352, -404)}

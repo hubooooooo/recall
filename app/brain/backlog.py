@@ -63,7 +63,11 @@ def start_import(source_id: int) -> dict:
     if not source.get("import_started_at"):
         fields["import_started_at"] = datetime.now(timezone.utc)
     source = brain_sync.update_source(source_id, **fields)
-    brain.enqueue_job("import", lane="backlog", payload={"source_id": source_id, "round": int(source.get("imported") or 0)})
+    # One import chain per source: resuming (or pressing start twice) wakes the chain's next
+    # batch instead of queueing a second chain that would run alongside it.
+    if not brain.wake_pending_job("import", source_id=source_id):
+        brain.enqueue_job("import", lane="backlog",
+                          payload={"source_id": source_id, "round": int(source.get("imported") or 0)})
     return source
 
 

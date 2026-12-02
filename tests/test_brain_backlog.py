@@ -86,6 +86,28 @@ def test_pausing_stops_the_import(owner, monkeypatch):
     assert Fake.calls == 2 and brain_sync.get_source(source["id"])["imported"] == 2
 
 
+def test_resuming_soon_after_a_pause_keeps_one_import_chain(owner, monkeypatch):
+    """Pause and start again while the next batch still waits: no second chain runs alongside."""
+    class Fake:
+        platform, kind, name, import_pace_s = "bilibili", "favorites", "B 站收藏夹", 3600
+        calls = 0
+
+        def backfill(self, source, cursor):
+            Fake.calls += 1
+            return base.FetchResult(items=[raw(f"BW{Fake.calls}", 10)], cursor={"pn": Fake.calls + 1})
+    monkeypatch.setattr(base, "collectors", lambda: {("bilibili", "favorites"): Fake()})
+    source = brain_sync.ensure_source("bilibili", "favorites")
+    backlog.start_import(source["id"])
+    run()
+    backlog.pause_import(source["id"])
+    backlog.start_import(source["id"])  # resumed within the hour
+    backlog.start_import(source["id"])  # and pressed twice
+    run()
+    assert Fake.calls == 2  # the waiting batch ran at once, exactly once
+    counts = brain.job_counts().get("import", {})
+    assert counts.get("queued", 0) == 1, counts
+
+
 def test_daily_deep_reads_follow_the_priority_order(owner, monkeypatch):
     monkeypatch.setattr(config, "deep_reads_per_day", lambda: 3)
     ids = {}

@@ -134,7 +134,11 @@ def tick(now: Optional[datetime] = None, tasks: tuple[Task, ...] = TASKS) -> lis
             continue
         if last is not None and last >= task.last_slot(now_local):
             continue
-        count = task.run()
+        try:
+            count = task.run()
+        except Exception:  # noqa: BLE001 - one broken task must not hold up the others
+            log.exception("scheduled %s failed; trying again next round", task.key)
+            continue
         knowledge.set_last_run(task.key, now_local)
         log.info("scheduled %s: queued %d job(s)", task.key, count)
         ran.append(task.key)

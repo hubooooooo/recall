@@ -148,12 +148,17 @@ def find_topic(name: str, category_code: str | None = None) -> dict | None:
 
 
 def create_topic(name: str, category_code: str, *, description: str = "", embedding: bytes | None = None) -> dict:
+    """Create a topic, or return the one with this name: two items understood at the same time
+    may propose the same new name (brain_topic_name is unique per owner)."""
     uid = _owner()
-    with write_session() as session:
-        row = BrainTopic(user_id=uid, name=name.strip()[:128], category_code=category_code,
-                         description=(description or "")[:500], embedding=embedding)
-        session.add(row)
-        session.flush()
+    clean = name.strip()[:128]
+    with write_session() as session:  # BEGIN IMMEDIATE: the check and the insert are one step
+        row = session.scalar(select(BrainTopic).where(BrainTopic.name == clean))
+        if row is None:
+            row = BrainTopic(user_id=uid, name=clean, category_code=category_code,
+                             description=(description or "")[:500], embedding=embedding)
+            session.add(row)
+            session.flush()
         return _row(row)
 
 

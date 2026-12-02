@@ -82,8 +82,13 @@ def call_claude_cli(spec: ModelSpec, *, system: str, user: str, timeout: float,
         data = json.loads(proc.stdout or "{}")
     except json.JSONDecodeError:
         data = {}
+    if not isinstance(data, dict):
+        data = {}
     if proc.returncode != 0 or data.get("is_error"):
-        message = str(data.get("result") or proc.stderr or "")[:200]
+        # The reason may be only in stdout when it is not the JSON result (e.g. a crash or a CLI
+        # notice): keep its tail, or the failure reads as a bare "exit 1" (redacted downstream).
+        raw_tail = "" if data else " ".join((proc.stdout or "").split())[-200:]
+        message = str(data.get("result") or (proc.stderr or "").strip() or raw_tail or "")[-200:]
         lowered = message.lower()
         if "rate" in lowered and "limit" in lowered or "usage limit" in lowered:
             raise ProviderError("rate_limited", message, retry_after=600)

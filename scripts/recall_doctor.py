@@ -30,6 +30,9 @@ def check_env() -> None:
                      ("RECALL_PUBLIC_URL", "iPhone 访问用的 https://…ts.net 地址")):
         report("✓" if os.getenv(key) else ("!" if key == "RECALL_PUBLIC_URL" else "✗"), key,
                "" if os.getenv(key) else f"未设置（{why}）")
+    # The Shortcut sends no device token: without this every share from the iPhone gets a 401.
+    report("✓" if os.getenv("RECALL_TAILSCALE_LOGIN") else "!", "RECALL_TAILSCALE_LOGIN",
+           "" if os.getenv("RECALL_TAILSCALE_LOGIN") else "未设置（iPhone 快捷指令靠它识别你，没有它分享会被拒绝）")
     for key in ("RECALL_LLM_CLAUDE_CLI", "RECALL_EMBED_OLLAMA"):
         report("✓" if os.getenv(key) == "1" else "✗", key, "" if os.getenv(key) == "1" else "应设为 1")
 

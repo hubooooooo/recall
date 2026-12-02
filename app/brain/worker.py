@@ -84,10 +84,13 @@ class Worker:
     def schedule(self) -> None:
         from app.brain import backlog, scheduler, sync
 
-        with user_scope(self.owner):
-            scheduler.tick()
-            sync.queue_due()
-            backlog.queue_deep_reads()
+        # Each step on its own: a failing periodic task must not stop source syncs or deep reads.
+        for step in (scheduler.tick, sync.queue_due, backlog.queue_deep_reads):
+            try:
+                with user_scope(self.owner):
+                    step()
+            except Exception:  # noqa: BLE001 - logged; the next round tries again
+                log.exception("scheduling step %s failed", step.__qualname__)
 
     def run_forever(self) -> None:
         self.prepare()
@@ -107,6 +110,20 @@ class Worker:
                 started = 0
             self.stop.wait(0.2 if started else config.worker_poll_s())
         log.info("stopping: waiting for %d running job(s)", len(self.running))
+        # Keep the leases fresh while running jobs finish, so a slow shutdown does not let
+        # another claimer (or the next start) take them over and spend an extra attempt.
+        last_renew = time.monotonic()
+        while True:
+            with self.lock:
+                if not self.running:
+                    break
+            if time.monotonic() - last_renew > 30:
+                try:
+                    self.renew_leases()
+                except Exception:  # noqa: BLE001
+                    log.exception("renewing leases while stopping failed")
+                last_renew = time.monotonic()
+            time.sleep(0.5)
         for pool in self.pools.values():
             pool.shutdown(wait=True)
 
