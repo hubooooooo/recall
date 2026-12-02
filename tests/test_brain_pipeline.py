@@ -154,6 +154,48 @@ def test_candidates_rank_cross_platform_and_time_gap():
     assert stages.rank_candidates(item, others, distances, {4: 6}) == [2, 3, 4, 1]
 
 
+def test_shared_web_page_is_read_from_the_crawled_article(env, monkeypatch):
+    """The crawl router hands the body over as "markdown"; the fetch stage must read that field."""
+    from app.crawl import adapters
+
+    uid, _ = env
+    body = "RAG 检索 增强 生成：先 检索 再 生成，可以 减少 幻觉。" * 20
+
+    def fake_fetch(name, ctx, params):
+        assert name == "web.trafilatura"
+        return [{"url": params["url"], "title": "RAG 指南", "markdown": body, "snippet": body}]
+    monkeypatch.setattr(adapters, "fetch", fake_fetch)
+    url = f"https://blog.example/rag-{uuid.uuid4().hex}"
+    item, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex, canonical_url=url)
+    brain.enqueue_job("fetch", item_id=item["id"])
+    Worker(uid).drain()
+    done = brain.get_item(item["id"])
+    assert done["stage"] == "done", done["error"]
+    assert done["title"] == "RAG 指南"
+    assert brain.get_content(item["id"])["body_text"].startswith("RAG 检索")
+
+
+def test_link_keeps_one_relation_per_older_item(env, monkeypatch):
+    """A model may judge the same candidate twice; brain_links holds one row per pair."""
+    uid, _ = env
+    old, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
+    new, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
+    for row, text in ((old, "RAG 检索 增强 生成 入门"), (new, "RAG 检索 增强 生成 进阶")):
+        brain.update_item(row["id"], title=text, stage="done")
+        brain.save_insight(row["id"], {"summary_zh": text, "points": [text]}, model="m", prompt_version="v")
+        brain.set_item_vector(row["id"], stages._embed(text))
+
+    def judge(task, system, user, model, *, lane="realtime", timeout=None):
+        return llm.LLMResult(value=LinkResult(links=[
+            {"candidate": 1, "relation": "supports", "strength": 0.6, "rationale_zh": "都讲 RAG"},
+            {"candidate": 1, "relation": "extends", "strength": 0.9, "rationale_zh": "进阶补充入门"}],
+            recall_note_zh=""), model="m", tokens=1)
+    monkeypatch.setattr(stages.llm, "run", judge)
+    stages.link({"item_id": new["id"], "lane": "realtime"})
+    links = brain.links_for(new["id"])
+    assert [(l["dst_item_id"], l["relation"]) for l in links] == [(old["id"], "extends")]
+
+
 def test_newer_update_flags_older_time_sensitive_item(env, monkeypatch):
     from datetime import datetime, timedelta, timezone
 

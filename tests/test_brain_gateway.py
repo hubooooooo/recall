@@ -232,3 +232,29 @@ def test_a_busy_model_raises_busy_without_spending_quota(fake_claude, monkeypatc
     with pytest.raises(llm.BrainLLMError) as exc:
         llm.run("brain_link", "s", "u", Summary, lane="backlog")
     assert exc.value.kind == "failed" and brain.usage_for_day() == {"backlog": 1}
+
+
+def test_an_error_then_busy_is_still_busy(fake_claude, monkeypatch, owner):
+    """A failed first try, then every slot taken on the retry: wait, don't fail the job."""
+    from app.brain import llm
+    from app.gateway import core
+
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "1")
+    mixed = core.Result(attempts=[{"error": "server"}, {"error": "busy"}],
+                        last_error="claude-cli-sonnet:busy: concurrency")
+    monkeypatch.setattr(llm.core, "complete", lambda *a, **k: mixed)
+    with pytest.raises(llm.BrainLLMError) as exc:
+        llm.run("brain_link", "s", "u", Summary, lane="backlog")
+    assert exc.value.kind == "busy" and brain.usage_for_day() == {"backlog": 1}  # the first try was sent
+
+
+def test_subscription_usage_limit_is_tried_once_and_waits(fake_claude, monkeypatch, owner):
+    """The CLI's usage limit asks for minutes, not seconds: one try, then 'limited' (the job waits)."""
+    from app.brain import llm
+
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "1")
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "limit")
+    with pytest.raises(llm.BrainLLMError) as exc:
+        llm.run("brain_extract", "s", "u", Summary)
+    assert exc.value.kind == "limited" and exc.value.retryable
+    assert len(fake_claude()) == 1  # no retry burst against a usage limit

@@ -28,6 +28,7 @@ MAINTENANCE = ("topic_page", "review", "backfill", "sync", "diagnose", "import",
                "digest", "remind", "organize", "output", "backup")
 ALL_KINDS = PIPELINE + MAINTENANCE
 BUSY_DELAY_S = (180, 300)  # every model slot taken: try again in 3-5 minutes, spread out
+LIMITED_DELAY_S = (1800, 2400)  # the provider rate-limits (Claude usage limit): try again in 30-40 minutes
 RUNNING_STAGE = {"fetch": "fetching", "transcribe": "transcribing", "understand": "understanding",
                  "embed": "embedding", "link": "linking", "coarse": "embedding"}
 
@@ -102,6 +103,11 @@ def run_job(job: dict) -> str:
             brain.defer_job(job["id"], random.randint(*BUSY_DELAY_S), str(exc))
             if item_id is not None:
                 brain.update_item(item_id, stage="queued", error="")
+            return "deferred"
+        if exc.kind == "limited":
+            brain.defer_job(job["id"], random.randint(*LIMITED_DELAY_S), str(exc))
+            if item_id is not None:
+                brain.update_item(item_id, stage="queued", error="模型额度暂时用完了（订阅限流），稍后自动继续")
             return "deferred"
         return _failed(job, exc, permanent=not exc.retryable)
     except Permanent as exc:

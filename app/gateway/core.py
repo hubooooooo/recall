@@ -214,6 +214,11 @@ def _run_chain(
                 if schema_failures < 2:
                     continue
                 break
+            if err.kind == "rate_limited" and err.retry_after is not None \
+                    and err.retry_after > _float_env("LLM_RETRY_AFTER_MAX", 5.0):
+                # e.g. the Claude subscription's usage limit (retry_after=600): retrying within seconds
+                # cannot succeed, so move on to the next model in the chain.
+                break
             retry = err.retryable or err.kind == "error" or (retry_on_timeout and err.kind == "timeout")
             budget = max_retries_429 if err.kind == "rate_limited" else max_retries
             if not retry or attempt >= budget:

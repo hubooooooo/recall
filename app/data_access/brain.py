@@ -793,20 +793,26 @@ def item_topics(item_ids: Iterable[int]) -> dict[int, list[dict]]:
 # ---------------------------------------------------------------- links
 
 def save_links(src_item_id: int, links: list[dict]) -> int:
-    """links: [{dst_item_id, relation, strength, rationale_zh}]; replaces src's outgoing links."""
+    """links: [{dst_item_id, relation, strength, rationale_zh}]; replaces src's outgoing links.
+
+    One row per (src, dst) pair: when a model judges the same older item twice, the
+    strongest judgement is kept (brain_link_pair would reject the second row).
+    """
     uid = _owner()
+    best: dict[int, dict] = {}
+    for link in links:
+        dst = int(link["dst_item_id"])
+        if dst == src_item_id or link.get("relation") not in RELATIONS:
+            continue
+        if dst not in best or float(link.get("strength", 0)) > float(best[dst].get("strength", 0)):
+            best[dst] = link
     with write_session() as session:
         session.execute(delete(BrainLink).where(BrainLink.src_item_id == src_item_id))
-        n = 0
-        for link in links:
-            dst = int(link["dst_item_id"])
-            if dst == src_item_id or link.get("relation") not in RELATIONS:
-                continue
+        for dst, link in best.items():
             session.add(BrainLink(user_id=uid, src_item_id=src_item_id, dst_item_id=dst,
                                   relation=link["relation"], strength=float(link.get("strength", 0)),
                                   rationale_zh=(link.get("rationale_zh") or "")[:500]))
-            n += 1
-        return n
+        return len(best)
 
 
 def links_for(item_id: int) -> list[dict]:

@@ -58,7 +58,8 @@ def _fetch_article(item: dict) -> str:
     if out.get("status") != "ok" or not items:
         raise RuntimeError(f"网页抓取失败：{out.get('status')} {'; '.join(map(str, out.get('errors') or []))[:200]}")
     page = items[0]
-    text = str(page.get("text") or page.get("content") or page.get("summary") or "").strip()
+    # CrawlRouter.normalize() hands the article body over as "markdown" (snippet is its first 2000 chars).
+    text = str(page.get("markdown") or page.get("snippet") or "").strip()
     if len(text) < 50:
         raise Permanent("网页正文太短或无法提取")
     brain.update_item(item["id"], title=str(page.get("title") or item["title"] or "")[:500],
@@ -389,9 +390,15 @@ def link(job: dict):
     system = load_prompt(*LINK_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE)
     result = llm.run("brain_link", system, "\n".join(lines), LinkResult, lane=job["lane"])
     judged: LinkResult = result.value
-    links = [{"dst_item_id": candidates[j.candidate - 1]["id"], "relation": j.relation, "strength": j.strength,
-              "rationale_zh": j.rationale_zh}
-             for j in judged.links if 1 <= j.candidate <= len(candidates) and j.strength >= 0.4]
+    strongest: dict[int, dict] = {}  # the model may judge one candidate twice: keep its strongest relation
+    for j in judged.links:
+        if not (1 <= j.candidate <= len(candidates) and j.strength >= 0.4):
+            continue
+        dst = candidates[j.candidate - 1]["id"]
+        if dst not in strongest or j.strength > strongest[dst]["strength"]:
+            strongest[dst] = {"dst_item_id": dst, "relation": j.relation, "strength": j.strength,
+                              "rationale_zh": j.rationale_zh}
+    links = list(strongest.values())
     brain.save_links(item["id"], links)
     brain.set_recall_note(item["id"], judged.recall_note_zh)
     _flag_superseded(item, links, insights, others)

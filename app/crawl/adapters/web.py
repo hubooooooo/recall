@@ -15,7 +15,16 @@ def fetch_web(name, ctx, params):
         if response.status_code != 200:
             raise CrawlError("Web fetch failed")
         text = extractor.extract(response.text, include_comments=False, include_tables=True)
-        return [{"url": url, "title": "", "markdown": text, "snippet": text}] if text else []
+        if not text:
+            return []
+        title = ""
+        read_meta = getattr(extractor, "extract_metadata", None)  # the page title is a bonus, never a failure
+        if read_meta is not None:
+            try:
+                title = getattr(read_meta(response.text), "title", None) or ""
+            except Exception:  # noqa: BLE001
+                title = ""
+        return [{"url": url, "title": str(title), "markdown": text, "snippet": text}]
     if name == "web.jina":
         # Validate every origin redirect before the reader proxy can fetch it.
         response = ctx.get(url)

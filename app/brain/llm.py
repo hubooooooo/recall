@@ -21,11 +21,11 @@ T = TypeVar("T", bound=BaseModel)
 class BrainLLMError(RuntimeError):
     def __init__(self, kind: str, message: str = ""):
         super().__init__(f"{kind}: {message}" if message else kind)
-        self.kind = kind  # not_configured / quota / busy / failed / schema
+        self.kind = kind  # not_configured / quota / busy / limited / failed / schema
 
     @property
     def retryable(self) -> bool:
-        return self.kind in ("quota", "busy", "failed")
+        return self.kind in ("quota", "busy", "limited", "failed")
 
 
 @dataclass
@@ -48,13 +48,22 @@ def run(task: str, system: str, user: str, response_model: type[T], *, lane: str
     budget.reserve(lane, task)  # raises BrainLLMError("quota") when today's lane quota is used up
     res = core.complete(system, user, tier="strong", task=task, kind="json", timeout=timeout,
                         temperature=0.2, response_model=response_model)
-    if res.attempts and all(a.get("error") == "busy" for a in res.attempts):
+    errors = [a.get("error") for a in res.attempts]
+    if errors and all(e == "busy" for e in errors):
         # Every model slot was taken (e.g. two drafts are being written): nothing was sent, so
         # nothing is counted against the quota. Callers wait a few minutes and try again.
         raise BrainLLMError("busy", res.last_error or "all model slots are in use")
     tokens = sum(int(a.get("prompt_tokens") or 0) + int(a.get("completion_tokens") or 0) for a in res.attempts)
     budget.record(lane, task, tokens)
-    if res.mode == "mock" or not res.ok:
+    if res.mode == "mock":
+        raise BrainLLMError("failed", res.last_error or "no model answered")
+    if not res.ok:
+        if errors and errors[-1] == "busy":
+            # An error first, then every slot taken on the retry: still a passing state.
+            raise BrainLLMError("busy", res.last_error or "all model slots are in use")
+        if "rate_limited" in errors:
+            # The provider says "later" (e.g. the Claude subscription's usage limit): wait, don't fail.
+            raise BrainLLMError("limited", res.last_error or "the model provider is rate limiting")
         raise BrainLLMError("failed", res.last_error or "no model answered")
     try:
         value = response_model.model_validate_json(_strip_fence(res.content))

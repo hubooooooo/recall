@@ -108,6 +108,22 @@ def test_daily_deep_reads_follow_the_priority_order(owner, monkeypatch):
     assert brain.item_jobs(ids["old_a"])[0]["lane"] == "realtime"
 
 
+def test_finished_deep_reads_still_count_against_today(owner, monkeypatch):
+    """Finishing a deep read makes the item "deep"; it must still use up today's number."""
+    from app.brain import jobs
+
+    monkeypatch.setattr(config, "deep_reads_per_day", lambda: 2)
+    for n in range(5):
+        item, _ = brain.upsert_item(platform="bilibili", external_id=f"c{n}", canonical_url=f"u/c{n}",
+                                    depth="coarse", collected_at=NOW - timedelta(days=n), title=f"c{n}")
+        brain.update_item(item["id"], stage="coarse")
+    assert backlog.queue_deep_reads(now=NOW) == 2
+    monkeypatch.setitem(jobs._HANDLERS, "fetch", lambda job: None)
+    Worker(current_user(), kinds=("fetch",)).drain()
+    assert brain_backlog.deep_reads_in_progress() == 0
+    assert backlog.queue_deep_reads(now=NOW) == 0  # two read today, finished or not
+
+
 def test_finishing_the_pipeline_makes_an_item_deep(owner, monkeypatch):
     from app.brain import jobs
 
