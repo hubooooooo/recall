@@ -97,6 +97,24 @@ def test_a_busy_model_defers_without_spending_attempts(owner, monkeypatch):
     assert timedelta(minutes=2) < wait < timedelta(minutes=6)
     assert brain.get_item(item_id)["stage"] == "queued" and brain.get_item(item_id)["error"] == ""
 
+def test_a_rate_limited_model_waits_half_an_hour_without_spending_attempts(owner, monkeypatch):
+    """The Claude subscription's usage limit: the item waits and continues by itself."""
+    from datetime import datetime, timedelta
+
+    def limited(job):
+        raise BrainLLMError("limited", "claude-cli-sonnet:rate_limited: usage limit reached")
+    monkeypatch.setitem(jobs._HANDLERS, "fetch", limited)
+    item_id = item()
+    before = datetime.utcnow()
+    Worker(owner).drain()
+    [job] = brain.item_jobs(item_id)
+    assert (job["status"], job["attempts"]) == ("queued", 0)
+    run_after = job["run_after"] if isinstance(job["run_after"], datetime) else datetime.fromisoformat(str(job["run_after"]))
+    wait = run_after.replace(tzinfo=None) - before
+    assert timedelta(minutes=29) < wait < timedelta(minutes=41)
+    assert brain.get_item(item_id)["stage"] == "queued" and "订阅限流" in brain.get_item(item_id)["error"]
+
+
 def test_deferred_and_deleted_items(owner, monkeypatch):
     monkeypatch.setitem(jobs._HANDLERS, "fetch", lambda job: (_ for _ in ()).throw(jobs.Deferred(300, "busy")))
     item_id = item()

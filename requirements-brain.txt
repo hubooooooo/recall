@@ -7,3 +7,4 @@ curl_cffi==0.17.0           # MIT: browser impersonation some yt-dlp extractors 
 pywebpush==2.5.0            # MPL-2.0: Web Push to the iPhone home-screen app (V5)
 playwright==1.65.2          # Apache-2.0: the dedicated collection browser
 qrcode==8.2                 # BSD: terminal QR code for the pairing link
+trafilatura==2.3.1          # Apache-2.0: article text of shared web pages (app/crawl/adapters/web.py)

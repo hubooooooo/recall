@@ -94,9 +94,13 @@ def depth_counts() -> dict[str, dict[str, int]]:
 
 
 def deep_reads_started_since(since: datetime) -> int:
-    """Daily deep reads already started (backlog-lane fetch jobs of coarse items)."""
+    """Daily deep reads already started: backlog-lane fetch jobs queued since `since`.
+
+    Only queue_deep_reads() puts fetch jobs on the backlog lane (a retry or "read now" uses
+    the realtime lane). Finished reads count too: the item turns "deep" when its pipeline
+    ends, so filtering on depth would let the daily number refill all day.
+    """
     _owner()
     with memory_session() as session:
-        return session.scalar(select(func.count(BrainJob.id)).join(BrainItem, BrainItem.id == BrainJob.item_id).where(
-            BrainJob.kind == "fetch", BrainJob.lane == "backlog", BrainJob.created_at >= since,
-            BrainItem.depth == "coarse")) or 0
+        return session.scalar(select(func.count(BrainJob.id)).where(
+            BrainJob.kind == "fetch", BrainJob.lane == "backlog", BrainJob.created_at >= since)) or 0

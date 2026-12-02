@@ -373,7 +373,8 @@ def ask(body: AskBody):
 
     def failed(exc: Exception) -> dict:
         kind = exc.kind if isinstance(exc, llm.BrainLLMError) else ""
-        message = {"quota": "今天的模型额度用完了", "busy": "模型正在忙别的任务，过一两分钟再问"}.get(kind, "回答失败，请稍后再试")
+        message = {"quota": "今天的模型额度用完了", "busy": "模型正在忙别的任务，过一两分钟再问",
+                   "limited": "模型额度暂时用完了（订阅限流），过一会儿再问"}.get(kind, "回答失败，请稍后再试")
         return {"type": "error", "message": message}
 
     if not body.stream:

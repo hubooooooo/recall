@@ -129,6 +129,11 @@ def test_trafilatura_and_jina_web_fallback(crawl, monkeypatch):
     out = router.route("web", url="https://source.example/article")
     assert out["items"][0]["markdown"] == "Synthetic extracted text"
     assert extract.call_args.args == ("<p>Synthetic text</p>",)
+    assert out["items"][0]["title"] == ""  # an extractor without metadata still gives the text
+    monkeypatch.setitem(sys.modules, "trafilatura", SimpleNamespace(
+        extract=extract, extract_metadata=lambda html: SimpleNamespace(title="Synthetic title")))
+    handlers["https://source.example/titled"] = http.Response(200, b"<p>Synthetic text</p>", {})
+    assert router.route("web", url="https://source.example/titled")["items"][0]["title"] == "Synthetic title"
     monkeypatch.setitem(sys.modules, "trafilatura", None)
     monkeypatch.setitem(sys.modules, "crawl4ai", None)
     handlers["https://source.example/second"] = http.Response(200, b"<p>Synthetic second page</p>", {})
