@@ -7,6 +7,7 @@ import { ItemRow } from "@/components/ItemRow";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api, query, type Item, type Status } from "@/lib/api";
+import { inProgress } from "@/lib/refresh";
 import { useItemParam } from "@/lib/useItemParam";
 import { cn, platformColor } from "@/lib/utils";
 
@@ -18,7 +19,7 @@ const STATUS_FILTERS: { value: string; label: string; params: Record<string, str
   { value: "", label: "全部", params: {} },
   { value: "deep", label: "已精读", params: { depth: "deep" } },
   { value: "coarse", label: "未精读", params: { stage: "coarse" } },
-  { value: "queued", label: "处理中", params: { stage: "queued" } },
+  { value: "processing", label: "处理中", params: { stage: "processing" } },
   { value: "failed", label: "失败", params: { stage: "failed" } },
 ];
 const PAGE = 30;
@@ -43,6 +44,9 @@ export function LibraryPage() {
     return n;
   }, { replace: true });
 
+  // The address changed from elsewhere (the sidebar link, a topic badge): show what the list is using.
+  useEffect(() => { setText((t) => (t.trim() === q ? t : q)); }, [q]);
+
   useEffect(() => {  // search as you type, a moment after the last key
     const t = setTimeout(() => { if (text.trim() !== q) set("q", text.trim() || null); }, 350);
     return () => clearTimeout(t);
@@ -59,6 +63,8 @@ export function LibraryPage() {
     initialPageParam: undefined as number | undefined,
     getNextPageParam: (last) => last.next_before_id ?? undefined,
     enabled: !q,
+    // New saves at the top are still being processed: check again until they settle.
+    refetchInterval: (query) => (query.state.data?.pages[0]?.items.some((i) => inProgress(i.stage)) ? 10_000 : false),
   });
   const search = useQuery({
     queryKey: ["search", q, 40],
@@ -84,7 +90,10 @@ export function LibraryPage() {
     return () => io.disconnect();
   }, [q, browse]);
 
-  const total = totals ? totals.depth.deep + totals.depth.coarse + totals.depth.reading + totals.depth.failed : null;
+  // Counted by stage, so items still being processed (new saves and deep reads alike) are included.
+  const IN_PROGRESS = ["queued", "fetching", "transcribing", "understanding", "embedding", "linking"];
+  const processing = totals ? IN_PROGRESS.reduce((n, s) => n + (totals.stages[s] || 0), 0) : 0;
+  const total = totals ? Object.values(totals.stages).reduce((n, c) => n + c, 0) : null;
 
   return (
     <div className="scroll-quiet h-full overflow-y-auto">
@@ -95,7 +104,7 @@ export function LibraryPage() {
             {totals && (
               <p className="mt-1 text-[13.5px] text-muted">
                 共 {total?.toLocaleString()} 条收藏 · 已精读 {totals.depth.deep.toLocaleString()} · 未精读 {totals.depth.coarse.toLocaleString()}
-                {totals.depth.reading ? ` · 处理中 ${totals.depth.reading}` : ""}
+                {processing ? ` · 处理中 ${processing.toLocaleString()}` : ""}
               </p>
             )}
           </div>
@@ -112,7 +121,7 @@ export function LibraryPage() {
         <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2">
           <FilterGroup options={PLATFORM_FILTERS} value={platform} onChange={(v) => set("platform", v || null)} dot />
           {!q && <FilterGroup options={STATUS_FILTERS} value={status} onChange={(v) => set("status", v || null)} />}
-          {topic && (
+          {topic && !q && (
             <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft py-1 pl-3 pr-1 text-[13px] text-accent-ink">
               主题：{topicName || topic}
               <button type="button" aria-label="取消主题筛选" onClick={() => set("topic", null)} className="grid size-5 place-items-center rounded-full hover:bg-white/60"><X className="size-3" /></button>

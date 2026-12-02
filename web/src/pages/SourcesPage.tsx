@@ -72,8 +72,8 @@ function SourceCard({ src }: { src: Source }) {
       </div>
       <p className="mt-1.5 flex flex-wrap gap-x-4 text-[13px] text-muted">
         <span>上次成功：{at(src.last_ok_at)}</span>
-        {src.enabled && <span>下次同步：{src.next_run_at ? at(src.next_run_at) : "马上"}</span>}
-        {last?.ok && <span>上次看了 {last.found} 条，新增 {last.new} 条</span>}
+        {!!src.enabled && <span>下次同步：{src.next_run_at ? at(src.next_run_at) : "马上"}</span>}
+        {!!last?.ok && <span>上次看了 {last.found} 条，新增 {last.new} 条</span>}
       </p>
       {src.status === "needs_login" && (
         <div className="mt-3 rounded-lg bg-[#FBF0E1] px-3 py-2 text-[13.5px] text-warn">
@@ -129,7 +129,7 @@ function SourceCard({ src }: { src: Source }) {
         </div>
       )}
       <div className="mt-3 flex gap-2">
-        {src.enabled && <Button size="sm" disabled={sync.isPending} onClick={() => sync.mutate()}>立即同步</Button>}
+        {!!src.enabled && <Button size="sm" disabled={sync.isPending} onClick={() => sync.mutate()}>立即同步</Button>}
         <Button size="sm" variant="outline" onClick={() => patch.mutate({ enabled: !src.enabled })}>{src.enabled ? "暂停" : "启用"}</Button>
       </div>
     </section>

@@ -25,7 +25,7 @@ export function TopicContent({ id, compact }: { id: number; compact?: boolean })
   const { data, isLoading, error } = useQuery({
     queryKey: ["topic", id],
     queryFn: () => api<TopicDetail>(`/topics/${id}`),
-    refetchInterval: (q) => (q.state.data && !q.state.data.page && q.state.data.generating ? 8000 : false),
+    refetchInterval: (q) => (q.state.data?.generating ? 8000 : false),  // a page is being written or rewritten
   });
   const refresh = useMutation({
     mutationFn: () => api(`/topics/${id}/refresh`, { method: "POST" }),
@@ -54,7 +54,7 @@ export function TopicContent({ id, compact }: { id: number; compact?: boolean })
           {done > 0 && <Button size="sm" variant="outline" onClick={() => navigate(`/app/outputs?kind=write&topic=${id}`)}><PenLine /> 用它写东西</Button>}
           {compact && <Link to={`/app/topics/${id}`} className="inline-flex h-8 items-center px-2 text-[13px] text-accent-ink hover:underline">打开主题页 →</Link>}
           {!compact && page && done >= 2 && (
-            <Button size="sm" variant="ghost" disabled={refresh.isPending} onClick={() => refresh.mutate()}><RefreshCw /> 重写主题页</Button>
+            <Button size="sm" variant="ghost" disabled={refresh.isPending || data.generating} onClick={() => refresh.mutate()}><RefreshCw /> 重写主题页</Button>
           )}
         </div>
       </div>

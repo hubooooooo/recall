@@ -108,7 +108,7 @@ export function OutputPage() {
   const navigate = useNavigate();
   const client = useQueryClient();
   const [, openItem] = useItemParam();
-  const { data: o, isLoading } = useQuery({
+  const { data: o, isLoading, error } = useQuery({
     queryKey: ["output", outputId],
     queryFn: () => api<Output>(`/outputs/${outputId}`),
     refetchInterval: (q) => (q.state.data?.status === "generating" ? 4000 : false),
@@ -125,6 +125,7 @@ export function OutputPage() {
   const finalize = useMutation({ mutationFn: () => call("/final"), onSuccess: () => { toast("已定稿"); refresh(); } });
   const remove = useMutation({ mutationFn: () => call("", "DELETE"), onSuccess: () => { toast("已删除"); client.invalidateQueries({ queryKey: ["outputs"] }); navigate("/app/outputs"); } });
 
+  if (error) return <Page><p className="text-muted">{(error as Error).message || "没有这篇草稿"} · <Link to="/app/outputs" className="text-accent-ink">回到列表</Link></p></Page>;
   if (isLoading || !o) return <Page><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-64 w-full" /></Page>;
   const numberToItem = new Map(o.citations.map((c) => [c.n, c.item_id]));
   const copy = async () => {
@@ -152,14 +153,14 @@ export function OutputPage() {
       {o.status === "failed" && (
         <div className="mt-6 space-y-3">
           <p className="rounded-xl bg-[#FBE9E7] px-4 py-3 text-[14px] text-bad">{o.error || "生成失败"}</p>
-          <div className="flex gap-2"><Button size="sm" onClick={() => revise.mutate()}>重试</Button>
+          <div className="flex gap-2"><Button size="sm" disabled={revise.isPending} onClick={() => revise.mutate()}>重试</Button>
             <Button size="sm" variant="outline" onClick={() => setConfirmDelete(true)}><Trash2 /> 删除</Button></div>
         </div>
       )}
       {(o.status === "draft" || o.status === "final") && (
         <>
           <div className="mt-4 flex flex-wrap gap-2">
-            {o.status !== "final" && <Button size="sm" onClick={() => finalize.mutate()}><Check /> 定稿</Button>}
+            {o.status !== "final" && <Button size="sm" disabled={finalize.isPending} onClick={() => finalize.mutate()}><Check /> 定稿</Button>}
             <Button size="sm" variant="outline" onClick={copy}><Copy /> 复制</Button>
             <Button size="sm" variant="outline" onClick={() => { setTitle(o.title); setBody(o.body); setEditing(true); }}><Pencil /> 编辑</Button>
             <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(true)}><Trash2 /> 删除</Button>
@@ -169,7 +170,7 @@ export function OutputPage() {
               <Input value={title} onChange={(e) => setTitle(e.target.value)} maxLength={200} aria-label="标题" />
               <textarea value={body} onChange={(e) => setBody(e.target.value)} rows={20} aria-label="正文"
                 className="w-full rounded-[10px] border border-line-strong bg-panel px-3 py-2 font-mono text-[13.5px] leading-relaxed outline-none focus:border-accent/60" />
-              <div className="flex gap-2"><Button size="sm" type="submit">保存</Button><Button size="sm" variant="outline" type="button" onClick={() => setEditing(false)}>取消</Button></div>
+              <div className="flex gap-2"><Button size="sm" type="submit" disabled={save.isPending}>保存</Button><Button size="sm" variant="outline" type="button" onClick={() => setEditing(false)}>取消</Button></div>
             </form>
           ) : (
             <article className="mt-6 rounded-[var(--radius-card)] border border-line bg-panel px-6 py-5">

@@ -219,6 +219,17 @@ def insights():
                             "new_30d": t["new_30d"], "new_7d": t["new_7d"]} for t in growing if t["new_30d"]]})
 
 
+def _match_text(text: str, item: dict) -> str:
+    """A not-yet-read item is indexed as "title author description": the list already shows the
+    title and author, so the snippet starts after them."""
+    rest = text.strip()
+    for part in (item.get("title"), item.get("author")):
+        part = (part or "").strip()
+        if part and rest.startswith(part):
+            rest = rest[len(part):].lstrip(" ·:：\n")
+    return rest or text
+
+
 @router.get("/search")
 def search_items(q: str, limit: int = 30):
     """The saved items that best match a query (the same hybrid full-text + vector retrieval
@@ -236,7 +247,7 @@ def search_items(q: str, limit: int = 30):
     items = _with_summaries([dict(found.items[i]) for i in best if i in found.items])
     for item in items:
         p = best[item["id"]]
-        item["match"] = {"text": p.text[:240], "kind": p.kind, "t_start": p.t_start,
+        item["match"] = {"text": _match_text(p.text, item)[:240], "kind": p.kind, "t_start": p.t_start,
                          "url": answer.deep_link(item, p.t_start)}
     return ok({"items": items, "query": q, "topics": found.topics})
 

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { Page, PageHeader } from "@/components/PageHeader";
@@ -11,17 +11,27 @@ import { cn, when } from "@/lib/utils";
 
 const TABS = [{ code: "open", name: "待办" }, { code: "done", name: "已完成" }, { code: "dropped", name: "不做了" }];
 const MESSAGES: Record<string, string> = { done: "已完成", dropped: "已标为不做", later: "7 天后再提醒", open: "已放回待办" };
+const PAGE = 100;
+type ActionsPage = { actions: Action[]; counts: Record<string, number> };
 
 export function ActionsPage() {
   const [params, setParams] = useSearchParams();
   const status = params.get("status") || "open";
   const [, openItem] = useItemParam();
   const client = useQueryClient();
-  const { data, isLoading } = useQuery({ queryKey: ["actions", status], queryFn: () => api<{ actions: Action[]; counts: Record<string, number> }>(`/actions?status=${status}&limit=200`) });
+  const list = useInfiniteQuery({
+    queryKey: ["actions", status],
+    queryFn: ({ pageParam }) => api<ActionsPage>(`/actions?status=${status}&limit=${PAGE}&offset=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (last, pages) => (last.actions.length === PAGE ? pages.length * PAGE : undefined),
+  });
+  const data = list.data && { actions: list.data.pages.flatMap((p) => p.actions), counts: list.data.pages[list.data.pages.length - 1].counts };
+  const isLoading = list.isLoading;
   const decide = useMutation({
     mutationFn: ({ id, decision }: { id: number; decision: string }) => api(`/actions/${id}`, { method: "POST", body: { decision } }),
     onSuccess: (_, v) => { toast(MESSAGES[v.decision]); client.invalidateQueries({ queryKey: ["actions"] }); },
   });
+  const busy = (id: number) => decide.isPending && decide.variables?.id === id;
   return (
     <Page>
       <PageHeader title="行动" subtitle={data ? `从收藏里提炼出来的可以去做的事 · 还有 ${data.counts.open ?? 0} 件没做` : "从收藏里提炼出来的可以去做的事"} />
@@ -46,20 +56,27 @@ export function ActionsPage() {
             <div className="mt-2.5 flex flex-wrap items-center gap-2">
               {a.status === "open" ? (
                 <>
-                  <Button size="sm" onClick={() => decide.mutate({ id: a.id, decision: "done" })}>完成</Button>
-                  <Button size="sm" variant="outline" onClick={() => decide.mutate({ id: a.id, decision: "dropped" })}>不做了</Button>
-                  <Button size="sm" variant="ghost" onClick={() => decide.mutate({ id: a.id, decision: "later" })}>稍后提醒</Button>
+                  <Button size="sm" disabled={busy(a.id)} onClick={() => decide.mutate({ id: a.id, decision: "done" })}>完成</Button>
+                  <Button size="sm" variant="outline" disabled={busy(a.id)} onClick={() => decide.mutate({ id: a.id, decision: "dropped" })}>不做了</Button>
+                  <Button size="sm" variant="ghost" disabled={busy(a.id)} onClick={() => decide.mutate({ id: a.id, decision: "later" })}>稍后提醒</Button>
                 </>
               ) : (
                 <>
                   <span className="text-[12.5px] text-faint">{a.status === "done" ? "完成于" : "放弃于"}{when(a.done_at)}</span>
-                  <Button size="sm" variant="ghost" onClick={() => decide.mutate({ id: a.id, decision: "open" })}>放回待办</Button>
+                  <Button size="sm" variant="ghost" disabled={busy(a.id)} onClick={() => decide.mutate({ id: a.id, decision: "open" })}>放回待办</Button>
                 </>
               )}
             </div>
           </li>
         ))}
       </ul>
+      {list.hasNextPage && (
+        <div className="mt-3 flex justify-center">
+          <Button size="sm" variant="outline" disabled={list.isFetchingNextPage} onClick={() => list.fetchNextPage()}>
+            {list.isFetchingNextPage ? "加载中…" : "加载更多"}
+          </Button>
+        </div>
+      )}
     </Page>
   );
 }

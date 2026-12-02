@@ -106,8 +106,12 @@ export function SettingsPage() {
                 const on = s.actions.weekdays.includes(n);
                 return (
                   <button key={n} type="button" onClick={() => {
-                    const days = new Set(s.actions.weekdays); if (on) days.delete(n); else days.add(n);
-                    saveSchedule.mutate({ actions: { weekdays: [...days] } });
+                    // From the cache, not this render: two quick clicks must both count.
+                    const current = client.getQueryData<PushSettings>(["push-settings"]) ?? s;
+                    const days = new Set(current.actions.weekdays); if (days.has(n)) days.delete(n); else days.add(n);
+                    const weekdays = [...days].sort();
+                    client.setQueryData<PushSettings>(["push-settings"], { ...current, actions: { ...current.actions, weekdays } });
+                    saveSchedule.mutate({ actions: { weekdays } });
                   }} className={cn("h-7 rounded-full border border-line px-2.5 text-[12.5px]", on ? "border-ink bg-ink text-white" : "text-muted")}>{d}</button>
                 );
               })}
@@ -125,7 +129,7 @@ export function SettingsPage() {
       </Section>
 
       <Section icon={<Link2 />} title="配对其他设备" note="生成一个 10 分钟有效的链接，在另一台设备上打开，它就能看到同一个第二大脑。那台设备要开着 Tailscale。">
-        <Button size="sm" onClick={() => pair.mutate()}>生成配对链接</Button>
+        <Button size="sm" disabled={pair.isPending} onClick={() => pair.mutate()}>生成配对链接</Button>
         {pairUrl && <><code className="mt-3 block break-all rounded-lg bg-sidebar px-3 py-2 text-[12.5px]">{pairUrl}</code>
           <p className="mt-1 text-[12.5px] text-faint">可以用隔空投送发到 iPhone。链接 10 分钟后失效，不要发给别人。</p></>}
       </Section>
@@ -137,7 +141,7 @@ export function SettingsPage() {
       <Section icon={<KeyRound />} title="设备令牌（可选）" note="只有不经过 Tailscale 发送时才需要。令牌只显示一次，丢了就撤销后重新生成。">
         <div className="flex flex-wrap gap-2">
           <Input value={deviceName} onChange={(e) => setDeviceName(e.target.value)} className="h-9 max-w-52" aria-label="设备名称" />
-          <Button size="sm" className="h-9" onClick={() => newToken.mutate()}>生成令牌</Button>
+          <Button size="sm" className="h-9" disabled={newToken.isPending} onClick={() => newToken.mutate()}>生成令牌</Button>
         </div>
         {token && <><p className="mt-3 text-[13px]">新令牌（现在复制，之后不会再显示）：</p>
           <code className="mt-1 block break-all rounded-lg bg-sidebar px-3 py-2 text-[12.5px]">{token}</code>
@@ -159,13 +163,18 @@ export function SettingsPage() {
 }
 
 function CategoryRow({ code, name }: { code: string; name: string }) {
+  const client = useQueryClient();
   const [value, setValue] = useState(name);
   const save = useMutation({ mutationFn: () => api(`/categories/${code}`, { method: "PATCH", body: { name: value.trim() } }),
-    onSuccess: () => toast("已保存"), onError: (e) => toast((e as Error).message) });
+    onSuccess: () => {
+      toast("已保存");
+      for (const key of [["categories"], ["map-graph"], ["map"], ["insights"], ["topic"]]) client.invalidateQueries({ queryKey: key });
+    },
+    onError: (e) => toast((e as Error).message) });
   return (
     <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); save.mutate(); }}>
       <Input value={value} onChange={(e) => setValue(e.target.value)} maxLength={64} className="h-9" aria-label={`大类名称：${name}`} />
-      <Button size="sm" variant="outline" className="h-9" type="submit" disabled={value.trim() === name || !value.trim()}>保存</Button>
+      <Button size="sm" variant="outline" className="h-9" type="submit" disabled={value.trim() === name || !value.trim() || save.isPending}>保存</Button>
     </form>
   );
 }

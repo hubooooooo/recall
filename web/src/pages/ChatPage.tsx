@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
-  ActionBarPrimitive, AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPrimitive, useLocalRuntime,
-  type ChatModelAdapter, type ThreadMessage, type ThreadMessageLike,
+  ActionBarPrimitive, AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPrimitive, useAuiState, useLocalRuntime,
+  type ChatModelAdapter, type ChatModelRunResult, type ThreadMessage, type ThreadMessageLike,
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import remarkGfm from "remark-gfm";
@@ -11,22 +11,27 @@ import { ArrowUp, Check, Copy, History, LoaderCircle, SquarePen, Square, X } fro
 import { Cover } from "@/components/Cover";
 import { PlatformMark } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { api, askStream, type Citation, type ItemDetail } from "@/lib/api";
-import { getChat, newChatId, saveChat, useChats } from "@/lib/chats";
+import { api, askStream, type AskEvent, type Citation, type ItemDetail } from "@/lib/api";
+import {
+  finishedRevision, getChat, isAnswerPending, markAnswerPending, newChatId, saveChat, saveFinishedAnswer, useChats,
+} from "@/lib/chats";
 import { Sheet } from "@/components/ui/sheet";
 import { useItemParam } from "@/lib/useItemParam";
 import { clip } from "@/lib/utils";
 
-/** /app/chat starts a new conversation (keeping ?about= and ?q=). */
+/** /app/chat goes back to the latest conversation; with ?about= or ?q= it starts a new one. */
 export function ChatIndex() {
   const [params] = useSearchParams();
   const rest = params.toString();
+  const latest = useChats()[0];
+  if (!rest && latest) return <Navigate replace to={`/app/chat/${latest.id}`} />;
   return <Navigate replace to={`/app/chat/${newChatId()}${rest ? `?${rest}` : ""}`} />;
 }
 
 export function ChatPage() {
   const { chatId = "" } = useParams();
-  return <ChatThread key={chatId} chatId={chatId} />;
+  useChats(); // re-render when an answer that finished in the background is saved
+  return <ChatThread key={`${chatId}:${finishedRevision(chatId)}`} chatId={chatId} />;
 }
 
 // [n] in an answer becomes a link the renderer draws as a citation chip: #cite-<n>-<item id>
@@ -35,57 +40,101 @@ function linkCitations(text: string, citations: Citation[]): string {
   return text.replace(/\[(\d+)\](?!\()/g, (m, n) => (byN.has(Number(n)) ? `[${n}](#cite-${n}-${byN.get(Number(n))})` : m));
 }
 
-function toLike(m: ThreadMessage): ThreadMessageLike {
+function toLike(m: ThreadMessage | ThreadMessageLike): ThreadMessageLike {
   return { id: m.id, role: m.role, content: m.content as ThreadMessageLike["content"] };
 }
+
+type Parts = NonNullable<ChatModelRunResult["content"]>;
+const statusParts = (message: string, titles: string[] = []): Parts =>
+  [{ type: "data", name: "recall-status", data: { message, titles } }];
+const errorParts = (message: string): Parts => [{ type: "data", name: "recall-error", data: { message } }];
+const answerParts = (e: Extract<AskEvent, { type: "answer" }>): Parts => [
+  { type: "text", text: linkCitations(e.answer_zh, e.citations) },
+  ...(e.citations.length ? [{ type: "data" as const, name: "recall-sources", data: { citations: e.citations } }] : []),
+];
+const titleOf = (messages: readonly (ThreadMessage | ThreadMessageLike)[]) => {
+  const first = messages.find((m) => m.role === "user");
+  const content = first?.content;
+  return clip(typeof content === "string" ? content : (content || []).map((p) => ("text" in p ? p.text : "")).join(" "), 28);
+};
 
 function ChatThread({ chatId }: { chatId: string }) {
   const [params, setParams] = useSearchParams();
   const record = useMemo(() => getChat(chatId), [chatId]);
   const aboutParam = params.get("about");
   const about = useRef<number | null>(record?.aboutItem ?? (aboutParam && /^\d+$/.test(aboutParam) ? Number(aboutParam) : null));
+  const mounted = useRef(true);
+  const inflight = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      // Left mid-answer: the request carries on and saves the answer when it arrives.
+      if (inflight.current) markAnswerPending(chatId, true);
+    };
+  }, [chatId]);
 
   const adapter = useMemo<ChatModelAdapter>(() => ({
+    // The request runs on its own so that leaving the page does not lose the answer: it is saved
+    // with the conversation when it arrives. Only the stop button (pressed on this page) cancels it.
     async *run({ messages, abortSignal }) {
       const last = messages[messages.length - 1];
       const question = last.content.map((p) => (p.type === "text" ? p.text : "")).join("\n").trim();
-      const status = (message: string, titles: string[] = []) =>
-        ({ content: [{ type: "data" as const, name: "recall-status", data: { message, titles } }] });
-      yield status("正在你的收藏里查找…");
-      try {
-        for await (const event of askStream(question, about.current, abortSignal)) {
-          if (event.type === "status") yield status(event.message);
-          else if (event.type === "sources") yield status(`找到 ${event.count} 条相关收藏，正在整理回答…`, event.titles);
-          else if (event.type === "error") {
-            yield { content: [{ type: "data" as const, name: "recall-error", data: { message: event.message } }] };
-            return;
-          } else if (event.type === "answer") {
-            yield {
-              content: [
-                { type: "text" as const, text: linkCitations(event.answer_zh, event.citations) },
-                ...(event.citations.length ? [{ type: "data" as const, name: "recall-sources", data: { citations: event.citations } }] : []),
-              ],
-            };
-            return;
+      const history = messages.map(toLike);
+      const request = new AbortController();
+      abortSignal.addEventListener("abort", () => { if (mounted.current) request.abort(); }, { once: true });
+
+      const queue: Parts[] = [];
+      let finished = false;
+      let wake: () => void = () => {};
+      const push = (parts: Parts, end = false) => { queue.push(parts); finished ||= end; wake(); };
+      inflight.current = true;
+      void (async () => {
+        let titles: string[] = [];
+        let final: Parts = errorParts("回答中断了，请再问一次");
+        try {
+          for await (const event of askStream(question, about.current, request.signal)) {
+            if (event.type === "status") push(statusParts(event.message, titles));
+            else if (event.type === "sources") { titles = event.titles; push(statusParts(`找到 ${event.count} 段相关内容，正在整理回答…`, titles)); }
+            else if (event.type === "error") { final = errorParts(event.message); break; }
+            else if (event.type === "answer") { final = answerParts(event); break; }
           }
+        } catch (err) {
+          if (request.signal.aborted) { inflight.current = false; push(statusParts("已停止"), true); return; }
+          final = errorParts((err as Error).message || "回答失败，请稍后再试");
         }
-      } catch (err) {
-        if (abortSignal.aborted) return;
-        yield { content: [{ type: "data" as const, name: "recall-error", data: { message: (err as Error).message || "回答失败，请稍后再试" } }] };
+        inflight.current = false;
+        if (!mounted.current) {
+          saveFinishedAnswer({ id: chatId, title: titleOf(history), updatedAt: Date.now(), aboutItem: about.current,
+            messages: [...history, { role: "assistant", content: final as ThreadMessageLike["content"] }] });
+          markAnswerPending(chatId, false);
+        }
+        push(final, true);
+      })();
+
+      yield { content: statusParts("正在你的收藏里查找…") };
+      for (;;) {
+        while (queue.length) {
+          const parts = queue.shift()!;
+          yield { content: parts };
+        }
+        if (finished || abortSignal.aborted) return;
+        await new Promise<void>((resolve) => { wake = resolve; });
       }
     },
-  }), []);
+  }), [chatId]);
 
   const runtime = useLocalRuntime(adapter, { initialMessages: record?.messages });
 
   // Keep the conversation on this device once a reply has settled.
-  useEffect(() => runtime.thread.subscribe(() => {
-    const state = runtime.thread.getState();
-    if (state.isRunning || !state.messages.length) return;
-    const first = state.messages.find((m) => m.role === "user");
-    const title = first ? first.content.map((p) => (p.type === "text" ? p.text : "")).join(" ") : "";
-    saveChat({ id: chatId, title: clip(title, 28), updatedAt: Date.now(), aboutItem: about.current, messages: state.messages.map(toLike) });
-  }), [runtime, chatId]);
+  useEffect(() => {
+    const stop = runtime.thread.subscribe(() => {
+      const state = runtime.thread.getState();
+      if (state.isRunning || !state.messages.length || !mounted.current) return;
+      saveChat({ id: chatId, title: titleOf(state.messages), updatedAt: Date.now(), aboutItem: about.current, messages: state.messages.map(toLike) });
+    });
+    return stop;
+  }, [runtime, chatId]);
 
   // Arrived with a question (from search): ask it right away.
   useEffect(() => {
@@ -103,6 +152,11 @@ function ChatThread({ chatId }: { chatId: string }) {
         <MobileChatBar current={chatId} />
         <ThreadPrimitive.Viewport className="scroll-quiet flex flex-1 flex-col overflow-y-auto">
           <div className="mx-auto w-full max-w-[780px] flex-1 px-4 pt-8 sm:px-6">
+            {isAnswerPending(chatId) && (
+              <p className="mb-4 flex items-center gap-2 rounded-lg bg-sidebar px-3 py-2 text-[13.5px] text-muted">
+                <LoaderCircle className="size-4 animate-spin text-accent" /> 上一个问题还在回答，答完会自动出现在这里
+              </p>
+            )}
             <ThreadPrimitive.Empty><Welcome /></ThreadPrimitive.Empty>
             <ThreadPrimitive.Messages>
               {({ message }) => (message.role === "user" ? <UserMessage /> : <AssistantMessage />)}
@@ -196,11 +250,13 @@ function CiteLink({ href, children, ...rest }: ComponentProps<"a">) {
 }
 
 function StatusPart({ data }: { data: { message: string; titles?: string[] } }) {
+  // A status left in a finished message means the answer was stopped: no spinner then.
+  const running = useAuiState((s) => s.message.status?.type === "running");
   return (
     <div className="flex items-start gap-2 text-[14px] text-muted">
-      <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin text-accent" />
+      {running ? <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin text-accent" /> : <Square className="mt-1 size-3 shrink-0 fill-current text-faint" />}
       <div>
-        <div>{data.message}</div>
+        <div>{running ? data.message : "已停止"}</div>
         {data.titles && data.titles.length > 0 && (
           <div className="mt-1.5 flex flex-wrap gap-1.5">
             {data.titles.map((t) => <span key={t} className="max-w-56 truncate rounded-md bg-black/[0.04] px-2 py-0.5 text-xs text-muted">{t}</span>)}
@@ -219,7 +275,7 @@ function SourcesPart({ data }: { data: { citations: Citation[] } }) {
   const [, openItem] = useItemParam();
   return (
     <div className="mt-4">
-      <div className="mb-2 text-xs text-faint">出处 · {data.citations.length} 条收藏</div>
+      <div className="mb-2 text-xs text-faint">出处 · {new Set(data.citations.map((c) => c.item_id)).size} 条收藏</div>
       <div className="grid gap-2 sm:grid-cols-2">
         {data.citations.map((c) => (
           <div key={c.n} className="flex gap-3 rounded-xl border border-line bg-panel p-2.5 hover:border-line-strong">
@@ -247,17 +303,20 @@ function SourcesPart({ data }: { data: { citations: Citation[] } }) {
 
 function Composer({ about }: { about: React.MutableRefObject<number | null> }) {
   const [params, setParams] = useSearchParams();
-  const aboutId = about.current;
-  const { data } = useQuery({ queryKey: ["item", aboutId], queryFn: () => api<ItemDetail>(`/items/${aboutId}`), enabled: aboutId !== null });
+  const [aboutId, setAboutId] = useState(about.current);
+  const { data, isError } = useQuery({ queryKey: ["item", aboutId], queryFn: () => api<ItemDetail>(`/items/${aboutId}`), enabled: aboutId !== null, retry: false });
   const clearAbout = () => {
     about.current = null;
+    setAboutId(null);
     if (params.has("about")) setParams((p) => { const n = new URLSearchParams(p); n.delete("about"); return n; }, { replace: true });
   };
   return (
     <div>
-      {aboutId !== null && data && (
+      {aboutId !== null && (data || isError) && (
         <div className="mb-2 flex items-center gap-2 text-[13px] text-muted">
-          <span className="rounded-md bg-accent-soft px-2 py-1 text-accent-ink">只问这一条：{clip(data.item.title, 30)}</span>
+          <span className="rounded-md bg-accent-soft px-2 py-1 text-accent-ink">
+            {data ? `只问这一条：${clip(data.item.title, 30)}` : "只问的那一条已经删除，点 × 改为问全部收藏"}
+          </span>
           <button type="button" onClick={clearAbout} aria-label="不再限定这一条" className="grid size-6 place-items-center rounded-md hover:bg-black/[0.05]"><X className="size-3.5" /></button>
         </div>
       )}

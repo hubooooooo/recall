@@ -1,7 +1,7 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MutationCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster, toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { App } from "@/App";
@@ -9,6 +9,12 @@ import { ApiError, api } from "@/lib/api";
 import "./index.css";
 
 const client = new QueryClient({
+  // A failed action always says so, unless the page handles the error itself.
+  mutationCache: new MutationCache({
+    onError: (err, _vars, _ctx, mutation) => {
+      if (!mutation.options.onError) toast((err as Error).message || "操作失败，请稍后再试");
+    },
+  }),
   defaultOptions: {
     queries: {
       retry: (count, err) => !(err instanceof ApiError && err.status < 500) && count < 2,

@@ -48,7 +48,8 @@ def period_key(kind: str, when: datetime | None = None) -> str:
 def _brief(item: dict) -> dict:
     saved = item.get("collected_at")
     return {"id": item["id"], "title": item.get("title") or item.get("canonical_url") or "", "platform": item.get("platform"),
-            "origin": item.get("origin"), "collected_at": saved.isoformat() if isinstance(saved, datetime) else saved}
+            "origin": item.get("origin"), "collected_at": saved.isoformat() if isinstance(saved, datetime) else saved,
+            "outdated": bool(item.get("outdated_status"))}
 
 
 # ---------------------------------------------------------------- daily
