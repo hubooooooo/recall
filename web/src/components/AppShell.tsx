@@ -1,5 +1,6 @@
 import { Suspense, useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Ellipsis, Plus, Search, Trash2 } from "lucide-react";
 import { AddLinkDialog } from "@/components/AddLink";
@@ -7,7 +8,7 @@ import { CommandMenu } from "@/components/CommandMenu";
 import { PageError } from "@/components/PageError";
 import { ItemDrawer } from "@/components/ItemDrawer";
 import { Tooltip } from "@/components/ui/tooltip";
-import { deleteChat, getChat, newChatId, saveChat, useChats } from "@/lib/chats";
+import { chatsKey, moveLocalChats, newChatId, removeChat, useChatList } from "@/lib/chats";
 import { MORE_PAGES, NAV, SYSTEM, WORK } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 
@@ -18,6 +19,10 @@ export function AppShell() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const location = useLocation();
+  const client = useQueryClient();
+
+  // Conversations this browser kept before the server did are copied over once.
+  useEffect(() => { void moveLocalChats(client); }, [client]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -76,8 +81,20 @@ export function AppShell() {
 }
 
 function RecentChats({ active }: { active: string }) {
-  const chats = useChats();
+  const { chats } = useChatList();
   const navigate = useNavigate();
+  const client = useQueryClient();
+  const refresh = () => client.invalidateQueries({ queryKey: chatsKey });
+  const remove = async (id: string, here: boolean) => {
+    try {
+      const restore = await removeChat(id);
+      if (here) navigate(`/app/chat/${newChatId()}`);
+      toast("已删除这段对话", { action: { label: "撤销", onClick: () => { restore().then(refresh, () => toast("没能恢复这段对话")); } } });
+    } catch {
+      toast("没有删掉，请稍后再试");
+    }
+    refresh();
+  };
   return (
     <div className="mt-5 flex min-h-0 flex-1 flex-col px-3">
       <div className="flex items-center justify-between px-3 pb-1.5">
@@ -94,12 +111,7 @@ function RecentChats({ active }: { active: string }) {
           return (
             <div key={c.id} className={cn("group flex items-center rounded-[10px] hover:bg-black/[0.04]", here && "bg-black/[0.05]")}>
               <NavLink to={`/app/chat/${c.id}`} className="min-w-0 flex-1 truncate px-3 py-1.5 text-[13px] text-ink-2">{c.title || "新对话"}</NavLink>
-              <button type="button" aria-label="删除这段对话" onClick={() => {
-                const record = getChat(c.id);
-                deleteChat(c.id);
-                if (here) navigate(`/app/chat/${newChatId()}`);
-                if (record) toast("已删除这段对话", { action: { label: "撤销", onClick: () => saveChat(record) } });
-              }}
+              <button type="button" aria-label="删除这段对话" onClick={() => { void remove(c.id, here); }}
                 className="mr-1 hidden size-6 place-items-center rounded-md text-faint hover:text-bad group-hover:grid [@media(hover:none)]:grid"><Trash2 className="size-3.5" /></button>
             </div>
           );

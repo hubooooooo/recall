@@ -1,19 +1,21 @@
-import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from "react-router";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ActionBarPrimitive, AssistantRuntimeProvider, ComposerPrimitive, MessagePrimitive, ThreadPrimitive, useAuiState, useLocalRuntime,
-  type ChatModelAdapter, type ChatModelRunResult, type ThreadMessage, type ThreadMessageLike,
+  type ChatModelAdapter,
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import remarkGfm from "remark-gfm";
+import { toast } from "sonner";
 import { ArrowUp, Check, Copy, History, LoaderCircle, SquarePen, Square, X } from "lucide-react";
 import { Cover } from "@/components/Cover";
 import { PlatformMark } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { api, askStream, type AskEvent, type Citation, type ItemDetail } from "@/lib/api";
+import { ApiError, api, runChat, type Citation, type ItemDetail } from "@/lib/api";
 import {
-  finishedRevision, getChat, isAnswerPending, markAnswerPending, newChatId, saveChat, saveFinishedAnswer, useChats,
+  answerParts, chatsKey, errorParts, finishedRevision, isAnswerPending, isUnusedChat, loadChat, markAnswerFinished,
+  markAnswerPending, markChatUsed, newChatId, statusParts, useAnswerActivity, useChatList, type ChatRecord, type Parts,
 } from "@/lib/chats";
 import { Sheet } from "@/components/ui/sheet";
 import { useItemParam } from "@/lib/useItemParam";
@@ -23,44 +25,55 @@ import { clip } from "@/lib/utils";
 export function ChatIndex() {
   const [params] = useSearchParams();
   const rest = params.toString();
-  const latest = useChats()[0];
-  if (!rest && latest) return <Navigate replace to={`/app/chat/${latest.id}`} />;
-  return <Navigate replace to={`/app/chat/${newChatId()}${rest ? `?${rest}` : ""}`} />;
+  const { chats, ready } = useChatList();
+  if (rest) return <Navigate replace to={`/app/chat/${newChatId()}?${rest}`} />;
+  if (!ready) return null;  // which conversation is the latest is not known yet
+  return <Navigate replace to={`/app/chat/${chats[0]?.id ?? newChatId()}`} />;
 }
 
 export function ChatPage() {
   const { chatId = "" } = useParams();
-  useChats(); // re-render when an answer that finished in the background is saved
-  return <ChatThread key={`${chatId}:${finishedRevision(chatId)}`} chatId={chatId} />;
+  useAnswerActivity(); // an answer that was left behind landed: load the conversation again
+  const revision = finishedRevision(chatId);
+  return <ChatLoader key={`${chatId}:${revision}`} chatId={chatId} revision={revision} />;
 }
 
-// [n] in an answer becomes a link the renderer draws as a citation chip: #cite-<n>-<item id>
-function linkCitations(text: string, citations: Citation[]): string {
-  const byN = new Map(citations.map((c) => [c.n, c.item_id]));
-  return text.replace(/\[(\d+)\](?!\()/g, (m, n) => (byN.has(Number(n)) ? `[${n}](#cite-${n}-${byN.get(Number(n))})` : m));
+/** A conversation is read from the server every time it is opened, so every device shows the same one. */
+function ChatLoader({ chatId, revision }: { chatId: string; revision: number }) {
+  const [stored] = useState(() => !isUnusedChat(chatId));  // an id made on this page has nothing to load yet
+  const { data, isPending, isError, refetch } = useQuery({
+    queryKey: ["thread", chatId, revision],
+    queryFn: () => loadChat(chatId),
+    enabled: stored,
+    gcTime: 0,  // never an old copy: the page itself holds the conversation while it is open
+    staleTime: Infinity,
+    refetchOnReconnect: false,
+  });
+  if (stored && isError) {
+    return (
+      <ChatNotice chatId={chatId}>
+        <p className="text-[15px] text-ink">这段对话没有加载出来</p>
+        <p className="mt-1 text-[13px] text-muted">可能是网络断了，或者 Recall 正在重启。</p>
+        <button type="button" onClick={() => refetch()} className="mt-4 h-9 rounded-[10px] bg-ink px-4 text-[14px] text-white">重试</button>
+      </ChatNotice>
+    );
+  }
+  if (stored && isPending) return <ChatNotice chatId={chatId}><LoaderCircle className="mx-auto size-5 animate-spin text-faint" aria-label="正在加载对话" /></ChatNotice>;
+  return <ChatThread chatId={chatId} record={data ?? null} />;
 }
 
-function toLike(m: ThreadMessage | ThreadMessageLike): ThreadMessageLike {
-  return { id: m.id, role: m.role, content: m.content as ThreadMessageLike["content"] };
+function ChatNotice({ chatId, children }: { chatId: string; children: ReactNode }) {
+  return (
+    <div className="flex h-full flex-col">
+      <MobileChatBar current={chatId} />
+      <div className="grid flex-1 place-items-center px-6 text-center"><div>{children}</div></div>
+    </div>
+  );
 }
 
-type Parts = NonNullable<ChatModelRunResult["content"]>;
-const statusParts = (message: string, titles: string[] = []): Parts =>
-  [{ type: "data", name: "recall-status", data: { message, titles } }];
-const errorParts = (message: string): Parts => [{ type: "data", name: "recall-error", data: { message } }];
-const answerParts = (e: Extract<AskEvent, { type: "answer" }>): Parts => [
-  { type: "text", text: linkCitations(e.answer_zh, e.citations) },
-  ...(e.citations.length ? [{ type: "data" as const, name: "recall-sources", data: { citations: e.citations } }] : []),
-];
-const titleOf = (messages: readonly (ThreadMessage | ThreadMessageLike)[]) => {
-  const first = messages.find((m) => m.role === "user");
-  const content = first?.content;
-  return clip(typeof content === "string" ? content : (content || []).map((p) => ("text" in p ? p.text : "")).join(" "), 28);
-};
-
-function ChatThread({ chatId }: { chatId: string }) {
+function ChatThread({ chatId, record }: { chatId: string; record: ChatRecord | null }) {
   const [params, setParams] = useSearchParams();
-  const record = useMemo(() => getChat(chatId), [chatId]);
+  const client = useQueryClient();
   const aboutParam = params.get("about");
   const about = useRef<number | null>(record?.aboutItem ?? (aboutParam && /^\d+$/.test(aboutParam) ? Number(aboutParam) : null));
   const mounted = useRef(true);
@@ -69,18 +82,19 @@ function ChatThread({ chatId }: { chatId: string }) {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      // Left mid-answer: the request carries on and saves the answer when it arrives.
+      // Left mid-answer: the request carries on, the server keeps the answer, and the page loads
+      // the conversation again when it has arrived.
       if (inflight.current) markAnswerPending(chatId, true);
     };
   }, [chatId]);
 
   const adapter = useMemo<ChatModelAdapter>(() => ({
-    // The request runs on its own so that leaving the page does not lose the answer: it is saved
-    // with the conversation when it arrives. Only the stop button (pressed on this page) cancels it.
+    // The request runs on its own so that leaving the page does not lose the answer. Only the stop
+    // button (pressed on this page) cancels it. The server reads a follow-up against the turns it
+    // stored for this conversation, so only the new question is sent.
     async *run({ messages, abortSignal }) {
       const last = messages[messages.length - 1];
       const question = last.content.map((p) => (p.type === "text" ? p.text : "")).join("\n").trim();
-      const history = messages.map(toLike);
       const request = new AbortController();
       abortSignal.addEventListener("abort", () => { if (mounted.current) request.abort(); }, { once: true });
 
@@ -89,27 +103,31 @@ function ChatThread({ chatId }: { chatId: string }) {
       let wake: () => void = () => {};
       const push = (parts: Parts, end = false) => { queue.push(parts); finished ||= end; wake(); };
       inflight.current = true;
+      markChatUsed(chatId);
       void (async () => {
-        let titles: string[] = [];
-        let final: Parts = errorParts("回答中断了，请再问一次");
+        let final: Parts | null = null;  // stays null when the stream was cut off before its end
         try {
-          for await (const event of askStream(question, about.current, request.signal)) {
-            if (event.type === "status") push(statusParts(event.message, titles));
-            else if (event.type === "sources") { titles = event.titles; push(statusParts(`找到 ${event.count} 段相关内容，正在整理回答…`, titles)); }
-            else if (event.type === "error") { final = errorParts(event.message); break; }
-            else if (event.type === "answer") { final = answerParts(event); break; }
+          for await (const event of runChat(chatId, { id: last.id, text: question }, about.current, request.signal)) {
+            if (event.type === "status") push(statusParts(event.message, event.titles));
+            else if (event.type === "error") final = errorParts(event.message);
+            else final = answerParts(event.answer_zh, event.citations);
           }
         } catch (err) {
-          if (request.signal.aborted) { inflight.current = false; push(statusParts("已停止"), true); return; }
-          final = errorParts((err as Error).message || "回答失败，请稍后再试");
+          if (request.signal.aborted) {
+            inflight.current = false;
+            push(statusParts("已停止"), true);
+            client.invalidateQueries({ queryKey: chatsKey });
+            return;
+          }
+          if (err instanceof ApiError) final = errorParts(err.message);  // refused before it started
         }
         inflight.current = false;
-        if (!mounted.current) {
-          saveFinishedAnswer(chatId, history, { id: newChatId(), role: "assistant", content: final as ThreadMessageLike["content"] },
-            { title: titleOf(history), aboutItem: about.current });
-          markAnswerPending(chatId, false);
-        }
-        push(final, true);
+        client.invalidateQueries({ queryKey: chatsKey });  // the list: a new conversation, its title, the order
+        const cutOff = final === null;
+        if (cutOff && mounted.current) toast("连接中断了，正在重新加载这段对话");
+        push(final ?? errorParts("回答中断了，请再问一次"), true);
+        // Not looking at this page any more, or cut off: what the server kept is what happened.
+        if (cutOff || !mounted.current) markAnswerFinished(chatId);
       })();
 
       yield { content: statusParts("正在你的收藏里查找…") };
@@ -122,19 +140,9 @@ function ChatThread({ chatId }: { chatId: string }) {
         await new Promise<void>((resolve) => { wake = resolve; });
       }
     },
-  }), [chatId]);
+  }), [chatId, client]);
 
   const runtime = useLocalRuntime(adapter, { initialMessages: record?.messages });
-
-  // Keep the conversation on this device once a reply has settled.
-  useEffect(() => {
-    const stop = runtime.thread.subscribe(() => {
-      const state = runtime.thread.getState();
-      if (state.isRunning || !state.messages.length || !mounted.current) return;
-      saveChat({ id: chatId, title: titleOf(state.messages), updatedAt: Date.now(), aboutItem: about.current, messages: state.messages.map(toLike) });
-    });
-    return stop;
-  }, [runtime, chatId]);
 
   // Arrived with a question (from search): ask it right away.
   useEffect(() => {
@@ -336,7 +344,7 @@ function Composer({ about, pending }: { about: React.MutableRefObject<number | n
           <ComposerPrimitive.Cancel asChild><Button size="icon" variant="outline" aria-label="停止"><Square className="fill-current" /></Button></ComposerPrimitive.Cancel>
         </ThreadPrimitive.If>
       </ComposerPrimitive.Root>
-      <p className="mt-2 hidden text-center text-[11.5px] text-faint md:block">回车发送，Shift+回车换行 · 每个问题都会重新在你的收藏里查找，回答只来自你收藏过的内容</p>
+      <p className="mt-2 hidden text-center text-[11.5px] text-faint md:block">回车发送，Shift+回车换行 · 可以接着上一个回答追问 · 回答只来自你收藏过的内容</p>
     </div>
   );
 }
@@ -345,7 +353,7 @@ function Composer({ about, pending }: { about: React.MutableRefObject<number | n
 
 function MobileChatBar({ current }: { current: string }) {
   const [open, setOpen] = useState(false);
-  const chats = useChats();
+  const { chats } = useChatList();
   const navigate = useNavigate();
   return (
     <div className="flex h-12 shrink-0 items-center justify-between border-b border-line px-2 md:hidden">
