@@ -12,6 +12,7 @@ import ipaddress
 import secrets
 from typing import Optional
 
+import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -180,18 +181,64 @@ def submit_item(body: SubmitBody):
     return ok({"item": item, "created": created})
 
 
-@router.get("/items")
-def list_items(limit: int = 30, before_id: Optional[int] = None, stage: Optional[str] = None,
-               category: Optional[str] = None):
-    owner_mod.require_owner()
-    items = brain.list_items(limit=limit, before_id=before_id, stage=stage, category=category)
+def _with_summaries(items: list[dict]) -> list[dict]:
     ids = [i["id"] for i in items]
     insights, topics = brain.get_insights(ids), brain.item_topics(ids)
     for item in items:
         insight = insights.get(item["id"]) or {}
         item["summary_zh"] = insight.get("summary_zh", "")
         item["topics"] = topics.get(item["id"], [])
-    return ok({"items": items, "next_before_id": ids[-1] if len(ids) == limit else None})
+    return items
+
+
+@router.get("/items")
+def list_items(limit: int = 30, before_id: Optional[int] = None, stage: Optional[str] = None,
+               category: Optional[str] = None, platform: Optional[str] = None, depth: Optional[str] = None,
+               topic_id: Optional[int] = None):
+    owner_mod.require_owner()
+    items = _with_summaries(brain.list_items(limit=limit, before_id=before_id, stage=stage, category=category,
+                                             platform=platform, depth=depth, topic_id=topic_id))
+    return ok({"items": items, "next_before_id": items[-1]["id"] if len(items) == limit else None})
+
+
+@router.get("/insights")
+def insights():
+    """Numbers for the charts page (no model call)."""
+    owner_mod.require_owner()
+    stats = brain.insight_stats()
+    names = {c["code"]: c["name"] for c in brain.list_categories()}
+    tree = knowledge.knowledge_map(concepts_per_topic=0)
+    topic_counts = {c["code"]: len(c["topics"]) for c in tree}
+    growing = sorted((dict(t, category=c["name"]) for c in tree for t in c["topics"]),
+                     key=lambda t: (-t["new_30d"], -t["item_count"]))[:10]
+    return ok({**stats,
+               "categories": [{"code": code, "name": names.get(code, code), "topics": topic_counts.get(code, 0), **v}
+                              for code, v in sorted(stats["categories"].items(), key=lambda kv: -kv[1]["items"])],
+               "platforms": brain_backlog.depth_counts(),
+               "growing": [{"id": t["id"], "name": t["name"], "category": t["category"], "item_count": t["item_count"],
+                            "new_30d": t["new_30d"], "new_7d": t["new_7d"]} for t in growing if t["new_30d"]]})
+
+
+@router.get("/search")
+def search_items(q: str, limit: int = 30):
+    """The saved items that best match a query (the same hybrid full-text + vector retrieval
+    questions use), each with the passage that matched. No model call."""
+    from app.brain import answer, retrieval
+
+    owner_mod.require_owner()
+    q = q.strip()[:200]
+    if not q:
+        return ok({"items": [], "query": ""})
+    found = retrieval.search(q, max_items=max(1, min(limit, 60)), chunks_per_item=1)
+    best: dict[int, retrieval.Passage] = {}
+    for passage in found.passages:
+        best.setdefault(passage.item_id, passage)
+    items = _with_summaries([dict(found.items[i]) for i in best if i in found.items])
+    for item in items:
+        p = best[item["id"]]
+        item["match"] = {"text": p.text[:240], "kind": p.kind, "t_start": p.t_start,
+                         "url": answer.deep_link(item, p.t_start)}
+    return ok({"items": items, "query": q, "topics": found.topics})
 
 
 @router.get("/items/{item_id}")
@@ -258,7 +305,27 @@ def delete_item(item_id: int, confirm: bool = False):
         raise HTTPException(400, detail={"code": "confirm_required", "message": "删除需要 confirm=true"})
     if not brain.delete_item(item_id):
         raise HTTPException(404, "没有这条内容")
+    from app.brain import covers
+
+    covers.remove(item_id)
     return ok({"deleted": True})
+
+
+@router.get("/items/{item_id}/cover")
+def item_cover(item_id: int):
+    """The item's cover from this Mac's copy (downloaded once from the platform's public image host)."""
+    from app.brain import covers
+
+    owner_mod.require_owner()
+    item = brain.get_item(item_id)
+    if item is None:
+        raise HTTPException(404, "没有这条内容")
+    try:
+        path = covers.fetch(item)
+    except (covers.CoverError, httpx.HTTPError) as exc:
+        raise HTTPException(404, detail={"code": "no_cover", "message": str(exc)[:200] or "封面下载失败"}) from None
+    return FileResponse(path, media_type=covers.media_type(path),
+                        headers={"Cache-Control": "private, max-age=2592000", "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/status")
@@ -356,6 +423,16 @@ def knowledge_map():
     owner_mod.require_owner()
     tree = knowledge.knowledge_map()
     return ok({"categories": tree, "hot": knowledge.hot_topics()})
+
+
+@router.get("/map/graph")
+def knowledge_graph():
+    """The knowledge graph: categories → topics (as on /map) plus how strongly topics are connected."""
+    owner_mod.require_owner()
+    tree = knowledge.knowledge_map(concepts_per_topic=0)
+    present = {t["id"] for c in tree for t in c["topics"]}
+    links = [l for l in knowledge.topic_links() if l["a"] in present and l["b"] in present]
+    return ok({"categories": tree, "links": links})
 
 
 @router.get("/topics/{topic_id}")

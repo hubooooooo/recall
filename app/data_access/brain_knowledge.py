@@ -15,8 +15,8 @@ from typing import Iterable
 from sqlalchemy import delete, func, select, update
 
 from app.data_access.brain import (BrainCategory, BrainConcept, BrainInsight, BrainItem, BrainItemConcept,
-                                   BrainItemTopic, BrainJob, BrainSchedule, BrainTopic, _dumps, _now, _owner, _row,
-                                   _utc)
+                                   BrainItemTopic, BrainJob, BrainLink, BrainSchedule, BrainTopic, _dumps, _now, _owner,
+                                   _row, _utc)
 from app.data_access.session import memory_session, write_session
 
 
@@ -444,6 +444,36 @@ def knowledge_map(*, now: datetime | None = None, concepts_per_topic: int = 5) -
         out.append({"code": category["code"], "name": category["name"],
                     "item_count": sum(r["item_count"] for r in rows), "topics": rows})
     return out
+
+
+def topic_links(limit: int = 2000) -> list[dict]:
+    """How strongly topics are connected, for the knowledge graph: every link between two items of
+    different topics counts once, and so does every item that belongs to both topics.
+    Returns [{"a", "b", "weight"}] with a < b, strongest first. No model calls."""
+    _owner()
+    with memory_session() as session:
+        memberships = session.execute(select(BrainItemTopic.item_id, BrainItemTopic.topic_id)).all()
+        links = session.execute(select(BrainLink.src_item_id, BrainLink.dst_item_id)).all()
+    topics_of: dict[int, set[int]] = {}
+    for item_id, topic_id in memberships:
+        topics_of.setdefault(item_id, set()).add(topic_id)
+    weights: dict[tuple[int, int], int] = {}
+
+    def add(a: int, b: int) -> None:
+        if a != b:
+            key = (min(a, b), max(a, b))
+            weights[key] = weights.get(key, 0) + 1
+    for src, dst in links:
+        for a in topics_of.get(src, ()):
+            for b in topics_of.get(dst, ()):
+                add(a, b)
+    for topics in topics_of.values():
+        ordered = sorted(topics)
+        for i, a in enumerate(ordered):
+            for b in ordered[i + 1:]:
+                add(a, b)
+    rows = [{"a": a, "b": b, "weight": w} for (a, b), w in weights.items()]
+    return sorted(rows, key=lambda r: (-r["weight"], r["a"], r["b"]))[:limit]
 
 
 def hot_topics(limit: int = 6, *, now: datetime | None = None) -> list[dict]:

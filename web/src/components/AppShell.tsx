@@ -1,0 +1,121 @@
+import { Suspense, useEffect, useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { Ellipsis, Plus, Search, Trash2 } from "lucide-react";
+import { AddLinkDialog } from "@/components/AddLink";
+import { CommandMenu } from "@/components/CommandMenu";
+import { PageError } from "@/components/PageError";
+import { ItemDrawer } from "@/components/ItemDrawer";
+import { Tooltip } from "@/components/ui/tooltip";
+import { deleteChat, newChatId, useChats } from "@/lib/chats";
+import { MORE_PAGES, NAV, SYSTEM, WORK } from "@/lib/nav";
+import { cn } from "@/lib/utils";
+
+const navItem = ({ isActive }: { isActive: boolean }) => cn("flex h-9 items-center gap-2.5 rounded-[10px] px-3 text-[14px] text-ink-2 hover:bg-black/[0.04]",
+  isActive && "bg-panel font-medium text-ink shadow-[0_1px_2px_rgba(0,0,0,.06)]");
+
+export function AppShell() {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const location = useLocation();
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSearchOpen((o) => !o); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  return (
+    <div className="flex h-full">
+      <aside className="hidden w-[256px] shrink-0 flex-col border-r border-line bg-sidebar md:flex">
+        <div className="flex h-14 items-center gap-2 px-4">
+          <span className="grid size-7 place-items-center rounded-lg bg-ink text-[13px] font-semibold text-white">R</span>
+          <span className="text-[15px] font-semibold">Recall</span>
+        </div>
+        <div className="flex gap-1.5 px-3">
+          <button type="button" onClick={() => setSearchOpen(true)}
+            className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-[10px] border border-line bg-panel px-3 text-sm text-faint hover:border-line-strong">
+            <Search className="size-4" /> 搜索收藏
+            <kbd className="ml-auto rounded border border-line px-1.5 font-sans text-[11px] text-faint">⌘K</kbd>
+          </button>
+          <Tooltip content="添加链接">
+            <button type="button" aria-label="添加链接" onClick={() => setAddOpen(true)}
+              className="grid size-9 shrink-0 place-items-center rounded-[10px] border border-line bg-panel text-muted hover:border-line-strong hover:text-ink"><Plus className="size-4" /></button>
+          </Tooltip>
+        </div>
+        <nav className="mt-3 space-y-0.5 px-3">
+          {NAV.map(({ to, label, icon: Icon }) => <NavLink key={to} to={to} className={navItem}><Icon className="size-4" /> {label}</NavLink>)}
+        </nav>
+        <nav className="mt-3 space-y-0.5 border-t border-line px-3 pt-3">
+          {WORK.map(({ to, label, icon: Icon }) => <NavLink key={to} to={to} className={navItem}><Icon className="size-4" /> {label}</NavLink>)}
+        </nav>
+        <RecentChats active={location.pathname} />
+        <nav className="space-y-0.5 border-t border-line px-3 py-3">
+          {SYSTEM.map(({ to, label, icon: Icon }) => <NavLink key={to} to={to} className={navItem}><Icon className="size-4" /> {label}</NavLink>)}
+        </nav>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <main className="min-h-0 flex-1">
+          <PageError resetKey={location.pathname}>
+            <Suspense fallback={<div className="grid h-full place-items-center text-[14px] text-faint">加载中…</div>}>
+              <Outlet context={{ openSearch: () => setSearchOpen(true), addLink: () => setAddOpen(true) }} />
+            </Suspense>
+          </PageError>
+        </main>
+        <MobileTabs onSearch={() => setSearchOpen(true)} />
+      </div>
+
+      <CommandMenu open={searchOpen} onOpenChange={setSearchOpen} onAddLink={() => setAddOpen(true)} />
+      <AddLinkDialog open={addOpen} onOpenChange={setAddOpen} />
+      <ItemDrawer />
+    </div>
+  );
+}
+
+function RecentChats({ active }: { active: string }) {
+  const chats = useChats();
+  const navigate = useNavigate();
+  return (
+    <div className="mt-5 flex min-h-0 flex-1 flex-col px-3">
+      <div className="flex items-center justify-between px-3 pb-1.5">
+        <span className="text-[11px] text-faint">最近对话</span>
+        <Tooltip content="新对话">
+          <button type="button" aria-label="新对话" onClick={() => navigate(`/app/chat/${newChatId()}`)}
+            className="grid size-6 place-items-center rounded-md text-muted hover:bg-black/[0.05] hover:text-ink"><Plus className="size-4" /></button>
+        </Tooltip>
+      </div>
+      <div className="scroll-quiet min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+        {chats.length === 0 && <p className="px-3 text-[12.5px] text-faint">还没有对话</p>}
+        {chats.map((c) => {
+          const here = active === `/app/chat/${c.id}`;
+          return (
+            <div key={c.id} className={cn("group flex items-center rounded-[10px] hover:bg-black/[0.04]", here && "bg-black/[0.05]")}>
+              <NavLink to={`/app/chat/${c.id}`} className="min-w-0 flex-1 truncate px-3 py-1.5 text-[13px] text-ink-2">{c.title || "新对话"}</NavLink>
+              <button type="button" aria-label="删除这段对话" onClick={() => { deleteChat(c.id); if (here) navigate("/app/chat"); }}
+                className="mr-1 hidden size-6 place-items-center rounded-md text-faint hover:text-bad group-hover:grid"><Trash2 className="size-3.5" /></button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function MobileTabs({ onSearch }: { onSearch: () => void }) {
+  const { pathname } = useLocation();
+  const tab = "flex flex-1 flex-col items-center gap-0.5 py-1.5 text-[11px]";
+  const inMore = pathname === "/app/more" || MORE_PAGES.some((p) => pathname.startsWith(p.to));
+  return (
+    <nav className="safe-bottom flex border-t border-line bg-panel/95 backdrop-blur md:hidden" aria-label="主导航">
+      {NAV.map(({ to, label, icon: Icon }) => (
+        <NavLink key={to} to={to} className={({ isActive }) => cn(tab, isActive ? "text-ink" : "text-faint")}>
+          <Icon className="size-5" /> {label === "知识图谱" ? "图谱" : label}
+        </NavLink>
+      ))}
+      <button type="button" onClick={onSearch} className={cn(tab, "text-faint")}><Search className="size-5" /> 搜索</button>
+      <NavLink to="/app/more" className={cn(tab, inMore ? "text-ink" : "text-faint")}><Ellipsis className="size-5" /> 更多</NavLink>
+    </nav>
+  );
+}

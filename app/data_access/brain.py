@@ -579,7 +579,8 @@ def update_item(item_id: int, **fields) -> dict | None:
 
 
 def list_items(*, limit: int = 30, before_id: int | None = None, stage: str | None = None,
-               category: str | None = None) -> list[dict]:
+               category: str | None = None, platform: str | None = None, depth: str | None = None,
+               topic_id: int | None = None) -> list[dict]:
     _owner()
     query = select(BrainItem)
     if before_id:
@@ -588,6 +589,12 @@ def list_items(*, limit: int = 30, before_id: int | None = None, stage: str | No
         query = query.where(BrainItem.stage == stage)
     if category:
         query = query.where(BrainItem.category_code == category)
+    if platform:
+        query = query.where(BrainItem.platform == platform)
+    if depth:
+        query = query.where(BrainItem.depth == depth)
+    if topic_id is not None:
+        query = query.where(BrainItem.id.in_(select(BrainItemTopic.item_id).where(BrainItemTopic.topic_id == topic_id)))
     with memory_session() as session:
         rows = session.scalars(query.order_by(BrainItem.id.desc()).limit(max(1, min(limit, 200)))).all()
         return [_row(r) for r in rows]
@@ -800,6 +807,18 @@ def save_links(src_item_id: int, links: list[dict]) -> int:
         return n
 
 
+def links_among(item_ids: Iterable[int]) -> list[dict]:
+    """Links whose both ends are in the given items (e.g. one topic's), strongest first."""
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return []
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainLink).where(BrainLink.src_item_id.in_(ids), BrainLink.dst_item_id.in_(ids))
+                               .order_by(BrainLink.strength.desc(), BrainLink.id)).all()
+        return [_row(r) for r in rows]
+
+
 def links_for(item_id: int) -> list[dict]:
     _owner()
     with memory_session() as session:
@@ -907,6 +926,18 @@ def defer_job(job_id: int, seconds: int, reason: str = "") -> None:
             row.last_error = reason[:2000]
 
 
+def move_queued_jobs(kind: str, *, lane: str, priority: int = 0) -> int:
+    """Move queued jobs of one kind to another lane and make them due now (e.g. topic pages that
+    kept losing the backlog quota to deep reading). Running jobs are left alone."""
+    _owner()
+    with write_session() as session:
+        rows = session.scalars(select(BrainJob).where(BrainJob.kind == kind, BrainJob.status == "queued",
+                                                      BrainJob.lane != lane)).all()
+        for row in rows:
+            row.lane, row.priority, row.run_after = lane, priority, _now()
+        return len(rows)
+
+
 def job_counts() -> dict[str, dict[str, int]]:
     _owner()
     with memory_session() as session:
@@ -1006,6 +1037,44 @@ def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day:
             session.add(row)
         row.calls = (row.calls or 0) + 1
         row.est_tokens = (row.est_tokens or 0) + int(est_tokens)
+
+
+def insight_stats(*, months: int = 12, days: int = 14, now: datetime | None = None) -> dict:
+    """Counts for the insights page, no model call: items saved per month and platform, items per
+    category (deep-read or not), links per relation, model calls per day and lane."""
+    _owner()
+    now = now or _now()
+    local = now.astimezone()
+    first_month = (local.year * 12 + local.month - 1) - (months - 1)
+    month_keys = [f"{(first_month + i) // 12}-{(first_month + i) % 12 + 1:02d}" for i in range(months)]
+    day_keys = [(local - timedelta(days=days - 1 - i)).strftime("%Y-%m-%d") for i in range(days)]
+    with memory_session() as session:
+        items = session.execute(select(BrainItem.platform, BrainItem.collected_at, BrainItem.category_code,
+                                       BrainItem.depth, BrainItem.stage)).all()
+        relations = session.execute(select(BrainLink.relation, func.count(BrainLink.id)).group_by(BrainLink.relation)).all()
+        usage = session.execute(select(BrainUsage.day, BrainUsage.lane, func.sum(BrainUsage.calls))
+                                .where(BrainUsage.day >= day_keys[0]).group_by(BrainUsage.day, BrainUsage.lane)).all()
+    monthly = {k: {} for k in month_keys}
+    categories: dict[str, dict[str, int]] = {}
+    for platform, collected, category, depth, stage in items:
+        when = _utc(collected)
+        if when is not None:
+            key = when.astimezone().strftime("%Y-%m")
+            if key in monthly:
+                monthly[key][platform] = monthly[key].get(platform, 0) + 1
+        if category:
+            c = categories.setdefault(category, {"items": 0, "deep": 0})
+            c["items"] += 1
+            c["deep"] += 1 if depth == "deep" and stage == "done" else 0
+    per_day = {k: {"realtime": 0, "backlog": 0} for k in day_keys}
+    for day, lane, calls in usage:
+        if day in per_day:
+            per_day[day][lane] = per_day[day].get(lane, 0) + int(calls or 0)
+    return {"monthly": [{"month": k, **v} for k, v in monthly.items()],
+            "categories": categories,
+            "relations": {r: int(n) for r, n in relations},
+            "usage": [{"day": k, **v} for k, v in per_day.items()],
+            "total": len(items)}
 
 
 def usage_for_day(day: str | None = None) -> dict[str, int]:

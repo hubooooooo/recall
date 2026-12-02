@@ -69,7 +69,7 @@ def test_topic_page_full_then_incremental(owner):
     assert stored["full"] and stored["consensus"] == [{"text": "智能体需要工具调用", "items": [b, a]}]
     assert stored["timeline"][0] == {"text": "开始关注框架", "items": [b], "when": "2026-10"}
     first = calls[-1]
-    assert first["lane"] == "backlog" and "收藏于" in first["user"] and "<current_page>" not in first["user"]
+    assert first["lane"] == "realtime" and "收藏于" in first["user"] and "<current_page>" not in first["user"]
 
     c = add("Agent 记忆机制")  # a third item joins: incremental update
     answers["brain_topic_page"] = lambda user: TopicPage(one_liner="更新后", consensus=[
@@ -81,6 +81,25 @@ def test_topic_page_full_then_incremental(owner):
     assert second.index("Agent 记忆机制") < second.index("Agent 框架对比")  # new item in detail first, cited ones brief
     assert kn.get_topic(topic["id"])["page"]["consensus"][0]["items"] == [c]
     assert kn.get_topic(topic["id"])["page"]["full"] is False
+
+
+def test_topic_pages_use_the_realtime_quota_and_pick_up_stuck_jobs(owner):
+    """Pages queued in the backlog lane kept losing its quota to deep reading: the nightly run
+    moves them to the realtime lane and makes them due now."""
+    from datetime import datetime, timedelta
+
+    add("Agent 入门"), add("Agent 框架对比")
+    tid = kn.find_topic("智能体")["id"]
+    stuck = brain.enqueue_job("topic_page", lane="backlog", payload={"topic_id": tid},
+                              run_after=datetime.utcnow() + timedelta(hours=20))
+    assert scheduler.queue_topic_pages() == 1
+    from app.data_access.brain import BrainJob
+    from app.data_access.session import memory_session
+    from sqlalchemy import select
+    with memory_session() as session:
+        rows = session.scalars(select(BrainJob).where(BrainJob.kind == "topic_page")).all()
+        assert [(r.id, r.lane, r.priority) for r in rows] == [(stuck["id"], "realtime", -1)]  # moved, not duplicated
+        assert rows[0].run_after <= datetime.utcnow() + timedelta(seconds=5)
 
 
 def test_one_item_topic_gets_no_model_call(owner):
