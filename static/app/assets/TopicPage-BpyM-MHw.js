@@ -1,0 +1,1 @@
+import{H as e,R as t}from"./index-9Epoap6X.js";import{t as n}from"./TopicContent-CGT2kC0t.js";import{t as r}from"./PageHeader-_KNny2uL.js";var i=t();function a(){let{topicId:t=``}=e();return(0,i.jsx)(r,{children:(0,i.jsx)(n,{id:Number(t)},t)})}export{a as TopicPage};

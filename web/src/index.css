@@ -51,3 +51,32 @@ button { cursor: pointer; }
 
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes slide-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+/* Knowledge graph (3D). Names are DOM elements laid over the canvas, so text stays sharp at any zoom. */
+.graph3d-label {
+  margin-top: 4px; padding: 1px 6px; border-radius: 6px; max-width: 15em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; line-height: 1.4; color: rgba(29, 28, 26, 0.86); pointer-events: none; opacity: var(--o, 1); transition: opacity 0.3s;
+  background: rgba(255, 255, 255, 0.74);  /* a name may lie over a topic's core */
+}
+.graph3d-label.is-hidden { opacity: 0; }
+.graph3d-label.is-major { font-size: 13px; font-weight: 500; color: var(--color-ink); }
+.graph3d-label.is-focus {
+  font-size: 14px; font-weight: 600; color: var(--color-accent-ink); background: rgba(238, 240, 253, 0.96); box-shadow: 0 0 0 1px rgba(75, 87, 214, 0.45);
+}
+.graph3d-weight:not(:empty) {
+  margin-left: 5px; padding: 0 5px; border-radius: 999px; background: rgba(75, 87, 214, 0.14); font-size: 11px; font-weight: 500; color: var(--color-accent-ink);
+}
+.graph3d-category {
+  font-size: 15px; font-weight: 600; letter-spacing: 0.14em; white-space: nowrap; opacity: 0.85; pointer-events: none; transition: opacity 0.3s;
+  text-shadow: 0 0 3px #fff, 0 0 8px #fff;
+}
+.graph3d-category.is-off { opacity: 0; }
+.graph3d .float-tooltip-kap {
+  z-index: 1000; max-width: 300px; padding: 10px 12px; border: 1px solid var(--color-line); border-radius: 12px; background: rgba(255, 255, 255, 0.97);
+  font: 13px/1.55 var(--font-sans); color: var(--color-ink-2); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
+}
+/* The library wraps tooltip content in a <body> element, which would pick up the page's own body styles. */
+.graph3d .float-tooltip-kap > body { display: block; height: auto; margin: 0; background: none; color: inherit; font: inherit; }
+.graph3d-tip strong { display: block; font-size: 14px; font-weight: 600; color: var(--color-ink); }
+.graph3d-tip p { margin: 6px 0; color: var(--color-ink-2); }
+.graph3d-tip .meta { font-size: 12px; color: var(--color-muted); }

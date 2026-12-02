@@ -87,7 +87,7 @@ export function TopicContent({ id, compact }: { id: number; compact?: boolean })
         </div>
       </section>
 
-      {data.related.length > 0 && (
+      {!compact && data.related.length > 0 && (  // the graph's panel lists connections itself
         <section>
           <h3 className="mb-2 text-[13px] font-medium text-faint">相关主题</h3>
           <div className="flex flex-wrap gap-1.5">
