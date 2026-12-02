@@ -156,3 +156,23 @@ def test_a_brand_new_topic_is_new_not_heating_up(owner):
         kn.set_item_topics(i, topic)
     t = kn.knowledge_map()[0]["topics"][0]
     assert (t["new_7d"], t["hot"], t["new"]) == (3, False, True)
+
+
+def test_topic_links_count_item_links_and_shared_items(owner):
+    """The 3D map's connections: a link between items of two topics counts once per topic pair,
+    and so does an item in two topics; links inside one topic do not count."""
+    rag = knowledge.resolve_topics("ai", [{"name": "检索增强生成"}])[0]
+    habit = knowledge.resolve_topics("life", [{"name": "习惯"}])[0]
+    work = knowledge.resolve_topics("growth", [{"name": "职业"}])[0]
+    i1, i2, i3, i4 = item(), item(), item(), item()
+    kn.set_item_topics(i1, [rag])
+    kn.set_item_topics(i2, [habit])
+    kn.set_item_topics(i3, [rag, work])       # shared: rag–work
+    kn.set_item_topics(i4, [rag])
+    brain.save_links(i1, [{"dst_item_id": i2, "relation": "supports", "strength": 0.8},   # rag–habit
+                          {"dst_item_id": i4, "relation": "extends", "strength": 0.7}])   # same topic: ignored
+    brain.save_links(i3, [{"dst_item_id": i2, "relation": "contradicts", "strength": 0.9}])  # rag–habit, work–habit
+    pair = lambda a, b: (min(a, b), max(a, b))  # noqa: E731
+    got = {pair(l["a"], l["b"]): l["weight"] for l in kn.topic_links()}
+    assert got == {pair(rag, habit): 2, pair(work, habit): 1, pair(rag, work): 1}
+    assert kn.topic_links(limit=1)[0]["weight"] == 2  # strongest first

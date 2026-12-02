@@ -15,6 +15,8 @@ def test_package_version_reads_file():
 def test_no_hardcoded_versions_in_sources():
     offenders = []
     files = list((ROOT / "static").rglob("*.html")) + list((ROOT / "static").rglob("*.js")) + list((ROOT / "static").rglob("*.css"))
+    # the built front end (hashed file names) is not a source; web/ is
+    files = [f for f in files if f.relative_to(ROOT / "static").parts[0] != "app"]
     files += [ROOT / "app" / "main.py", ROOT / "app" / "__init__.py"]
     for f in files:
         txt = f.read_text(encoding="utf-8")

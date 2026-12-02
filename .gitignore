@@ -28,3 +28,7 @@ golden-report.*
 # Generated intent artifacts (python scripts/embed_intents.py / calibrate_intents.py)
 intents/exemplar-vectors.json
 intents/calibration-report.json
+
+# new front end (web/): dependencies stay local; the build lands in static/app
+web/node_modules/
+web/*.tsbuildinfo

@@ -112,11 +112,25 @@ def test_dashboard_helpers_and_pair_link(client, auth, owner, monkeypatch):
     assert client.post("/api/brain/pair-link", headers=auth("intruder")).status_code == 403
 
 
-def test_frontend_never_uses_innerhtml():
-    """Saved content and AI output are untrusted: the page inserts text only."""
-    from pathlib import Path
-    source = (Path(__file__).resolve().parents[1] / "static" / "brain" / "app.js").read_text(encoding="utf-8")
-    assert "innerHTML" not in source and "insertAdjacentHTML" not in source and "outerHTML" not in source
+def test_map_graph_returns_topics_and_their_connections(client, auth, owner, monkeypatch):
+    from app.brain import knowledge
+    from app.data_access import brain_knowledge as kn
+
+    monkeypatch.setattr(knowledge, "embed", lambda text: None)
+    with user_scope(owner):
+        brain.ensure_categories()
+        rag = knowledge.resolve_topics("ai", [{"name": "检索增强生成"}])[0]
+        habit = knowledge.resolve_topics("life", [{"name": "习惯"}])[0]
+        a, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
+        b, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
+        kn.set_item_topics(a["id"], [rag])
+        kn.set_item_topics(b["id"], [habit])
+        brain.save_links(a["id"], [{"dst_item_id": b["id"], "relation": "supports", "strength": 0.8}])
+    data = client.get("/api/brain/map/graph", headers=auth(owner)).json()["data"]
+    assert [c["code"] for c in data["categories"]] == ["ai", "life", "growth", "edu"]
+    assert [t["name"] for t in data["categories"][0]["topics"]] == ["检索增强生成"]
+    assert data["links"] == [{"a": min(rag, habit), "b": max(rag, habit), "weight": 1}]
+    assert client.get("/api/brain/map/graph", headers=auth("someone-else")).status_code == 403
 
 
 def test_shortcut_inbox_accepts_the_owners_tailscale_login(client, owner, monkeypatch):

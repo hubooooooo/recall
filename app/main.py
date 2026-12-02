@@ -1755,6 +1755,12 @@ def _versioned_text(path: Path) -> str:
 class VersionedStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):  # type: ignore[override]
         resp = await super().get_response(path, scope)
+        if path.replace("\\", "/").startswith("app/assets/"):
+            # The built front end names every file after a hash of its contents (app/assets/index-1a2b.js):
+            # served as they are, cached for good, revalidated never.
+            if resp.status_code == 200:
+                resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return resp
         if resp.status_code == 200 and path.endswith(_VERSIONED_SUFFIXES) and isinstance(resp, FileResponse):
             from fastapi.responses import Response as _Resp
 
@@ -1782,14 +1788,24 @@ def index():
 
 
 @app.get("/brain", include_in_schema=False)
-def brain_page():
-    """Recall second brain (static/brain); data comes from the owner-only /api/brain."""
-    return _versioned_page("brain/index.html")
+@app.get("/app", include_in_schema=False)
+@app.get("/app/{path:path}", include_in_schema=False)
+def recall_app(path: str = ""):
+    """Recall second brain: the front end in web/, built into static/app; it routes in the browser.
+
+    /brain stays the stable entry (home-screen icon, notification and pairing links);
+    the page maps its old #/… addresses to /app/…. Data comes from the owner-only /api/brain."""
+    from fastapi.responses import FileResponse as _File
+
+    page = STATIC / "app" / "index.html"
+    if not page.exists():
+        raise HTTPException(404, "static/app missing: build web/ first (cd web && npm run build)")
+    return _File(page, media_type="text/html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/brain-sw.js", include_in_schema=False)
 def brain_service_worker():
-    # Served from the root so its scope covers /brain (home-screen app and Web Push).
+    # Served from the root so its scope covers /brain and /app (home-screen app and Web Push).
     return FileResponse(STATIC / "brain" / "sw.js", media_type="text/javascript",
                         headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"})
 

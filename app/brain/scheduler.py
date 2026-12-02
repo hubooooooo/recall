@@ -53,10 +53,18 @@ class Task:
         return slot - timedelta(days=7)
 
 
-def queue_topic_pages() -> int:
-    stale = knowledge.stale_topics(limit=config.topic_pages_per_night())
+TOPIC_PAGE_LANE, TOPIC_PAGE_PRIORITY = "realtime", -1
+
+
+def queue_topic_pages(limit: int | None = None) -> int:
+    """Topic pages are what the owner reads on the knowledge graph, so they use the realtime lane's daily
+    quota (new shares use a small part of it) instead of losing the backlog quota to deep reading
+    every night (2026-12-01: 1 page written for 130 topics)."""
+    brain.move_queued_jobs("topic_page", lane=TOPIC_PAGE_LANE, priority=TOPIC_PAGE_PRIORITY)
+    stale = knowledge.stale_topics(limit=limit or config.topic_pages_per_night())
     for topic in stale:
-        brain.enqueue_job("topic_page", lane="backlog", payload={"topic_id": topic["id"]})
+        brain.enqueue_job("topic_page", lane=TOPIC_PAGE_LANE, priority=TOPIC_PAGE_PRIORITY,
+                          payload={"topic_id": topic["id"]})
     return len(stale)
 
 
