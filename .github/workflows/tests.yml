@@ -28,3 +28,18 @@ jobs:
       - run: pip install -r requirements.txt -r requirements-dev.txt -c requirements.lock
       - name: Full pytest
         run: python -m pytest -q
+
+  # scripts/recall_setup.sh installs requirements-brain.txt on top of requirements.txt under the
+  # same lock. The tests job never installs it, so a pin there that contradicts the lock would
+  # only show up when the setup script runs on the Mac. Resolve the same set here; nothing is
+  # installed.
+  brain-deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: requirements-brain.txt resolves against requirements.lock
+        run: pip install --dry-run -r requirements.txt -r requirements-brain.txt -c requirements.lock
