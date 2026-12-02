@@ -36,6 +36,8 @@ const page = <K extends string>(load: () => Promise<Record<K, React.ComponentTyp
   }));
 const GraphPage = page(() => import("@/pages/GraphPage"), "GraphPage");
 const TopicPage = page(() => import("@/pages/TopicPage"), "TopicPage");
+const TrailsPage = page(() => import("@/pages/TrailsPage"), "TrailsPage");
+const TrailPage = page(() => import("@/pages/TrailsPage"), "TrailPage");
 const InsightsPage = page(() => import("@/pages/InsightsPage"), "InsightsPage");
 const DigestsPage = page(() => import("@/pages/DigestsPage"), "DigestsPage");
 const DigestPage = page(() => import("@/pages/DigestsPage"), "DigestPage");
@@ -56,6 +58,8 @@ export function App() {
         <Route path="library" element={<LibraryPage />} />
         <Route path="graph" element={<GraphPage />} />
         <Route path="topics/:topicId" element={<TopicPage />} />
+        <Route path="trails" element={<TrailsPage />} />
+        <Route path="trails/:topicId" element={<TrailPage />} />
         <Route path="insights" element={<InsightsPage />} />
         <Route path="digests" element={<DigestsPage />} />
         <Route path="digests/:digestId" element={<DigestPage />} />

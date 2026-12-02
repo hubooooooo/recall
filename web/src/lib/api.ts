@@ -51,6 +51,8 @@ export type Item = {
   depth: string;
   error: string;
   origin: string;
+  via?: string;  // share / sync: saved now; import: an old favourite
+  when?: string | null;  // when the content appeared: published, else saved (trails only)
   outdated_status: string;
   outdated_reason?: string;
   summary_zh?: string;
@@ -76,6 +78,7 @@ export type ItemLink = {
   src_item_id: number;
   dst_item_id: number;
   other: Item;
+  earlier?: boolean;  // the other item appeared before this one
 };
 
 export type ItemDetail = {
@@ -221,6 +224,23 @@ export type TopicDetail = {
   items: Item[];
   related: { id: number; name: string; shared: number }[];
 };
+
+// Trails (app/brain/api_trails.py): items in the order they appeared, and the links between them.
+export type TrailLink = { link_id: number; item_id: number; relation: string; strength: number; rationale_zh: string };
+export type TrailItem = Item & { prev: TrailLink[]; outside: number };
+export type TopicTrail = {
+  topic: { id: number; name: string; description: string; item_count: number; category_code: string };
+  category: { code: string; name: string } | null;
+  items: TrailItem[];
+  links: number;
+};
+export type FeedLink = { link_id: number; item: Item; relation: string; strength: number; rationale_zh: string };
+export type FeedItem = Item & {
+  read_at: string | null; recall_note_zh: string; prev: FeedLink[]; next: FeedLink[]; prev_count: number; next_count: number;
+  trail_topic: { id: number; name: string } | null;
+};
+export type TrailFeed = { items: FeedItem[]; next_offset: number | null };
+export type TopicMap = { categories: GraphCategory[] };
 
 export type Insights = {
   total: number;

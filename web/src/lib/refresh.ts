@@ -2,7 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 
 /** Everything that lists saved items: refresh it after an item changes or goes away. */
 export function refreshItemViews(client: QueryClient, id?: number) {
-  for (const key of [["items"], ["search"], ["topic"], ["actions"], ["status"], ["map-graph"], ["insights"]]) {
+  for (const key of [["items"], ["search"], ["topic"], ["actions"], ["status"], ["map-graph"], ["insights"], ["trail"], ["trail-feed"]]) {
     client.invalidateQueries({ queryKey: key });
   }
   if (id !== undefined) client.invalidateQueries({ queryKey: ["item", id] });

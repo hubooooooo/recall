@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, MessageSquareText, RotateCw, Sparkles, Trash2 } from "lucide-react";
+import { ExternalLink, MessageSquareText, RotateCw, Sparkles, Trash2, Waypoints } from "lucide-react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { Badge, PlatformMark } from "@/components/ui/badge";
@@ -10,10 +10,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Confirm } from "@/components/Confirm";
 import { Cover } from "@/components/Cover";
-import { api, type ItemDetail } from "@/lib/api";
+import { api, type ItemDetail, type ItemLink } from "@/lib/api";
 import { inProgress, refreshItemViews } from "@/lib/refresh";
 import { useItemParam } from "@/lib/useItemParam";
-import { RELATIONS, clock, cn, duration, when } from "@/lib/utils";
+import { RELATIONS, appearedAt, clock, cn, duration, when, yearMonth } from "@/lib/utils";
 
 function deepLink(url: string, platform: string, t: number): string {
   const s = Math.floor(t);
@@ -122,7 +122,7 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
           <TabsList>
             <TabsTrigger value="summary">摘要</TabsTrigger>
             <TabsTrigger value="transcript" disabled={!data.transcript.length && !data.body_text}>文字稿</TabsTrigger>
-            <TabsTrigger value="links">相关收藏{data.links.length ? ` ${data.links.length}` : ""}</TabsTrigger>
+            <TabsTrigger value="links">前文和后续{data.links.length ? ` ${data.links.length}` : ""}</TabsTrigger>
           </TabsList>
 
           <TabsContent value="summary" className="space-y-5 pt-4">
@@ -169,30 +169,55 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
             ) : <p className="whitespace-pre-wrap text-[14px] leading-relaxed text-ink-2">{data.body_text}</p>}
           </TabsContent>
 
-          <TabsContent value="links" className="pt-3">
+          <TabsContent value="links" className="space-y-5 pt-4">
+            {data.links.length > 0 && data.topics.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[13px] text-muted">
+                <Waypoints className="size-3.5" /> 在脉络里看
+                {data.topics.map((t) => (
+                  <button key={t.id} type="button" onClick={() => navigate(`/app/trails/${t.id}?focus=${item.id}`)}>
+                    <Badge tone="accent" className="hover:bg-[#E2E5FB]">{t.name}</Badge>
+                  </button>
+                ))}
+              </div>
+            )}
             {data.links.length ? (
-              <ul className="divide-y divide-line">
-                {data.links.map((l) => {
-                  const rel = RELATIONS[l.relation] || { name: l.relation, tone: "muted" as const };
-                  return (
-                    <li key={l.id}>
-                      <button type="button" onClick={() => onOpenItem(l.other.id)} className="flex w-full gap-3 py-3 text-left hover:bg-black/[0.02]">
-                        <Cover item={l.other} className="h-12 w-20 shrink-0" />
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2"><Badge tone={rel.tone}>{rel.name}</Badge>
-                            <span className="truncate text-[14px] font-medium text-ink">{l.other.title}</span></div>
-                          {l.rationale_zh && <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-muted">{l.rationale_zh}</p>}
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+              <>
+                <LinkGroup title="前文 · 比它早的" links={data.links.filter((l) => l.earlier !== false)} onOpenItem={onOpenItem} />
+                <LinkGroup title="后续 · 比它晚的" links={data.links.filter((l) => l.earlier === false)} onOpenItem={onOpenItem} />
+              </>
             ) : <p className="text-[14px] text-muted">还没有找到和它相关的收藏。</p>}
           </TabsContent>
         </Tabs>
       </div>
     </div>
+  );
+}
+
+/** The linked items on one side of this one in time, strongest first. */
+function LinkGroup({ title, links, onOpenItem }: { title: string; links: ItemLink[]; onOpenItem: (id: number) => void }) {
+  if (!links.length) return null;
+  return (
+    <section>
+      <h3 className="text-xs font-medium tracking-wide text-faint">{title} {links.length} 条</h3>
+      <ul className="mt-1 divide-y divide-line">
+        {links.map((l) => {
+          const rel = RELATIONS[l.relation] || { name: l.relation, tone: "muted" as const };
+          return (
+            <li key={l.id}>
+              <button type="button" onClick={() => onOpenItem(l.other.id)} className="flex w-full gap-3 py-3 text-left hover:bg-black/[0.02]">
+                <Cover item={l.other} className="h-12 w-20 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2"><Badge tone={rel.tone} className="shrink-0">{rel.name}</Badge>
+                    <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-ink">{l.other.title}</span>
+                    <span className="shrink-0 text-[12px] tabular-nums text-faint">{yearMonth(appearedAt(l.other))}</span></div>
+                  {l.rationale_zh && <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-muted">{l.rationale_zh}</p>}
+                </div>
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 

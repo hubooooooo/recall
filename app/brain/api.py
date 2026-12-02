@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.auth import SESSION_COOKIE, mint_user_token
-from app.brain import config, intake, owner as owner_mod
+from app.brain import config, intake, owner as owner_mod, trails
 from app.data_access import brain, brain_backlog, brain_knowledge as knowledge, brain_sync, system_scope, user_scope
 
 log = logging.getLogger("app.brain.api")
@@ -286,8 +286,10 @@ def get_item(item_id: int):
     links = brain.links_for(item_id)
     other_ids = {l["dst_item_id"] if l["src_item_id"] == item_id else l["src_item_id"] for l in links}
     others = brain.get_items(other_ids)
-    related = [{**l, "other": others.get(l["dst_item_id"] if l["src_item_id"] == item_id else l["src_item_id"])}
-               for l in links]
+    related = []
+    for l in links:  # "earlier": the other item came before this one (design §13.9)
+        other = others.get(l["dst_item_id"] if l["src_item_id"] == item_id else l["src_item_id"])
+        related.append({**l, "other": other, **(trails.seen_from(item, l, other) if other else {})})
     content = brain.get_content(item_id) or {}
     newer = brain.get_item(item["superseded_by"]) if item.get("superseded_by") else None
     return ok({"item": item, "insight": brain.get_insight(item_id),
@@ -698,6 +700,7 @@ def pair_link():
 
 
 # Phase 5 endpoints (digests, actions, topic clean-up, drafts) register on the same router,
-# and so do the conversations (threads, the AG-UI run endpoint).
+# and so do the conversations (threads, the AG-UI run endpoint) and the trails.
 from app.brain import api_wake  # noqa: E402,F401
 from app.brain import api_chat  # noqa: E402,F401
+from app.brain import api_trails  # noqa: E402,F401
