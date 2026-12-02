@@ -36,6 +36,24 @@ export function when(iso?: string | null): string {
   return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月`;
 }
 
+/** When a saved item appeared: its publication date, else when it was saved (as the trails order them). */
+export const appearedAt = (item: { when?: string | null; published_at?: string | null; collected_at?: string | null }) =>
+  item.when || item.published_at || item.collected_at || null;
+
+/** A calendar date in full, for trails: 2026 年 6 月 16 日. */
+export function fullDate(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日`;
+}
+
+/** 2026.06 — a date at the scale a trail is read at. */
+export function yearMonth(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
 export function clock(seconds?: number | null): string {
   if (seconds === null || seconds === undefined) return "";
   const s = Math.floor(seconds);

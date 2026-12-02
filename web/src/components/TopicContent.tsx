@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router";
 import { toast } from "sonner";
-import { MessageSquareText, PenLine, RefreshCw } from "lucide-react";
+import { MessageSquareText, PenLine, RefreshCw, Waypoints } from "lucide-react";
 import { ItemRow } from "@/components/ItemRow";
 import { PointList } from "@/components/CitedMarkdown";
 import { Badge } from "@/components/ui/badge";
@@ -51,6 +51,7 @@ export function TopicContent({ id, compact }: { id: number; compact?: boolean })
         {topic.description && <p className="mt-1 text-[14px] leading-relaxed text-muted">{topic.description}</p>}
         <div className="mt-3 flex flex-wrap gap-2">
           <Button size="sm" variant="soft" onClick={() => navigate(`/app/chat/${newChatId()}?q=${encodeURIComponent(ask)}`)}><MessageSquareText /> 问这个主题</Button>
+          {items.length > 1 && <Button size="sm" variant="outline" onClick={() => navigate(`/app/trails/${id}`)}><Waypoints /> 看脉络</Button>}
           {done > 0 && <Button size="sm" variant="outline" onClick={() => navigate(`/app/outputs?kind=write&topic=${id}`)}><PenLine /> 用它写东西</Button>}
           {compact && <Link to={`/app/topics/${id}`} className="inline-flex h-8 items-center px-2 text-[13px] text-accent-ink hover:underline">打开主题页 →</Link>}
           {!compact && page && done >= 2 && (

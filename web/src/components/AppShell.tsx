@@ -9,7 +9,7 @@ import { PageError } from "@/components/PageError";
 import { ItemDrawer } from "@/components/ItemDrawer";
 import { Tooltip } from "@/components/ui/tooltip";
 import { chatsKey, moveLocalChats, newChatId, removeChat, useChatList } from "@/lib/chats";
-import { MORE_PAGES, NAV, SYSTEM, WORK } from "@/lib/nav";
+import { MORE_PAGES, NAV, SYSTEM, TABS, WORK } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 
 const navItem = ({ isActive }: { isActive: boolean }) => cn("flex h-9 items-center gap-2.5 rounded-[10px] px-3 text-[14px] text-ink-2 hover:bg-black/[0.04]",
@@ -127,7 +127,7 @@ function MobileTabs({ onSearch }: { onSearch: () => void }) {
   const inMore = pathname === "/app/more" || MORE_PAGES.some((p) => pathname.startsWith(p.to));
   return (
     <nav className="safe-bottom flex border-t border-line bg-panel/95 backdrop-blur md:hidden" aria-label="主导航">
-      {NAV.map(({ to, label, icon: Icon }) => (
+      {TABS.map(({ to, label, icon: Icon }) => (
         <NavLink key={to} to={to} className={({ isActive }) => cn(tab, isActive ? "text-ink" : "text-faint")}>
           <Icon className="size-5" /> {label === "知识图谱" ? "图谱" : label}
         </NavLink>

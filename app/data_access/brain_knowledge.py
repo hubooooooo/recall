@@ -12,7 +12,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 
 from app.data_access.brain import (BrainCategory, BrainConcept, BrainInsight, BrainItem, BrainItemConcept,
                                    BrainItemTopic, BrainJob, BrainLink, BrainSchedule, BrainTopic, _dumps, _now, _owner,
@@ -470,3 +470,33 @@ def hot_topics(limit: int = 6, *, now: datetime | None = None) -> list[dict]:
     """Topics with the most new items in the last 7 days (for the dashboard)."""
     rows = [dict(t, category=c["name"]) for c in knowledge_map(now=now) for t in c["topics"] if t["new_7d"]]
     return sorted(rows, key=lambda t: (-t["new_7d"], -t["item_count"]))[:limit]
+
+
+# ---------------------------------------------------------------- trails (design §13.9)
+
+def links_touching(item_ids: Iterable[int]) -> list[dict]:
+    """Every link with an end among item_ids, strongest first. No model calls."""
+    ids = sorted({int(i) for i in item_ids})
+    if not ids:
+        return []
+    _owner()
+    with memory_session() as session:
+        rows = session.scalars(select(BrainLink)
+                               .where(or_(BrainLink.src_item_id.in_(ids), BrainLink.dst_item_id.in_(ids)))
+                               .order_by(BrainLink.strength.desc(), BrainLink.id)).all()
+        return [_row(r) for r in rows]
+
+
+def recently_read(limit: int = 20, offset: int = 0, *, new_only: bool = False) -> list[dict]:
+    """Deep-read items, the one understood last first: [{**item, "read_at"}].
+    new_only leaves out the old favourites that came in through an import."""
+    _owner()
+    with memory_session() as session:
+        query = (select(BrainItem, BrainInsight.created_at)
+                 .join(BrainInsight, BrainInsight.item_id == BrainItem.id)
+                 .where(BrainItem.stage == "done"))
+        if new_only:
+            query = query.where(BrainItem.via != "import")
+        rows = session.execute(query.order_by(BrainInsight.created_at.desc(), BrainItem.id.desc())
+                               .limit(max(1, limit)).offset(max(0, offset))).all()
+        return [{**_row(item), "read_at": _utc(read_at)} for item, read_at in rows]
