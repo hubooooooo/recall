@@ -7,6 +7,7 @@ import { AddLinkDialog } from "@/components/AddLink";
 import { CommandMenu } from "@/components/CommandMenu";
 import { PageError } from "@/components/PageError";
 import { ItemDrawer } from "@/components/ItemDrawer";
+import { Logo } from "@/components/Logo";
 import { Tooltip } from "@/components/ui/tooltip";
 import { chatsKey, moveLocalChats, newChatId, removeChat, useChatList } from "@/lib/chats";
 import { MORE_PAGES, NAV, SYSTEM, TABS, WORK } from "@/lib/nav";
@@ -36,7 +37,7 @@ export function AppShell() {
     <div className="flex h-full">
       <aside className="hidden w-[256px] shrink-0 flex-col border-r border-line bg-sidebar md:flex">
         <div className="flex h-14 items-center gap-2 px-4">
-          <span className="grid size-7 place-items-center rounded-lg bg-ink text-[13px] font-semibold text-white">R</span>
+          <Logo className="size-8 rounded-[10px]" />
           <span className="text-[15px] font-semibold">Recall</span>
         </div>
         <div className="flex gap-1.5 px-3">
