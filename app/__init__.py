@@ -1,4 +1,4 @@
-"""Personal Agent — a personal assistant agent service."""
+"""Recall — a personal second brain (started from the Personal-Agent 0.8.2 base)."""
 
 import os as _os
 from pathlib import Path as _Path

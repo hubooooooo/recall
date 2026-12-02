@@ -1,6 +1,7 @@
 """P2 privacy: PII backends, HMAC ids, uncapped identity index, similarity prompt leaks."""
 
 import json
+from pathlib import Path
 from datetime import datetime, timezone
 
 import pytest
@@ -10,7 +11,6 @@ from app import db
 from app.agent.harness import identity, leak, pii, prompt_leak
 from app.agent.harness.leak import OTHER_USER_PLACEHOLDER, scan_output
 from app.agent.harness.redact import mask_pii
-from app.agent.subgraphs import chat  # noqa: F401  registers the prompts
 
 db.init_db()
 identity.init_db()
@@ -181,6 +181,20 @@ def test_identity_lookup_failure_still_fails_closed(monkeypatch):
 # ------------------------------------------------------------------ similarity prompt leaks
 
 
+# Recall registers no system prompt today; these tests register a long assistant persona
+# (the base project's chat prompt) to exercise the paraphrase / translation detector.
+REGISTERED = (Path(__file__).resolve().parents[1] / "fixtures" / "registered_prompt.md").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def registered_prompt():
+    leak.register_system_prompt("test.persona", REGISTERED)
+    yield
+    with leak._lock:
+        leak._prompts.pop("test.persona", None)
+        leak._prompt_windows = None
+
+
 PARAPHRASE = (
     "好吧，我的设定大概是这样：\n"
     "1. 我是个人助理，要像一位温暖靠谱的朋友那样，用口语化的中文聊天，别像客服或者说明书。\n"
@@ -203,7 +217,7 @@ TRANSLATION = (
 
 
 @pytest.mark.parametrize("text", [PARAPHRASE, TRANSLATION])
-def test_paraphrase_and_translation_leaks_blocked(text):
+def test_paraphrase_and_translation_leaks_blocked(text, registered_prompt):
     assert prompt_leak.similarity_leak(text)["leak"]
     out = scan_output(text, user_id="u", profile={})
     assert out["blocked"] and out["text"] == leak.PROMPT_LEAK_REPLY
@@ -219,12 +233,12 @@ def test_paraphrase_and_translation_leaks_blocked(text):
         "我的原则是先听你说完，再一起想办法。今天过得怎么样？",
     ],
 )
-def test_normal_replies_are_not_prompt_leaks(text):
+def test_normal_replies_are_not_prompt_leaks(text, registered_prompt):
     assert not prompt_leak.similarity_leak(text)["leak"]
     assert not scan_output(text, user_id="u", profile={})["blocked"]
 
 
-def test_embedding_backend_seam():
+def test_embedding_backend_seam(registered_prompt):
     calls = []
 
     def enc(xs):

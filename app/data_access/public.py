@@ -15,16 +15,9 @@ from app.data_access import current_user
 SHARED_REFERENCE_STORES = MappingProxyType({
     "prompt_templates": ("app/prompts/*/*.md", "app.prompts._loaded",
                          "app.agent.harness.leak._prompts", "app.agent.harness.prompt_leak._cache"),
-    "skills": ("app/agent/skills/registry.json", "app/agent/skills/packages/",
-               "app.agent.skills.registry"),
-    "reference_vocabularies": ("app.agent.budget_tiers.TASK_DIFFICULTY",),
-    "tool_and_adapter_catalogs": ("app.agent.tool_registry._REGISTRY",
-                                  "app.channels.registry._ADAPTERS", "app.channels.registry._ALIASES"),
 })
 # No public knowledge DB exists. Web sources are fetched per request and never stored as shared data.
 # Gateway config/pricing caches derive from deployment config, not user content.
-# Usage rings and scheduler status are operational data, exposed as de-identified
-# metrics; feedback/traces/audit lists are admin-only (see tests/test_ac4_s3_public.py).
 
 
 class PublicWriteForbidden(PermissionError):

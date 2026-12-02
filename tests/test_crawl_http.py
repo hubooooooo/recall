@@ -11,57 +11,6 @@ from app.crawl.policy import get_policy
 from tests.test_crawl_router import crawl  # shared isolated network-denying fixture
 
 
-def test_encoded_proxy_username_redacted_from_results_cache_audit_and_trace(crawl, monkeypatch, caplog, uid):
-    from app.agent import crawl_tools, tool_registry
-    from app.agent.harness import traces
-    from app.tools import crawl as tools
-
-    router, handlers, calls, _ = crawl
-    encoded, decoded = "account%40tenant", "account@tenant"
-    password = "synthetic-proxy-password"
-    proxy = f"http://{encoded}:{password}@proxy.example:8080"
-    monkeypatch.setenv("CRAWL_PROXY_URL", proxy)
-    router.config["adapters"]["hn.algolia"]["proxy"] = True
-    destination = f"https://hn.algolia.com/{encoded}/{decoded}"
-    handlers["https://hn.algolia.com/api/v1/search"] = http.Response(302, b"", {"location": destination})
-    handlers[destination] = {"hits": [{
-        "objectID": "1", "url": "https://source.example/1", "title": f"{encoded} | {decoded} | {proxy}",
-        "story_text": f"Synthetic result for {decoded}",
-    }]}
-    monkeypatch.setattr(tools.crawl_router, "route", router.route)
-    recorded = Mock()
-    monkeypatch.setattr(traces, "record_step", recorded)
-    monkeypatch.setattr(tool_registry, "_sample_read", lambda: True)
-    args = {"query": "synthetic"}
-    outputs = []
-    for cached in (False, True):
-        out = tool_registry.invoke_tool("get_hn", args, {"user_id": uid})
-        assert out["trust"] == "untrusted_source_data"
-        assert out["data"]["status"] == "ok"
-        assert out["data"]["cached"] is cached
-        assert out["data"]["items"][0]["title"] == "[redacted] | [redacted] | [redacted]"
-        outputs.append(out)
-
-    monkeypatch.setattr(crawl_tools.llm_gateway, "has_llm", lambda *a: True)
-    monkeypatch.setattr(crawl_tools.llm_gateway, "chat_json", lambda *a, **kw: {
-        "calls": [{"tool": "get_hn", "args": args}]})
-    context = crawl_tools.source_context("Find synthetic discussions", {"user_id": uid})
-    assert "https://source.example/1" in context and "[redacted]" in context
-    tool_traces = [call.kwargs for call in recorded.call_args_list if call.kwargs.get("tool") == "get_hn"]
-    assert len(tool_traces) == 3 and all(row["ok"] for row in tool_traces)
-    assert len(calls) == 3  # robots, initial request, redirect; cached calls do no I/O
-    assert all(call[2]["proxy"] == proxy for call in calls)
-    with router.store.connect() as db:
-        audit = db.execute("SELECT * FROM crawl_audit").fetchall()
-        cache = db.execute("SELECT payload FROM crawl_cache").fetchall()
-    assert len(audit) == 3
-    assert audit[-1][3] == "https://hn.algolia.com/[redacted]/[redacted]"
-    assert cache
-    rendered = json.dumps([outputs, audit, cache, [call.kwargs for call in recorded.call_args_list]]) + context + caplog.text
-    for secret in (proxy, encoded, decoded, password):
-        assert secret not in rendered
-
-
 @pytest.mark.parametrize("adapter,start,params,payload,secret_env", [
     ("social.x_api", "https://api.x.com/2/tweets/search/recent", {"query": "synthetic"},
      {"data": [{"id": "1234", "text": "Synthetic post"}]}, "X_BEARER_TOKEN"),

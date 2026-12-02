@@ -1,17 +1,15 @@
-"""Legacy tier resolution (env → model/base/key), offline helpers and compat shims.
+"""Legacy tier resolution (env → model/base/key).
 
-``resolve_tier`` seeds the default model registry of ``app.gateway``; the actual
-HTTP calls, fallback chain, limits and usage records live in ``app.gateway``.
-Missing keys fall back to the other tier when the vendor matches, otherwise to
-offline mock for that call.
+``resolve_tier`` seeds the default model registry of ``app.gateway`` (the STRONG tier
+Recall falls back to when the Claude CLI fails); the actual HTTP calls, fallback chain,
+limits and usage records live in ``app.gateway``.
 """
 
 from __future__ import annotations
 
 import os
-import contextvars
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -82,14 +80,6 @@ def _env(*names: str) -> str:
         if v:
             return v
     return ""
-
-
-def _max_retries() -> int:
-    raw = (_env("LLM_MAX_RETRIES") or "2").strip()
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return 2
 
 
 def _default_model(tier: ModelTier) -> str:
@@ -179,221 +169,3 @@ def resolve_tier(tier: ModelTier) -> dict[str, Any]:
         "api_key": key,  # never expose in health; stripped in routing_config
         "mode": "live" if live else "mock",
     }
-
-
-def has_llm(tier: Optional[ModelTier] = None) -> bool:
-    if tier is None:
-        return resolve_tier(ModelTier.FAST)["has_key"] or resolve_tier(ModelTier.STRONG)["has_key"]
-    return bool(resolve_tier(tier)["has_key"])
-
-
-def model_for(tier: ModelTier) -> str:
-    return resolve_tier(tier)["model"]
-
-
-def base_url(tier: Optional[ModelTier] = None) -> str:
-    t = tier or ModelTier.FAST
-    return resolve_tier(t)["base_url"]
-
-
-def routing_config() -> dict[str, Any]:
-    """Public health / routing snapshot (no secrets)."""
-    fast = resolve_tier(ModelTier.FAST)
-    strong = resolve_tier(ModelTier.STRONG)
-    from app.gateway.config import get_config
-
-    gateway = get_config()
-
-    def _public(cfg: dict[str, Any], tier: str) -> dict[str, Any]:
-        # The gateway chain may borrow the other tier's keyed models (single-key
-        # setups); report the chain that will actually serve requests.
-        chain = [spec.id for spec in gateway.chain(tier)]
-        live = any(spec.has_key() for spec in gateway.chain(tier))
-        return {
-            "model": cfg["model"],
-            "base_url": cfg["base_url"],
-            "provider": cfg["provider"],
-            "has_key": cfg["has_key"],
-            "key_source": cfg["key_source"] if cfg["has_key"] else "none",
-            "mode": "live" if live else cfg["mode"],
-            "chain": chain,
-        }
-
-    return {
-        "has_key": has_llm(),
-        "fast": _public(fast, "fast"),
-        "strong": _public(strong, "strong"),
-        "timeouts": {
-            "fast": _timeout_for(ModelTier.FAST),
-            "strong": _timeout_for(ModelTier.STRONG),
-        },
-        "empty_escalate_fast_to_strong": (_env("LLM_EMPTY_ESCALATE") or "1")
-        not in ("0", "false", "False", "no"),
-        "max_retries": _max_retries(),
-        # backwards-compatible flat fields
-        "base_url": fast["base_url"],
-        "fast_model": fast["model"],
-        "strong_model": strong["model"],
-        "policy": {
-            "chat": "fast",
-            "draft": "fast|strong(config)",
-            "summary": "fast",
-        },
-        "vendors_documented": {
-            "kimi": {"base": "https://api.moonshot.cn/v1", "models": ["kimi-k2.6", "kimi-k3"]},
-            "deepseek": {"base": "https://api.deepseek.com/v1", "models": ["deepseek-chat", "deepseek-reasoner"]},
-            "qwen": {
-                "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                "models": ["qwen-turbo", "qwen-plus"],
-                "key": "DASHSCOPE_API_KEY",
-            },
-            "openai": {"base": "https://api.openai.com/v1", "models": ["gpt-4o-mini", "gpt-4o"]},
-        },
-    }
-
-
-def capabilities() -> dict[str, Any]:
-    """Skill/tool list for the Personal Agent shape."""
-    return {
-        "tools": [
-            {
-                "id": "chat",
-                "name": "对话与记忆",
-                "tier": "fast",
-                "description": "带长期记忆的对话；记住姓名、城市、偏好和备注",
-            },
-            {
-                "id": "draft_text",
-                "name": "写作草稿",
-                "tier": "fast|strong",
-                "description": "邮件、消息、文章等草稿；确认后才算数，不会自动发出",
-            },
-            {
-                "id": "schedules",
-                "name": "提醒与定时任务",
-                "tier": "fast",
-                "description": "一次性提醒和自定义只读定时任务，确认卡后创建",
-            },
-            {
-                "id": "web_read",
-                "name": "联网读取",
-                "tier": "fast",
-                "description": "读取公开网页、RSS、搜索结果作为不可信来源",
-            },
-        ],
-        "hitl": ["draft_text", "schedule.create", "schedule.update", "schedule.delete"],
-        "routing": routing_config(),
-    }
-
-
-def _timeout_for(tier: ModelTier, override: Optional[float] = None) -> float:
-    """Env-overridable timeouts: LLM_FAST_TIMEOUT / LLM_STRONG_TIMEOUT."""
-    if override is not None:
-        return float(override)
-    if tier == ModelTier.FAST:
-        return float(_env("LLM_FAST_TIMEOUT") or "25")
-    return float(_env("LLM_STRONG_TIMEOUT") or "60")
-
-
-_call_meta: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
-    "llm_call_meta", default=None
-)
-
-
-def begin_call_meta() -> dict[str, Any]:
-    meta: dict[str, Any] = {
-        "requested_model": "",
-        "actual_model": "",
-        "provider": "",
-        "mode": "",
-        "attempts": 0,
-        "attempt_errors": [],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "reported": False},
-        "error": "",
-        "fallback_reason": "",
-        "model_fallback": "",
-    }
-    _call_meta.set(meta)
-    return meta
-
-
-def end_call_meta() -> None:
-    _call_meta.set(None)
-
-
-def _meta() -> dict[str, Any]:
-    m = _call_meta.get()
-    if m is None:
-        return {"attempt_errors": [], "usage": {}}
-    return m
-
-
-def _short_error(exc: BaseException) -> str:
-    from app.agent.harness.redact import redact_text
-
-    return redact_text(f"{type(exc).__name__}: {exc}", max_len=200)
-
-
-def _note_attempt(model: str, resp: Any = None, exc: Optional[BaseException] = None) -> None:
-    m = _meta()
-    m["attempts"] = int(m.get("attempts") or 0) + 1
-    if exc is not None:
-        m["attempt_errors"].append({"model": model, "error": type(exc).__name__})
-        return
-    usage = getattr(resp, "usage", None)
-    if usage is None:
-        return
-    u = m.setdefault("usage", {})
-    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        try:
-            u[k] = int(u.get(k) or 0) + int(getattr(usage, k, 0) or 0)
-        except (TypeError, ValueError):
-            continue
-    u["reported"] = True
-
-
-def _note_result(*, actual_model: str = "", fallback_reason: str = "", error: str = "", mode: str = "") -> None:
-    m = _meta()
-    if actual_model:
-        m["actual_model"] = actual_model
-    if fallback_reason and not m.get("fallback_reason"):
-        m["fallback_reason"] = fallback_reason
-    if error:
-        m["error"] = error
-    if mode:
-        m["mode"] = mode
-
-
-def chat_json(
-    system: str,
-    user: str,
-    *,
-    tier: ModelTier = ModelTier.FAST,
-    fallback: Optional[dict[str, Any]] = None,
-    timeout: Optional[float] = None,
-) -> dict[str, Any]:
-    """Compat shim; implementation lives in ``app.gateway.llm_gateway``."""
-    from app.gateway.llm_gateway import chat_json as _gw
-
-    return _gw(system, user, tier=tier, fallback=fallback, timeout=timeout)
-
-
-def chat_text(
-    system: str,
-    user: str,
-    *,
-    tier: ModelTier = ModelTier.FAST,
-    fallback: str = "",
-    timeout: Optional[float] = None,
-) -> str:
-    """Compat shim; implementation lives in ``app.gateway.llm_gateway``."""
-    from app.gateway.llm_gateway import chat_text as _gw
-
-    return _gw(system, user, tier=tier, fallback=fallback, timeout=timeout)
-
-
-def _mock_text(user: str) -> str:
-    return (
-        f"[mock-llm] 已收到，长度 {len(user)} 字。"
-        "请配置 LLM_FAST_API_KEY / LLM_STRONG_API_KEY（或 DEEPSEEK_API_KEY / KIMI_API_KEY / DASHSCOPE_API_KEY）使用真实模型。"
-    )

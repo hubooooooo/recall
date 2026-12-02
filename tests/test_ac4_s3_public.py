@@ -60,24 +60,6 @@ def public_store(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_production_public_inventory_keeps_user_stores_private():
-    from app.db import UserProfile
-    from app.secrets_vault import UserSecret
-    from app.data_access.session import owner_column
-
-    assert public.PUBLIC_TABLES == frozenset()
-    assert owner_column(UserProfile) is not None
-    assert owner_column(UserSecret) is not None
-    assert set(public.SHARED_REFERENCE_STORES) == {
-        "prompt_templates", "skills", "reference_vocabularies", "tool_and_adapter_catalogs",
-    }
-    for private in (UserProfile, UserSecret):
-        with system_scope(), pytest.raises(ValueError):
-            public.register_public_table(private.__table__)
-    with user_scope("A"), pytest.raises(PublicWriteForbidden):
-        public.register_public_table(PublicReference.__table__)
-
-
 @pytest.mark.parametrize("scope", [lambda: user_scope("A"), lambda: user_scope("B"), system_scope])
 def test_public_reads_in_every_scope(public_store, scope):
     table = PublicReference.__table__
@@ -290,26 +272,6 @@ def test_public_write_authority_is_checked_at_flush(public_store):
         session.rollback()
 
 
-def test_registered_tool_cannot_write_public(public_store, monkeypatch):
-    from app.agent import tool_registry
-
-    tool_registry.ensure_defaults()
-    monkeypatch.setattr(tool_registry, "_REGISTRY", dict(tool_registry._REGISTRY))
-
-    def attempt():
-        with public_store.begin() as session:
-            write_public(session, "core_insert")
-        return {"ok": True}
-
-    tool_registry.register("ac4_test_public_write", attempt, risk_level="self_write")
-    with user_scope("A"):
-        result = tool_registry.invoke_tool("ac4_test_public_write", {})
-    assert result["ok"] is False
-    assert result["error"]["code"] == "public_write_forbidden"
-    with system_scope(), public_store() as session:
-        assert session.scalars(select(PublicReference.name)).all() == ["shared"]
-
-
 def test_http_public_write_rejected(public_store, client, auth):
     from app.main import app
 
@@ -330,124 +292,3 @@ def test_http_public_write_rejected(public_store, client, auth):
         app.router.routes.remove(route)
 
 
-def test_chat_leaves_shared_stores_unchanged(public_store, uid, fake_llm):
-    from app import db, prompts
-    from app.agent import skills, tool_registry
-    from app.agent.harness.leak import registered_prompts
-    from app.graph import run_action
-
-    tool_registry.ensure_defaults()
-    reg = skills.registry()
-    for item in reg.catalog():
-        reg.load(item.name, item.version)
-
-    def snapshot():
-        return copy.deepcopy({
-            "skills": reg.catalog(),
-            "prompts": registered_prompts(), "versions": prompts._loaded,
-            "tools": tool_registry.list_tools(),
-        })
-
-    before = snapshot()
-    place = "星穹独角兽咖啡馆"
-    out = run_action({"action": "chat", "user_id": uid,
-                      "message": f"记住我常去的{place}简称星角，下周二提醒我去"})
-    assert out["state"]["messages"]
-    assert snapshot() == before
-    assert place not in repr(before)
-    with public_store() as session:
-        assert session.scalars(select(PublicReference.name)).all() == ["shared"]
-    other = uuid.uuid4().hex
-    with user_scope(other):
-        assert db.get_profile(other) == {}
-
-
-def test_user_budget_aggregates_do_not_include_other_users(uid):
-    from app.agent import cost_ledger
-
-    other = uuid.uuid4().hex
-    with user_scope(other):
-        cost_ledger.record_spend(other, 50)
-    cost_ledger.record_spend(uid, 0.25)
-    assert cost_ledger.usage(uid) == {"today": 0.25, "month": 0.25}
-    with user_scope(other):
-        assert cost_ledger.usage(other) == {"today": 50, "month": 50}
-
-
-def test_usage_response_deidentifies_other_users(uid, monkeypatch):
-    from app.gateway import llm_gateway, usage
-    from app.gateway.config import ModelSpec
-    from app.main import llm_usage
-
-    monkeypatch.setattr(usage, "_RING", deque(maxlen=500))
-    monkeypatch.setattr(usage, "_totals", {})
-    spec = ModelSpec(id="test-model", model="test-model", protocol="openai", base_url="https://example.invalid")
-    with user_scope("foreign-user"):
-        usage.record(request_id="foreign-request", task="Foreign name and private chat",
-                     tier="fast", spec=spec, attempt=1, ok=False, latency_ms=10,
-                     error="foreign-user: Foreign name and private chat")
-    data = llm_usage(limit=50).data
-    assert data["totals"]["test-model"]["calls"] == 1
-    assert data["totals"]["test-model"]["errors"] == 1
-    assert data["recent"][0]["task"] == "other"
-    assert "foreign" not in json.dumps(data).lower()
-    assert "private chat" not in json.dumps(data)
-    assert llm_usage(limit=0).data["recent"] == []
-    health_usage = llm_gateway.gateway_info()["usage"]
-    assert health_usage == data["totals"]
-    assert "foreign" not in json.dumps(health_usage).lower()
-
-
-def test_channel_status_deidentifies_inbound_errors(monkeypatch):
-    from app.channels import feishu_ws
-
-    monkeypatch.setattr(feishu_ws, "_external_ws_alive", lambda: False)
-    monkeypatch.setattr(feishu_ws, "_state", {
-        **feishu_ws._state, "last_error": "foreign-user: Foreign name and private content",
-        "events_ok": 2, "events_err": 1,
-    })
-    status = feishu_ws.status()
-    assert status["events_ok"] == 2 and status["events_err"] == 1
-    assert status["last_error"] == "channel_error"
-    assert "foreign" not in json.dumps(status).lower()
-
-
-def test_proactive_tick_and_status_expose_counts_only(uid, monkeypatch):
-    from app.agent import proactive
-    from app.agent.proactive import scheduler
-    from app.main import proactive_status_api, proactive_tick
-
-    tick = {"ok": True, "users": 2, "elapsed_ms": 10,
-            "schedules": [{"user_id": "foreign-user", "text": "Foreign private content"},
-                          {"user_id": "foreign-user", "name": "Foreign name"}]}
-    monkeypatch.setattr(proactive, "trigger_tick_now", lambda: tick)
-    monkeypatch.setattr(scheduler, "_last_tick", tick)
-    data = proactive_tick().data
-    assert data == {"ok": True, "users": 2, "elapsed_ms": 10, "schedules": 2}
-    status = proactive_status_api().data
-    assert status["last_tick"]["users"] == 2
-    assert "foreign" not in json.dumps(status).lower()
-
-
-@pytest.mark.parametrize("path", ["/api/admin/traces", "/api/traces/{thread_id}",
-                                  "/api/admin/feedback", "/api/admin/audit",
-                                  "/api/admin/feedback/{feedback_id}/to-dataset",
-                                  "/api/proactive/tick"])
-def test_cross_user_reports_require_admin_auth(path, monkeypatch):
-    from fastapi import HTTPException
-    from starlette.requests import Request
-    from app.agent.harness import admin
-    from app.main import app
-
-    route = next(route for route in app.routes if getattr(route, "path", None) == path)
-    guards = [dep.call for dep in route.dependant.dependencies
-              if dep.call.__module__ == admin.__name__]
-    assert len(guards) == 1
-    # Exercise the actual route dependency without starting TestClient.
-    monkeypatch.setattr(admin, "admin_configured", lambda: True)
-    monkeypatch.setattr(admin, "resolve", lambda supplied: None)
-    request = Request({"type": "http", "method": "GET", "path": path,
-                       "query_string": b"", "headers": []})
-    with user_scope("ordinary-user"), pytest.raises(HTTPException) as exc:
-        guards[0](request)
-    assert exc.value.status_code == 401
