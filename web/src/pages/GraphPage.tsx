@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import { Lightbulb, Orbit, Search, X } from "lucide-react";
+import { Lightbulb, LoaderCircle, Orbit, Search, X } from "lucide-react";
 import { ProposalList } from "@/components/Proposals";
 import { TopicContent } from "@/components/TopicContent";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Sheet } from "@/components/ui/sheet";
 import { api, type Proposal, type TopicGraph } from "@/lib/api";
-import { STAGE, buildModel, createTopicScene, type Relation, type TopicScene } from "@/lib/graph3d";
+import type { TopicScene } from "@/lib/graph3d";
+import { STAGE, buildModel, type Relation } from "@/lib/graphModel";
+
+// three.js and the scene (about 1.5 MB) load on their own, after the page and its data are up.
+const loadScene = () => import("@/lib/graph3d");
 import { useMediaQuery } from "@/lib/useMediaQuery";
 import { cn } from "@/lib/utils";
 
@@ -25,6 +29,8 @@ export function GraphPage() {
   const scene = useRef<TopicScene | null>(null);
   const current = useRef(selected);  // the selection as the scene's click handlers see it
   const [category, setCategory] = useState("");
+  const categoryLatest = useRef(category);  // read when the scene arrives, which may be after a click
+  categoryLatest.current = category;
   const [find, setFind] = useState("");
   const [showProposals, setShowProposals] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
@@ -54,17 +60,24 @@ export function GraphPage() {
   selectLatest.current = select;
 
   // One scene per graph; React state reaches it through its methods.
+  const [sceneReady, setSceneReady] = useState(false);
   useEffect(() => {
     if (!sceneModel || !container.current) return;
-    try {
-      scene.current = createTopicScene(container.current, sceneModel, (id) => selectLatest.current(id));
-    } catch {
-      setUnsupported(true);  // no WebGL on this device
-      return;
-    }
-    scene.current.setCategory(category);
-    scene.current.setSelected(current.current);
-    return () => { scene.current?.destroy(); scene.current = null; };
+    let gone = false;
+    setSceneReady(false);
+    loadScene().then(({ createTopicScene }) => {
+      if (gone || !container.current) return;
+      try {
+        scene.current = createTopicScene(container.current, sceneModel, (id) => selectLatest.current(id));
+      } catch {
+        setUnsupported(true);  // no WebGL on this device
+        return;
+      }
+      scene.current.setCategory(categoryLatest.current);
+      scene.current.setSelected(current.current);
+      setSceneReady(true);
+    }, () => { if (!gone) setUnsupported(true); });
+    return () => { gone = true; scene.current?.destroy(); scene.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sceneModel]);
 
@@ -100,6 +113,11 @@ export function GraphPage() {
       <div className="graph3d relative min-w-0 flex-1 overflow-hidden" style={{ background: STAGE.background }}>
         {/* isolate: the scene gives its names z-indexes; keep them under the page's own controls */}
         <div ref={container} className="absolute inset-0 isolate" />
+        {model && !sceneReady && !unsupported && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 text-[13.5px] text-muted">
+            <LoaderCircle className="size-4 animate-spin text-accent" /> 正在加载 3D 图谱…
+          </div>
+        )}
         <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-3 p-4 sm:p-6">
           <div className="pointer-events-auto">
             <h1 className="text-[22px] font-semibold tracking-tight text-ink">知识图谱</h1>
