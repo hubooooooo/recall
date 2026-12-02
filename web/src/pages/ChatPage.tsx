@@ -10,6 +10,7 @@ import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
 import { ArrowUp, Check, Copy, History, LoaderCircle, SquarePen, Square, X } from "lucide-react";
 import { Cover } from "@/components/Cover";
+import { Logo } from "@/components/Logo";
 import { PlatformMark } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ApiError, api, runChat, type Citation, type ItemDetail } from "@/lib/api";
@@ -195,7 +196,7 @@ function Welcome() {
   const prompts = [...hot, "我收藏的内容里，有哪些观点是互相矛盾的？", "最近一周我都收藏了些什么？帮我梳理一下"].slice(0, 4);
   return (
     <div className="flex flex-col items-center pb-10 pt-[10vh] text-center">
-      <span className="grid size-12 place-items-center rounded-2xl bg-ink text-lg font-semibold text-white">R</span>
+      <Logo pixel={1.5} className="size-12 rounded-2xl" />
       <h1 className="mt-5 text-[26px] font-semibold tracking-tight text-ink">想问问你的收藏什么？</h1>
       <p className="mt-2 text-[14.5px] text-muted">我只根据你收藏过的内容回答，每句话都标出处</p>
       <div className="mt-8 grid w-full max-w-[640px] gap-2 sm:grid-cols-2">
@@ -224,7 +225,7 @@ function UserMessage() {
 function AssistantMessage() {
   return (
     <MessagePrimitive.Root className="group mb-8 flex gap-3">
-      <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg bg-ink text-[12px] font-semibold text-white">R</span>
+      <Logo className="mt-0.5 size-8 rounded-[10px]" />
       <div className="min-w-0 flex-1">
         <MessagePrimitive.Parts components={{
           Text: AnswerText,

@@ -4,6 +4,7 @@ import { BrowserRouter } from "react-router";
 import { MutationCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster, toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { Logo } from "@/components/Logo";
 import { App } from "@/App";
 import { ApiError, api } from "@/lib/api";
 import "./index.css";
@@ -67,7 +68,7 @@ function Gate({ children }: { children: React.ReactNode }) {
     return (
       <div className="grid h-full place-items-center px-6">
         <div className="max-w-sm text-center">
-          <span className="mx-auto grid size-12 place-items-center rounded-2xl bg-ink text-lg font-semibold text-white">R</span>
+          <Logo pixel={1.5} className="mx-auto size-12 rounded-2xl" />
           <h1 className="mt-5 text-xl font-semibold">这台设备还没有配对</h1>
           <p className="mt-3 text-[14px] leading-relaxed text-muted">
             在运行 Recall 的电脑上执行 <code className="rounded bg-black/[0.05] px-1">python scripts/recall_pair.py</code>，

@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && node scripts/prune-assets.mjs",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "icons": "node scripts/make-icons.mjs"
   },
   "dependencies": {
     "@assistant-ui/react": "^0.15.38",

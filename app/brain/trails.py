@@ -13,10 +13,22 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 
-from app.data_access import brain, brain_knowledge as knowledge
+from app.data_access import brain, brain_knowledge as knowledge, brain_search
 
 EARLIER, LATER = "较早那条", "较晚那条"
 FEED_LINKS = 4  # links shown per side for one item of the "recently read" list
+
+# Items that were not deep-read have no topic and no link, only a vector of their title and
+# description. They hang on a trail by cosine distance to its deep-read items (bge-m3).
+# Calibrated on the library of 2026-12-02 (4016 such items against 466 deep-read ones): within
+# 0.30 of one item the pair is about the same thing; between 0.30 and 0.35 it is only when a
+# second item of the topic is within 0.40 too, since one near item alone is often a weekly news
+# round-up that sits close to everything. This hangs about one item in six.
+NEAR = 0.30
+PAIR_NEAR, PAIR_SECOND = 0.35, 0.40
+LOOSE_PER_TOPIC = 40  # shown on one trail, the closest first
+PROBE_MAX = 96        # deep-read items of a topic the others are measured against (the latest)
+SIMILAR_SCAN, SIMILAR_SHOWN, TRAILS_SHOWN = 60, 6, 6
 
 # What link reasons call the two items (brain.link/v1, v2): 新内容 is the link's src, 旧内容 its dst.
 # 最新内容, 新条件 and the like are ordinary words and stay.
@@ -76,6 +88,67 @@ def topic_trail(topic_id: int) -> list[dict]:
                                   "rationale_zh": plain_rationale(link.get("rationale_zh", ""), src_is_later=src_is_later)})
     return [{**_view(item), "summary_zh": (insights.get(item["id"]) or {}).get("summary_zh", ""),
              "prev": prev[item["id"]], "outside": outside[item["id"]]} for item in items]
+
+
+# ---------------------------------------------------------------- items not read yet
+
+def hangs_on(distances) -> bool:
+    """Does an item that was not deep-read belong on a topic's trail, going by its cosine distances
+    to that topic's deep-read items? Very close to one of them, or close to two (see NEAR above)."""
+    nearest = sorted(distances)[:2]
+    if not nearest:
+        return False
+    return nearest[0] <= NEAR or (len(nearest) > 1 and nearest[0] <= PAIR_NEAR and nearest[1] <= PAIR_SECOND)
+
+
+def loose_items(trail: list[dict], limit: int = LOOSE_PER_TOPIC) -> tuple[list[dict], int]:
+    """The items that were not deep-read yet and hang on this trail by similarity alone: no topic
+    was ever given to them and no link was judged. Each names the deep-read items of the trail it
+    is nearest to (``near``). Returns (the closest ``limit`` of them, how many there are)."""
+    read = sorted((i for i in trail if i.get("stage") == "done"), key=_key, reverse=True)[:PROBE_MAX]
+    probes = brain_search.item_vectors(i["id"] for i in read)
+    members = {i["id"] for i in trail}
+    ranked = []
+    for item_id, by_probe in brain_search.distances_at_stage(probes, stage="coarse", max_distance=PAIR_SECOND).items():
+        near = sorted(by_probe.items(), key=lambda pair: (pair[1], pair[0]))
+        if item_id not in members and hangs_on(d for _, d in near):
+            ranked.append((near[0][1], near[1][1] if len(near) > 1 else 1.0, item_id, near[:2]))
+    ranked.sort()
+    shown = ranked[:max(0, limit)]
+    rows = brain.get_items(r[2] for r in shown)
+    return [{**_view(rows[item_id]), "summary_zh": "", "prev": [], "outside": 0, "loose": True,
+             "near": [{"item_id": other, "distance": round(d, 3)} for other, d in near]}
+            for _, _, item_id, near in shown if item_id in rows], len(ranked)
+
+
+def in_order(items: list[dict]) -> list[dict]:
+    return sorted(items, key=_key)
+
+
+def similar_read(item: dict) -> dict:
+    """For an item that was not deep-read: the deep-read items it sits closest to (``similar``) and
+    the topics whose trail it hangs on (``trails``), by the same rule as loose_items."""
+    vector = brain.get_item_vector(item["id"])
+    if vector is None:
+        return {"similar": [], "trails": []}
+    near = brain_search.nearest_at_stage(vector, stage="done", k=SIMILAR_SCAN, max_distance=PAIR_SECOND,
+                                         exclude_item_id=item["id"])
+    others = brain.get_items(n["item_id"] for n in near)
+    topics_of = brain.item_topics(others)
+    by_topic: dict[int, list[float]] = {}
+    names: dict[int, str] = {}
+    for n in near:
+        for topic in topics_of.get(n["item_id"], []):
+            by_topic.setdefault(topic["id"], []).append(n["distance"])
+            names[topic["id"]] = topic["name"]
+    trails = sorted((min(ds), tid) for tid, ds in by_topic.items() if hangs_on(ds))
+    shown = [n for n in near if n["item_id"] in others and n["distance"] <= PAIR_NEAR][:SIMILAR_SHOWN]
+    insights = brain.get_insights(n["item_id"] for n in shown)
+    return {"similar": [{"other": {**_view(others[n["item_id"]]),
+                                   "summary_zh": (insights.get(n["item_id"]) or {}).get("summary_zh", "")},
+                         "distance": round(n["distance"], 3), "earlier": is_earlier(others[n["item_id"]], item)}
+                        for n in shown],
+            "trails": [{"id": tid, "name": names[tid]} for _, tid in trails[:TRAILS_SHOWN]]}
 
 
 def _trail_topic(topics: list[dict], linked: list[int], topics_of: dict[int, list[dict]]) -> dict | None:

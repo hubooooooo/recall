@@ -290,9 +290,11 @@ def get_item(item_id: int):
     for l in links:  # "earlier": the other item came before this one (design §13.9)
         other = others.get(l["dst_item_id"] if l["src_item_id"] == item_id else l["src_item_id"])
         related.append({**l, "other": other, **(trails.seen_from(item, l, other) if other else {})})
+    # Not deep-read yet: no links were judged, so say what it sits close to instead (design §13.9).
+    loose = trails.similar_read(item) if item.get("stage") != "done" and not links else {"similar": [], "trails": []}
     content = brain.get_content(item_id) or {}
     newer = brain.get_item(item["superseded_by"]) if item.get("superseded_by") else None
-    return ok({"item": item, "insight": brain.get_insight(item_id),
+    return ok({"item": item, "insight": brain.get_insight(item_id), **loose,
                "topics": brain.item_topics([item_id]).get(item_id, []),
                "concepts": knowledge.item_concepts([item_id]).get(item_id, []),
                "superseded_by": {"id": newer["id"], "title": newer["title"]} if newer else None,

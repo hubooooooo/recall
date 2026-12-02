@@ -10,7 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Confirm } from "@/components/Confirm";
 import { Cover } from "@/components/Cover";
-import { api, type ItemDetail, type ItemLink } from "@/lib/api";
+import { api, type Item, type ItemDetail, type ItemLink, type SimilarItem } from "@/lib/api";
 import { inProgress, refreshItemViews } from "@/lib/refresh";
 import { useItemParam } from "@/lib/useItemParam";
 import { RELATIONS, appearedAt, clock, cn, duration, when, yearMonth } from "@/lib/utils";
@@ -73,6 +73,9 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
 
   const { item, insight } = data;
   const portrait = item.platform === "douyin";
+  // A deep-read item has judged links and topics of its own; one that was not has what it is close to.
+  const similar = data.links.length ? [] : data.similar || [];
+  const trailTopics = data.links.length ? data.topics : data.trails || [];
   return (
     <div className="scroll-quiet flex-1 overflow-y-auto">
       <div className={cn("bg-sidebar", portrait ? "flex justify-center py-5" : "")}>
@@ -122,7 +125,7 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
           <TabsList>
             <TabsTrigger value="summary">摘要</TabsTrigger>
             <TabsTrigger value="transcript" disabled={!data.transcript.length && !data.body_text}>文字稿</TabsTrigger>
-            <TabsTrigger value="links">前文和后续{data.links.length ? ` ${data.links.length}` : ""}</TabsTrigger>
+            <TabsTrigger value="links">前文和后续{data.links.length ? ` ${data.links.length}` : similar.length ? ` ≈${similar.length}` : ""}</TabsTrigger>
           </TabsList>
 
           <TabsContent value="summary" className="space-y-5 pt-4">
@@ -170,10 +173,10 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
           </TabsContent>
 
           <TabsContent value="links" className="space-y-5 pt-4">
-            {data.links.length > 0 && data.topics.length > 0 && (
+            {trailTopics.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-[13px] text-muted">
                 <Waypoints className="size-3.5" /> 在脉络里看
-                {data.topics.map((t) => (
+                {trailTopics.map((t) => (
                   <button key={t.id} type="button" onClick={() => navigate(`/app/trails/${t.id}?focus=${item.id}`)}>
                     <Badge tone="accent" className="hover:bg-[#E2E5FB]">{t.name}</Badge>
                   </button>
@@ -182,8 +185,16 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
             )}
             {data.links.length ? (
               <>
-                <LinkGroup title="前文 · 比它早的" links={data.links.filter((l) => l.earlier !== false)} onOpenItem={onOpenItem} />
-                <LinkGroup title="后续 · 比它晚的" links={data.links.filter((l) => l.earlier === false)} onOpenItem={onOpenItem} />
+                <LinkGroup title="前文 · 比它早的" rows={data.links.filter((l) => l.earlier !== false).map(linkRow)} onOpenItem={onOpenItem} />
+                <LinkGroup title="后续 · 比它晚的" rows={data.links.filter((l) => l.earlier === false).map(linkRow)} onOpenItem={onOpenItem} />
+              </>
+            ) : similar.length ? (
+              <>
+                <p className="rounded-lg bg-sidebar px-3 py-2 text-[13px] leading-relaxed text-muted">
+                  这条还没精读。下面是按相似度找到的精读内容，具体是什么关系没有判断过；精读之后会给出前文和后续。
+                </p>
+                <LinkGroup title="相近 · 比它早的" rows={similar.filter((s) => s.earlier).map(similarRow)} onOpenItem={onOpenItem} />
+                <LinkGroup title="相近 · 比它晚的" rows={similar.filter((s) => !s.earlier).map(similarRow)} onOpenItem={onOpenItem} />
               </>
             ) : <p className="text-[14px] text-muted">还没有找到和它相关的收藏。</p>}
           </TabsContent>
@@ -193,29 +204,36 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
   );
 }
 
-/** The linked items on one side of this one in time, strongest first. */
-function LinkGroup({ title, links, onOpenItem }: { title: string; links: ItemLink[]; onOpenItem: (id: number) => void }) {
-  if (!links.length) return null;
+type LinkRow = { key: number; other: Item; label: string; tone: "accent" | "bad" | "warn" | "muted" | "outline"; note: string };
+
+/** A judged link: its relation and the reason. */
+const linkRow = (l: ItemLink): LinkRow => {
+  const rel = RELATIONS[l.relation] || { name: l.relation, tone: "muted" as const };
+  return { key: l.id, other: l.other, label: rel.name, tone: rel.tone, note: l.rationale_zh };
+};
+/** A deep-read item this one is merely close to (it was not deep-read itself): no relation, no reason. */
+const similarRow = (s: SimilarItem): LinkRow => ({ key: s.other.id, other: s.other, label: "相近", tone: "outline", note: s.other.summary_zh || "" });
+
+/** The related items on one side of this one in time, strongest first. */
+function LinkGroup({ title, rows, onOpenItem }: { title: string; rows: LinkRow[]; onOpenItem: (id: number) => void }) {
+  if (!rows.length) return null;
   return (
     <section>
-      <h3 className="text-xs font-medium tracking-wide text-faint">{title} {links.length} 条</h3>
+      <h3 className="text-xs font-medium tracking-wide text-faint">{title} {rows.length} 条</h3>
       <ul className="mt-1 divide-y divide-line">
-        {links.map((l) => {
-          const rel = RELATIONS[l.relation] || { name: l.relation, tone: "muted" as const };
-          return (
-            <li key={l.id}>
-              <button type="button" onClick={() => onOpenItem(l.other.id)} className="flex w-full gap-3 py-3 text-left hover:bg-black/[0.02]">
-                <Cover item={l.other} className="h-12 w-20 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2"><Badge tone={rel.tone} className="shrink-0">{rel.name}</Badge>
-                    <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-ink">{l.other.title}</span>
-                    <span className="shrink-0 text-[12px] tabular-nums text-faint">{yearMonth(appearedAt(l.other))}</span></div>
-                  {l.rationale_zh && <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-muted">{l.rationale_zh}</p>}
-                </div>
-              </button>
-            </li>
-          );
-        })}
+        {rows.map((row) => (
+          <li key={row.key}>
+            <button type="button" onClick={() => onOpenItem(row.other.id)} className="flex w-full gap-3 py-3 text-left hover:bg-black/[0.02]">
+              <Cover item={row.other} className="h-12 w-20 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2"><Badge tone={row.tone} className="shrink-0">{row.label}</Badge>
+                  <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-ink">{row.other.title}</span>
+                  <span className="shrink-0 text-[12px] tabular-nums text-faint">{yearMonth(appearedAt(row.other))}</span></div>
+                {row.note && <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-muted">{row.note}</p>}
+              </div>
+            </button>
+          </li>
+        ))}
       </ul>
     </section>
   );
