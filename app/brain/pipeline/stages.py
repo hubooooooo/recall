@@ -35,7 +35,21 @@ def _item(job: dict) -> dict:
 def _media_error(exc: media.MediaError):
     if exc.permanent or exc.needs_login:
         return Permanent(str(exc))
+    if exc.missing_tool:  # installing it is the fix; until then wait, every item would fail alike
+        return Deferred(TOOL_MISSING_WAIT_S, str(exc))
     return exc
+
+
+def _ego_error(exc) -> Exception:
+    """ego lite unavailable: wait (it is a desktop app the owner may have quit); a page-level
+    failure is retried with backoff like any other."""
+    if getattr(exc, "unavailable", False):
+        return Deferred(EGO_UNAVAILABLE_WAIT_S, f"ego lite 暂时用不了，稍后自动继续：{exc}")
+    return RuntimeError(f"ego lite：{exc}")
+
+
+TOOL_MISSING_WAIT_S = 1800
+EGO_UNAVAILABLE_WAIT_S = 600
 
 
 def _merge_meta(item_id: int, extra: dict) -> None:
@@ -76,7 +90,7 @@ def _fetch_youtube_page(item: dict):
     try:
         page = ego.youtube_captions(item["external_id"])
     except ego.EgoError as exc:
-        raise RuntimeError(f"ego lite：{exc}") from None  # retried with backoff
+        raise _ego_error(exc) from None
     if page.get("status") not in ("", "OK"):
         raise Permanent(f"YouTube 不让播放这个视频：{page.get('reason') or page.get('status')}")
     fields = {k: v for k, v in dict(title=(page.get("title") or "")[:500], author=(page.get("author") or "")[:256],
@@ -180,7 +194,7 @@ def _douyin_audio(item: dict):
         got = ego.douyin_audio(item["external_id"], str(dest))
     except ego.EgoError as exc:
         dest.unlink(missing_ok=True)
-        raise RuntimeError(f"ego lite：{exc}") from None  # retried with backoff
+        raise _ego_error(exc) from None
     if not got.get("found"):
         dest.unlink(missing_ok=True)
         raise Permanent("抖音视频页没有给出这条内容（可能已删除或设为私密）")
@@ -256,6 +270,24 @@ def source_text(item_id: int) -> str:
     return content.get("body_text") or ((content.get("raw_meta") or {}).get("description") or "")
 
 
+def _understood(job: dict, system: str, user: str) -> tuple[Insight, str]:
+    """The model's reading of the item. It is kept on the job first: when a later step of this
+    stage fails (e.g. Ollama is down while topics are matched), the job's retry reuses it instead
+    of paying for the same model call again. A new understand job (a retry from the page) asks anew."""
+    prompt = "/".join(EXTRACT_PROMPT)
+    kept = (job.get("payload") or {}).get("understood") or {}
+    if kept.get("prompt") == prompt and kept.get("value"):
+        try:
+            return Insight.model_validate(kept["value"]), str(kept.get("model") or "")
+        except ValueError:
+            pass  # a stored answer that no longer fits the schema: ask again
+    result = llm.run("brain_extract", system, user, Insight, lane=job["lane"])
+    if job.get("id") is not None:
+        brain.update_job_payload(job["id"], understood={"prompt": prompt, "model": result.model,
+                                                        "value": result.value.model_dump(mode="json")})
+    return result.value, result.model
+
+
 @handler("understand")
 def understand(job: dict):
     item = _item(job)
@@ -278,14 +310,13 @@ def understand(job: dict):
             + (f"用户备注：{meta['note']}\n" if meta.get("note") else "")
             + (f"简介：{meta['description'][:1000]}\n" if meta.get("description") else "")
             + f"内容{'（过长，只给出前一部分）' if truncated else ''}：\n{text[:MAX_UNDERSTAND_CHARS]}\n</source>")
-    result = llm.run("brain_extract", system, user, Insight, lane=job["lane"])
-    insight: Insight = result.value
+    insight, model = _understood(job, system, user)
     data = insight.model_dump()
     data["topics"] = [t["name"] for t in data["topics"]]
     data["concepts"] = [c["name"] for c in data["concepts"]]
     if insight.timeliness == "time_sensitive":
         data["review_after"] = datetime.now(timezone.utc) + timedelta(days=insight.review_after_days or 180)
-    brain.save_insight(item["id"], data, model=result.model, prompt_version="/".join(EXTRACT_PROMPT))
+    brain.save_insight(item["id"], data, model=model, prompt_version="/".join(EXTRACT_PROMPT))
     actions.sync_item(item, insight.actions)
     knowledge.organise(item["id"], insight.category, [t.model_dump() for t in insight.topics],
                        [c.model_dump() for c in insight.concepts])

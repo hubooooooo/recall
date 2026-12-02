@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -47,7 +48,16 @@ from pathlib import Path
 from typing import Any
 
 class EgoError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, unavailable: bool = False):
+        super().__init__(message)
+        # ego lite itself cannot be used right now (not installed, not running, not answering, hung):
+        # every item would fail the same way, so the job waits instead of spending its attempts.
+        self.unavailable = unavailable
+
+
+# Failure text that means the browser, not the page, is the problem.
+_UNAVAILABLE = re.compile(r"ECONNREFUSED|ECONNRESET|not running|could not connect|cannot connect|"
+                          r"CdpRequestTimeoutError|无法连接|未运行|没有运行", re.I)
 
 
 def binary() -> str | None:
@@ -74,7 +84,7 @@ def run(script: str, *, timeout: float = 120.0) -> Any:
     """
     exe = binary()
     if not exe:
-        raise EgoError("没有找到 ego-browser 命令")
+        raise EgoError("没有找到 ego-browser 命令", unavailable=True)
     script = script.replace("__NETWORK_BUFFERS__", NETWORK_BUFFERS)
     from app.brain import config
     from app.brain.collectors.browser import _profile_lock
@@ -98,7 +108,7 @@ def _run_locked(exe: str, script: str, timeout: float, config) -> Any:
             done = subprocess.run([exe, "nodejs"], input=prelude + script, capture_output=True, text=True,
                                   timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise EgoError("ego lite 没有及时响应") from None
+            raise EgoError("ego lite 没有及时响应", unavailable=True) from None
         text = Path(out).read_text(encoding="utf-8")
         if text:
             value = json.loads(text)
@@ -109,7 +119,7 @@ def _run_locked(exe: str, script: str, timeout: float, config) -> Any:
             return value
         detail = " / ".join(line.strip() for line in ((done.stderr or "") + "\n" + (done.stdout or "")).splitlines()
                             if line.strip())[-600:] or "无输出"
-        raise EgoError(f"ego lite 运行失败：{detail}")
+        raise EgoError(f"ego lite 运行失败：{detail}", unavailable=bool(_UNAVAILABLE.search(detail)))
     finally:
         Path(out).unlink(missing_ok=True)
         Path(lines).unlink(missing_ok=True)

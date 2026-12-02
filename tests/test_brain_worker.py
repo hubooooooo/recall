@@ -205,3 +205,41 @@ def test_an_item_deleted_while_its_job_runs_leaves_nothing_behind(owner, monkeyp
     assert brain.get_insight(item_id) is None
     assert brain.item_jobs(item_id) == []  # no next stage was queued
     assert brain_knowledge.find_topic("孤儿主题")["item_count"] == 0
+
+
+def test_failed_items_get_another_go_each_morning_but_not_forever(owner, monkeypatch):
+    """A passing failure (network, a site answering badly) is retried daily up to three times;
+    a permanent one (removed, login needed) waits for the owner."""
+    from datetime import timedelta
+
+    from app.brain import scheduler
+    from app.data_access.brain import BrainJob, _now
+    from app.data_access.session import write_session
+
+    passing, gone = item(), item()
+
+    def fetch(job):
+        if job["item_id"] == gone:
+            raise jobs.Permanent("内容已删除")
+        raise RuntimeError("site answered 502")
+    monkeypatch.setitem(jobs._HANDLERS, "fetch", fetch)
+
+    def fail_now():
+        for _ in range(3):  # use up the attempts (backoff skipped)
+            Worker(owner).drain()
+            with write_session() as session:
+                for row in session.query(BrainJob).filter(BrainJob.status == "queued"):
+                    row.run_after = _now() - timedelta(seconds=1)
+        with write_session() as session:  # failed a while ago
+            for row in session.query(BrainJob):
+                row.updated_at = _now() - timedelta(hours=2)
+
+    fail_now()
+    assert brain.get_item(passing)["stage"] == brain.get_item(gone)["stage"] == "failed"
+    for day in range(1, scheduler.AUTO_RETRIES + 1):
+        assert scheduler.queue_failed_retries() == 1, day  # only the passing failure
+        assert brain.get_item(passing)["stage"] == "queued" and brain.get_item(gone)["stage"] == "failed"
+        [queued] = [j for j in brain.item_jobs(passing) if j["status"] == "queued"]
+        assert queued["payload"]["auto_retry"] == day
+        fail_now()
+    assert scheduler.queue_failed_retries() == 0  # three mornings were enough: the owner decides now
