@@ -23,6 +23,8 @@ for _k in list(os.environ):
     if _k.endswith("_API_KEY") or _k in ("LLM_FAST_MODEL", "LLM_STRONG_MODEL", "OPENAI_BASE_URL", "LLM_BASE_URL"):
         os.environ.pop(_k, None)
 os.environ.setdefault("AUTH_SECRET", "test-auth-secret-0123456789abcdef")
+# Starlette's TestClient sends "Host: testserver"; production only accepts localhost and the tailnet name.
+os.environ["RECALL_EXTRA_HOSTS"] = "testserver"
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))

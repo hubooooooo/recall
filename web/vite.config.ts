@@ -10,7 +10,9 @@ export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   build: {
     outDir: "../static/app",
-    emptyOutDir: true,
+    // Keep the previous build's hashed files: a page opened before a deploy still loads its pages.
+    // scripts/prune-assets.mjs removes the ones nothing has referenced for a week.
+    emptyOutDir: false,
     modulePreload: { polyfill: false },  // no inline script in the page
     chunkSizeWarningLimit: 1200,
   },

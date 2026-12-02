@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 PREFIX = "profiles-nightly-"
-STEP_PAGES = 4096  # copied per step; writers get the lock between steps
+# The whole file in one step. In WAL mode the copy is a read transaction, which never blocks the
+# web or the worker; copying in steps instead restarts from the first page whenever another
+# connection writes in between, so at 2 a.m. with jobs running it could take very long.
+STEP_PAGES = -1
 
 
 class BackupError(RuntimeError):

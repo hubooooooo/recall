@@ -123,7 +123,10 @@ def failed(source: dict, run_id: int, kind: str, detail: str, sample, *, now: da
                              fail_kind=kind, consecutive_failures=fails, failing_since=since)
     if kind in ("schema_changed", "unknown"):
         # Claude explains what changed; the push goes out with the diagnosis (app.brain.diagnose).
-        if source.get("notified_kind") != kind:
+        # Once per failure episode: the same failure again (every sync, ~16 a day) is not re-diagnosed,
+        # whether or not a push went out (a source that never worked is never pushed about).
+        first_of_kind = source.get("fail_kind") != kind or not source.get("consecutive_failures")
+        if first_of_kind and source.get("notified_kind") != kind:
             brain.enqueue_job("diagnose", payload={"run_id": run_id, "source_id": source["id"]})
         return None
     if should_push(source, kind, fails, now - since):

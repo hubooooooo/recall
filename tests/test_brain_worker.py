@@ -115,6 +115,50 @@ def test_a_rate_limited_model_waits_half_an_hour_without_spending_attempts(owner
     assert brain.get_item(item_id)["stage"] == "queued" and "订阅限流" in brain.get_item(item_id)["error"]
 
 
+def test_a_busy_collection_browser_defers_without_spending_attempts(owner, monkeypatch):
+    """A long sync or import holds the browser: the item waits instead of failing in minutes."""
+    from app.brain.collectors.browser import BrowserBusy
+
+    def busy(job):
+        raise BrowserBusy("采集浏览器正被另一个任务使用，稍后再试")
+    monkeypatch.setitem(jobs._HANDLERS, "fetch", busy)
+    item_id = item()
+    Worker(owner).drain()
+    [job] = brain.item_jobs(item_id)
+    assert (job["status"], job["attempts"]) == ("queued", 0)
+    assert brain.get_item(item_id)["stage"] == "queued"
+
+
+def test_an_interrupted_job_stops_after_its_attempts(owner):
+    """A worker killed mid-job leaves it "running"; once its attempts are used it fails, not loops."""
+    from datetime import timedelta
+
+    from app.data_access.brain import BrainJob, _now
+    from app.data_access.session import write_session
+
+    item_id = item()
+    [job] = brain.item_jobs(item_id)
+    with write_session() as session:
+        row = session.get(BrainJob, job["id"])
+        row.status, row.attempts = "running", row.max_attempts
+        row.lease_until = _now() - timedelta(minutes=1)
+    assert brain.claim_jobs(["fetch"], limit=5) == []
+    [job] = brain.item_jobs(item_id)
+    assert job["status"] == "failed" and "中断" in job["last_error"]
+    assert brain.get_item(item_id)["stage"] == "failed"
+
+
+def test_a_failing_scheduled_task_does_not_stop_syncs(owner, monkeypatch):
+    from app.brain import backlog, scheduler, sync
+
+    ran = []
+    monkeypatch.setattr(scheduler, "tick", lambda: (_ for _ in ()).throw(RuntimeError("broken task")))
+    monkeypatch.setattr(sync, "queue_due", lambda: ran.append("sync"))
+    monkeypatch.setattr(backlog, "queue_deep_reads", lambda: ran.append("deep"))
+    Worker(owner).schedule()
+    assert ran == ["sync", "deep"]
+
+
 def test_deferred_and_deleted_items(owner, monkeypatch):
     monkeypatch.setitem(jobs._HANDLERS, "fetch", lambda job: (_ for _ in ()).throw(jobs.Deferred(300, "busy")))
     item_id = item()
@@ -143,3 +187,21 @@ def test_every_job_kind_has_a_handler_in_a_fresh_process():
     out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],
                          capture_output=True, text=True, env={"PYTHON_DOTENV_DISABLED": "1", "PATH": "/usr/bin:/bin"})
     assert out.stdout.strip() == "[]", out.stderr[-800:]
+
+
+def test_an_item_deleted_while_its_job_runs_leaves_nothing_behind(owner, monkeypatch):
+    """A model call takes a while; if the owner deletes the item meanwhile, what the job wrote goes too."""
+    from app.data_access import brain_knowledge
+
+    def understand_then_deleted(job):
+        brain.save_insight(job["item_id"], {"summary_zh": "摘要"}, model="m", prompt_version="v")
+        brain.assign_topics(job["item_id"], "ai", [{"name": "孤儿主题"}])
+        brain.delete_item(job["item_id"])  # the owner pressed delete during the call
+        brain.save_insight(job["item_id"], {"summary_zh": "摘要"}, model="m", prompt_version="v")
+        return "embed"
+    monkeypatch.setitem(jobs._HANDLERS, "fetch", understand_then_deleted)
+    item_id = item()
+    Worker(owner).drain()
+    assert brain.get_insight(item_id) is None
+    assert brain.item_jobs(item_id) == []  # no next stage was queued
+    assert brain_knowledge.find_topic("孤儿主题")["item_count"] == 0

@@ -6,7 +6,7 @@
   "description": "Recall front end (React + Vite). Built into ../static/app; served by the Recall web service.",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && node scripts/prune-assets.mjs",
     "typecheck": "tsc -b"
   },
   "dependencies": {

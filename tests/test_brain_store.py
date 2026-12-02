@@ -173,3 +173,35 @@ def test_usage_counts_per_lane(owner):
     brain.record_usage("brain_extract", lane="realtime")
     brain.record_usage("brain_link", lane="backlog")
     assert brain.usage_for_day() == {"realtime": 2, "backlog": 1}
+
+
+def test_deleting_an_item_refreshes_topic_and_concept_counts(owner):
+    from app.data_access import brain_knowledge
+
+    a, b = new_item(), new_item()
+    brain.assign_topics(a["id"], "ai", [{"name": "只此一条"}, {"name": "两条都有"}])
+    brain.assign_topics(b["id"], "ai", [{"name": "两条都有"}])
+    concept = brain_knowledge.create_concept("RAG")
+    brain_knowledge.set_item_concepts(a["id"], [concept["id"]])
+    assert brain.delete_item(a["id"])
+    only = brain_knowledge.find_topic("只此一条")
+    both = brain_knowledge.find_topic("两条都有")
+    assert (only["item_count"], both["item_count"]) == (0, 1)
+    assert only["page_stale"] == 1
+    assert brain_knowledge.create_concept("RAG")["item_count"] == 0
+
+
+def test_a_topic_name_proposed_twice_is_one_topic(owner):
+    from app.data_access import brain_knowledge
+
+    first = brain_knowledge.create_topic("同名主题", "ai")
+    again = brain_knowledge.create_topic("同名主题", "ai")  # a second item understood at the same time
+    assert again["id"] == first["id"]
+
+
+def test_raw_meta_is_merged_not_replaced(owner):
+    a = new_item()
+    brain.save_content(a["id"], raw_meta={"prefetched_text": "帖子正文", "description": "简介"})
+    brain.save_content(a["id"], raw_meta={"note": "我的备注"})  # shared again with a note
+    assert brain.get_content(a["id"])["raw_meta"] == {"prefetched_text": "帖子正文", "description": "简介",
+                                                      "note": "我的备注"}

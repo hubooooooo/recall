@@ -13,12 +13,14 @@ import { api, type Digest, type DigestSummary, type ItemBrief } from "@/lib/api"
 import { useItemParam } from "@/lib/useItemParam";
 import { RELATIONS, when } from "@/lib/utils";
 
+const WAIT_MS = 300_000;
+
 export function DigestsPage() {
   // After 生成: check every 10 s (for up to 5 minutes) until a digest newer than the click shows up.
   const [waitingSince, setWaitingSince] = useState<number | null>(null);
   const { data, isLoading } = useQuery({
     queryKey: ["digests"], queryFn: () => api<DigestSummary[]>("/digests?limit=60"),
-    refetchInterval: () => (waitingSince && Date.now() - waitingSince < 300_000 ? 10_000 : false),
+    refetchInterval: () => (waitingSince && Date.now() - waitingSince < WAIT_MS ? 10_000 : false),
   });
   useEffect(() => {
     if (waitingSince && data?.some((d) => new Date(d.created_at).getTime() > waitingSince)) {
@@ -26,6 +28,15 @@ export function DigestsPage() {
       toast("已生成");
     }
   }, [data, waitingSince]);
+  // Still nothing after 5 minutes: stop waiting so the buttons work again, and say so.
+  useEffect(() => {
+    if (!waitingSince) return;
+    const timer = setTimeout(() => {
+      setWaitingSince(null);
+      toast("还没生成好，稍后刷新看看");
+    }, Math.max(0, waitingSince + WAIT_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [waitingSince]);
   const make = useMutation({
     mutationFn: (kind: "daily" | "weekly") => api("/digests", { method: "POST", body: { kind } }),
     onSuccess: () => { toast("正在生成，大约一分钟，好了会出现在列表里"); setWaitingSince(Date.now()); },

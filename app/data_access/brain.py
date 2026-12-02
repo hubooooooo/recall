@@ -617,15 +617,41 @@ def delete_item(item_id: int) -> bool:
     with write_session() as session:
         if session.get(BrainItem, item_id) is None:
             return False
-        for model in (BrainContent, BrainInsight, BrainChunk, BrainItemVector, BrainItemTopic, BrainItemConcept,
-                      BrainAction):
-            session.execute(delete(model).where(model.item_id == item_id))
-        session.execute(delete(BrainLink).where(or_(BrainLink.src_item_id == item_id,
-                                                    BrainLink.dst_item_id == item_id)))
+        _purge_item_rows(session, item_id)
         session.execute(delete(BrainJob).where(BrainJob.item_id == item_id))
         session.execute(delete(BrainItem).where(BrainItem.id == item_id))
         brain_search.remove_item(item_id, session=session)
         return True
+
+
+def purge_orphan_rows(item_id: int) -> None:
+    """Remove what a job wrote for an item that was deleted while the job ran."""
+    _owner()
+    from app.data_access import brain_search
+
+    with write_session() as session:
+        if session.get(BrainItem, item_id) is not None:
+            return
+        _purge_item_rows(session, item_id)
+        brain_search.remove_item(item_id, session=session)
+
+
+def _purge_item_rows(session, item_id: int) -> None:
+    """Delete an item's dependent rows; topics and concepts it belonged to get fresh counts."""
+    topic_ids = set(session.scalars(select(BrainItemTopic.topic_id).where(BrainItemTopic.item_id == item_id)))
+    concept_ids = set(session.scalars(select(BrainItemConcept.concept_id).where(BrainItemConcept.item_id == item_id)))
+    for model in (BrainContent, BrainInsight, BrainChunk, BrainItemVector, BrainItemTopic, BrainItemConcept,
+                  BrainAction):
+        session.execute(delete(model).where(model.item_id == item_id))
+    session.execute(delete(BrainLink).where(or_(BrainLink.src_item_id == item_id,
+                                                BrainLink.dst_item_id == item_id)))
+    session.flush()
+    for tid in topic_ids:
+        count = session.scalar(select(func.count(BrainItemTopic.id)).where(BrainItemTopic.topic_id == tid)) or 0
+        session.execute(update(BrainTopic).where(BrainTopic.id == tid).values(item_count=count, page_stale=1))
+    for cid in concept_ids:
+        count = session.scalar(select(func.count(BrainItemConcept.id)).where(BrainItemConcept.concept_id == cid)) or 0
+        session.execute(update(BrainConcept).where(BrainConcept.id == cid).values(item_count=count))
 
 
 # ---------------------------------------------------------------- content & insight
@@ -645,7 +671,13 @@ def save_content(item_id: int, *, body_text: str | None = None, transcript: list
         if transcript_source is not None:
             row.transcript_source = transcript_source
         if raw_meta is not None:
-            row.raw_meta_json = _dumps(raw_meta)
+            # Merged in the same transaction: a note shared again must not wipe what a sync stored
+            # (prefetched text, description), and the worker must not drop a note written meanwhile.
+            try:
+                current = json.loads(row.raw_meta_json or "{}")
+            except ValueError:
+                current = {}
+            row.raw_meta_json = _dumps({**(current if isinstance(current, dict) else {}), **raw_meta})
 
 
 def get_content(item_id: int) -> dict | None:
@@ -859,6 +891,20 @@ def claim_jobs(kinds: Iterable[str], *, limit: int = 1, lease_s: int = 600,
     if not kinds or limit <= 0:
         return []
     with write_session() as session:  # BEGIN IMMEDIATE: one claimer at a time across processes
+        # A job whose lease ran out was interrupted (the worker was killed or crashed while running
+        # it). Once that has used up its attempts it fails instead of looping every lease period.
+        stuck = session.scalars(select(BrainJob).where(
+            BrainJob.kind.in_(kinds), BrainJob.lane.in_(lanes), BrainJob.status == "running",
+            BrainJob.lease_until < now, BrainJob.attempts >= BrainJob.max_attempts)).all()
+        for row in stuck:
+            row.status, row.lease_until = "failed", None
+            row.last_error = (f"任务运行中被中断 {row.attempts} 次，已停止重试；"
+                              f"{row.last_error}")[:2000]
+            if row.item_id is not None:
+                item = session.get(BrainItem, row.item_id)
+                if item is not None:
+                    item.stage, item.error = "failed", f"{row.kind}：任务运行中被中断，点重试再来一次"
+        session.flush()  # the claim below must not pick these up again
         rows = session.scalars(
             select(BrainJob).where(
                 BrainJob.kind.in_(kinds), BrainJob.lane.in_(lanes),
@@ -913,6 +959,25 @@ def defer_job(job_id: int, seconds: int, reason: str = "") -> None:
             row.attempts = max(0, row.attempts - 1)
             row.run_after = _now() + timedelta(seconds=max(1, seconds))
             row.last_error = reason[:2000]
+
+
+def wake_pending_job(kind: str, **payload_match) -> bool:
+    """If an item-less job of this kind whose payload contains payload_match is queued or running,
+    make a queued one due now and return True (e.g. resuming an import must not start a second chain)."""
+    _owner()
+    with write_session() as session:
+        rows = session.scalars(select(BrainJob).where(BrainJob.kind == kind, BrainJob.item_id.is_(None),
+                                                      BrainJob.status.in_(("queued", "running")))).all()
+        for row in rows:
+            try:
+                payload = json.loads(row.payload_json or "{}")
+            except ValueError:
+                continue
+            if all(payload.get(k) == v for k, v in payload_match.items()):
+                if row.status == "queued":
+                    row.run_after = _now()
+                return True
+        return False
 
 
 def move_queued_jobs(kind: str, *, lane: str, priority: int = 0) -> int:

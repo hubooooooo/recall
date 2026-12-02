@@ -38,6 +38,27 @@ def get_setting(key: str, default: Any = None) -> Any:
         return default if value is None else value
 
 
+def claim_once(key: str, nonce: str, expires_at: int, *, now: int) -> bool:
+    """Record nonce under setting `key` unless it is already there; True the first time only.
+    Check and record are one write transaction; expired entries are dropped on the way."""
+    uid = _owner()
+    with write_session() as session:
+        row = session.scalar(select(BrainSetting).where(BrainSetting.key == key))
+        try:
+            used = json.loads(row.value_json) if row is not None else {}
+        except json.JSONDecodeError:
+            used = {}
+        used = {n: e for n, e in (used if isinstance(used, dict) else {}).items() if int(e) >= now}
+        if nonce in used:
+            return False
+        used[nonce] = int(expires_at)
+        if row is None:
+            session.add(BrainSetting(user_id=uid, key=key, value_json=_dumps(used)))
+        else:
+            row.value_json = _dumps(used)
+        return True
+
+
 def set_setting(key: str, value: Any) -> None:
     uid = _owner()
     with write_session() as session:

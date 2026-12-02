@@ -66,9 +66,11 @@ def _topic_boost(blob: bytes, scores: dict[int, float]) -> list[dict]:
     return matched
 
 
-def search(query: str, *, item_id: int | None = None, max_items: int = 6, chunks_per_item: int = 2) -> Retrieved:
+def search(query: str, *, item_id: int | None = None, max_items: int = 6, chunks_per_item: int = 2,
+           survey: bool = True) -> Retrieved:
+    """survey=False keeps the caller's sizes (the search page) even for "what do I know about X"."""
     recall = item_id is None and is_recall_question(query)
-    if recall:  # a survey of what the owner knows: more items, fewer passages each
+    if recall and survey:  # a survey of what the owner knows: more items, fewer passages each
         max_items, chunks_per_item = 10, 1
     blob = _query_vector(query)
     chunk_hits = brain_search.knn_chunks(blob, k=40 if item_id is None else 8, item_id=item_id) if blob else []

@@ -104,7 +104,12 @@ def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Calla
             ) -> FetchResult:
     """Read the owner's enabled folders newest first, down to each folder's cursor."""
     folders, config, known, data = _folders(call, mid, source)
-    cursor = dict((source.get("cursor") or {}).get("folders") or {})
+    stored = source.get("cursor") or {}
+    cursor = dict(stored.get("folders") or {})
+    # A folder with more new favourites than one run reads (MAX_PAGES) keeps its old cursor and
+    # continues from the next page on the following run, until it reaches that cursor; only then
+    # does the cursor move to the newest favourite seen. (Moving it at once would skip the rest.)
+    pending = {k: dict(v) for k, v in (stored.get("pending") or {}).items()}
     floor = int(since.timestamp())
     items: dict[str, RawItem] = {}
     found = 0
@@ -113,8 +118,11 @@ def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Calla
         if not known[fid].get("enabled", True):
             continue
         last = int(cursor.get(fid) or floor)
-        newest = last
-        for pn in range(1, MAX_PAGES + 1):
+        resume = pending.pop(fid, None)
+        start = int(resume["pn"]) if resume else 1
+        newest = max(last, int(resume["newest"])) if resume else last
+        complete = False
+        for pn in range(start, start + MAX_PAGES):
             page = _page(call, fid, pn)
             medias = page.get("medias") or []
             reached = False
@@ -129,11 +137,18 @@ def collect(call: Call, mid: str, source: dict, *, since: datetime, pause: Calla
                 if item and item.external_id not in items:
                     items[item.external_id] = item
             if reached or not page.get("has_more"):
+                complete = True
                 break
             pause()
-        cursor[fid] = newest
+        if complete:
+            cursor[fid] = newest
+        else:
+            pending[fid] = {"pn": start + MAX_PAGES, "newest": newest}
     ordered = sorted(items.values(), key=lambda i: i.collected_at or since, reverse=True)
-    return FetchResult(items=ordered, cursor={"folders": cursor}, found=found, config=config,
+    out_cursor: dict = {"folders": cursor}
+    if pending:
+        out_cursor["pending"] = pending
+    return FetchResult(items=ordered, cursor=out_cursor, found=found, config=config,
                        sample={"folders": shape(data), "contents": "ok"})
 
 

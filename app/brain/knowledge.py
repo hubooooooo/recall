@@ -12,7 +12,7 @@ import logging
 from typing import Iterable
 
 from app.brain import config
-from app.brain.jobs import Permanent, handler
+from app.brain.jobs import Deferred, Permanent, handler
 from app.data_access import brain, brain_knowledge as knowledge, brain_search
 from app.gateway import embeddings, providers
 
@@ -26,6 +26,10 @@ def embed(text: str) -> bytes:
     except providers.ProviderError as exc:
         if exc.kind == "no_key":
             raise Permanent("向量模型没有配置：设置 RECALL_EMBED_OLLAMA=1 并启动 Ollama") from None
+        if exc.kind in ("connect", "timeout"):
+            # Ollama not up yet (e.g. after a restart) or briefly overloaded: wait instead of
+            # spending the job's attempts, which would fail whole import batches within minutes.
+            raise Deferred(300, "向量模型暂时连不上（Ollama 可能没在运行），稍后自动继续") from None
         raise
 
 

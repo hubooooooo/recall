@@ -26,15 +26,22 @@ def push() -> dict:
     return out
 
 
+def _int(value, message: str) -> int:
+    try:
+        return int(value)
+    except OverflowError:  # e.g. 1e999 in the JSON body: not a number of hours, not a server error
+        raise ValueError(message) from None
+
+
 def _hour(value) -> int:
-    hour = int(value)
+    hour = _int(value, "小时要在 0–23 之间")
     if not 0 <= hour <= 23:
         raise ValueError("小时要在 0–23 之间")
     return hour
 
 
 def _weekday(value) -> int:
-    day = int(value)
+    day = _int(value, "星期要在 0–6 之间")
     if not 0 <= day <= 6:
         raise ValueError("星期要在 0–6 之间")
     return day

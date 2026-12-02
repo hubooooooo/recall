@@ -27,6 +27,36 @@ STATIC = ROOT / "static"
 app = FastAPI(title="Recall", version=__version__)
 app.add_middleware(SessionIdentityMiddleware, router=app.router)
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def host_allowed(host_header: str) -> bool:
+    """The service listens on 127.0.0.1: it is reached as localhost, or through tailscale serve
+    under this Mac's tailnet name. Any other Host is a page that re-pointed its own domain at
+    127.0.0.1 (DNS rebinding) to talk to Recall from the owner's browser: refused."""
+    from urllib.parse import urlsplit
+
+    from app.brain import config
+
+    try:
+        host = (urlsplit("//" + (host_header or "")).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return True
+    extra = {h.strip().lower() for h in os.getenv("RECALL_EXTRA_HOSTS", "").split(",") if h.strip()}
+    if host in extra:
+        return True
+    public = (urlsplit(config.public_url()).hostname or "").lower()
+    return host == public if public else host.endswith(".ts.net")
+
+
+@app.middleware("http")
+async def _only_known_hosts(request: Request, call_next):
+    if not host_allowed(request.headers.get("host", "")):
+        return JSONResponse(status_code=400, content={"detail": {"code": "unknown_host", "message": "unknown host"}})
+    return await call_next(request)
+
 
 @app.on_event("startup")
 def _startup() -> None:
@@ -62,6 +92,13 @@ def health() -> dict[str, Any]:
 
     return {"ok": True, "service": "recall", "version": __version__, "git_sha": GIT_SHA,
             "brain_llm": llm.configured("brain_answer")}
+
+
+@app.exception_handler(OverflowError)
+async def number_out_of_range(request, exc):
+    # e.g. /api/brain/items/99999999999999999999: SQLite integers stop at 2**63-1.
+    return JSONResponse(status_code=400, content={"detail": {"code": "number_out_of_range",
+                                                             "message": "数字超出范围"}})
 
 
 @app.exception_handler(PublicWriteForbidden)

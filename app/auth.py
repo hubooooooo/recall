@@ -12,6 +12,7 @@ import base64
 import hashlib
 import hmac
 import os
+import secrets
 import sys
 import time
 from typing import Optional
@@ -44,6 +45,33 @@ def mint_user_token(user_id: str, ttl_seconds: Optional[int] = None) -> str:
     enc = base64.urlsafe_b64encode(uid.encode("utf-8")).decode("ascii").rstrip("=")
     body = f"v1.{enc}.{exp}"
     return f"{body}.{_sign(body)}"
+
+
+def mint_pair_code(ttl_seconds: int) -> str:
+    """A pairing code: "p1.<nonce>.<exp>.<sig>". It names no user and is not a session token
+    (verify_user_token rejects it), so it cannot be used as a Bearer credential; the brain
+    redeems each nonce once (app.brain.owner)."""
+    if not auth_configured():
+        raise RuntimeError("AUTH_SECRET not set")
+    body = f"p1.{secrets.token_urlsafe(16)}.{int(time.time()) + max(1, int(ttl_seconds))}"
+    return f"{body}.{_sign(body)}"
+
+
+def verify_pair_code(code: str) -> Optional[tuple[str, int]]:
+    """(nonce, exp) of a validly signed, unexpired pairing code; else None."""
+    if not auth_configured():
+        return None
+    parts = (code or "").strip().split(".")
+    if len(parts) != 4 or parts[0] != "p1":
+        return None
+    body = ".".join(parts[:3])
+    if not hmac.compare_digest(_sign(body), parts[3]):
+        return None
+    try:
+        exp = int(parts[2])
+    except ValueError:
+        return None
+    return (parts[1], exp) if exp >= int(time.time()) and parts[1] else None
 
 
 def verify_user_token(token: str) -> Optional[str]:

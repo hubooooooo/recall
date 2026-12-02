@@ -107,8 +107,10 @@ class InboxBody(BaseModel):
 
 
 # tailscale serve forwards from loopback; uvicorn --proxy-headers then reports the
-# tailnet peer (100.64.0.0/10 or fd7a:115c:a1e0::/48) as the client.
-_TAILNET = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
+# tailnet peer (100.64.0.0/10 or fd7a:115c:a1e0::/48) as the client. Loopback itself is not
+# a tailnet peer: any local process (or a re-pointed page in the owner's browser) connects from
+# there, and could name the owner in Tailscale-User-Login.
+_TAILNET = [ipaddress.ip_network(n) for n in ("100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 
 
 def _tailnet_owner(request: Request) -> Optional[str]:
@@ -196,6 +198,7 @@ def list_items(limit: int = 30, before_id: Optional[int] = None, stage: Optional
                category: Optional[str] = None, platform: Optional[str] = None, depth: Optional[str] = None,
                topic_id: Optional[int] = None):
     owner_mod.require_owner()
+    limit = max(1, min(limit, 200))  # the store's own bounds: "a full page" must be judged on these
     items = _with_summaries(brain.list_items(limit=limit, before_id=before_id, stage=stage, category=category,
                                              platform=platform, depth=depth, topic_id=topic_id))
     return ok({"items": items, "next_before_id": items[-1]["id"] if len(items) == limit else None})
@@ -240,7 +243,7 @@ def search_items(q: str, limit: int = 30):
     q = q.strip()[:200]
     if not q:
         return ok({"items": [], "query": ""})
-    found = retrieval.search(q, max_items=max(1, min(limit, 60)), chunks_per_item=1)
+    found = retrieval.search(q, max_items=max(1, min(limit, 60)), chunks_per_item=1, survey=False)
     best: dict[int, retrieval.Passage] = {}
     for passage in found.passages:
         best.setdefault(passage.item_id, passage)

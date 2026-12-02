@@ -42,6 +42,24 @@ def test_pairing_code_turns_a_browser_into_the_owner(owner):
         assert browser.get("/api/brain/me").status_code == 200  # the cookie is the owner session
 
 
+def test_a_pairing_code_pairs_once_and_is_no_session_token(owner):
+    """A leaked pairing link (screenshot, terminal output) must not become lasting owner access."""
+    from app.brain import owner as owner_mod
+    from starlette.testclient import TestClient
+    from app.main import app
+
+    RawTestClient = TestClient.__mro__[1] if TestClient.__name__ == "SessionTestClient" else TestClient
+    code = owner_mod.pairing_code()
+    with RawTestClient(app) as thief:  # used as a Bearer token it is not the owner's session
+        assert thief.get("/api/brain/me", headers={"Authorization": f"Bearer {code}"}).status_code != 200
+        r = thief.post("/api/session", headers={"Authorization": f"Bearer {code}"})
+        assert thief.get("/api/brain/me").status_code != 200
+    with RawTestClient(app) as phone:
+        assert phone.post("/api/brain/pair", json={"code": code}).status_code == 200
+    with RawTestClient(app) as again:
+        assert again.post("/api/brain/pair", json={"code": code}).status_code == 401  # used up
+
+
 def test_pairing_code_for_another_user_is_rejected(client, auth, owner):
     from app.auth import mint_user_token
     assert client.post("/api/brain/pair", json={"code": mint_user_token("intruder", 600)},
@@ -106,7 +124,7 @@ def test_dashboard_helpers_and_pair_link(client, auth, owner, monkeypatch):
     monkeypatch.setenv("RECALL_PUBLIC_URL", "https://mac.example.ts.net")
     h = auth(owner)
     url = client.post("/api/brain/pair-link", headers=h).json()["data"]["url"]
-    assert url.startswith("https://mac.example.ts.net/brain#pair=v1.")
+    assert url.startswith("https://mac.example.ts.net/brain#pair=p1.")
     assert client.get("/api/brain/topics", headers=h).status_code == 200
     assert client.post("/api/brain/pair-link", headers=auth("intruder")).status_code == 403
 
@@ -157,6 +175,32 @@ def test_shortcut_inbox_accepts_the_owners_tailscale_login(client, owner, monkey
     assert api._tailnet_owner(Req("")) is None
     Peer.host = "203.0.113.9"  # not from the tailnet
     assert api._tailnet_owner(Req("me@example.com")) is None
+    Peer.host = "127.0.0.1"  # a local process (or a re-pointed page) is not a tailnet peer
+    assert api._tailnet_owner(Req("me@example.com")) is None
+
+
+def test_only_localhost_and_the_tailnet_name_are_served(monkeypatch):
+    """DNS rebinding: a page whose own domain now points at 127.0.0.1 sends its own Host."""
+    from app.main import host_allowed
+
+    monkeypatch.setenv("RECALL_PUBLIC_URL", "https://mac.tailnet.ts.net")
+    for good in ("127.0.0.1:8787", "localhost:8787", "[::1]:8787", "mac.tailnet.ts.net", "MAC.tailnet.ts.net."):
+        assert host_allowed(good), good
+    for bad in ("evil.example:8787", "other.tailnet.ts.net", "", "127.0.0.1.evil.example"):
+        assert not host_allowed(bad), bad
+    monkeypatch.delenv("RECALL_PUBLIC_URL")  # not configured yet: any tailnet name still works
+    assert host_allowed("mac.tailnet.ts.net") and not host_allowed("evil.example")
+
+
+def test_a_foreign_host_is_refused(owner):
+    from starlette.testclient import TestClient
+    from app.main import app
+
+    RawTestClient = TestClient.__mro__[1] if TestClient.__name__ == "SessionTestClient" else TestClient
+    with RawTestClient(app, base_url="http://evil.example:8787") as page:
+        assert page.get("/api/health").status_code == 400
+    with RawTestClient(app, base_url="http://127.0.0.1:8787") as local:
+        assert local.get("/api/health").status_code == 200
 
 
 def test_shortcut_download_is_owner_only(client, auth, owner, monkeypatch, tmp_path):
