@@ -72,22 +72,29 @@ export function GraphPage() {
   const built = useMemo(() => (data ? buildGraph(data) : null), [data]);
   const wide = useMediaQuery("(min-width: 1024px)");
 
-  const select = (id: string | null) => setParams((p) => {
-    const n = new URLSearchParams(p);
-    if (id) n.set("topic", id); else n.delete("topic");
-    return n;
-  });
+  // Read the current selection from the ref: the renderer's click handlers outlive this render.
+  const select = (id: string | null, replace = false) => {
+    if (id === state.current.selected) return;
+    state.current.selected = id;
+    setParams((p) => {
+      const n = new URLSearchParams(p);
+      if (id) n.set("topic", id); else n.delete("topic");
+      return n;
+    }, { replace });
+  };
 
   // The renderer: one per graph; React state reaches it through refs and refresh().
   useEffect(() => {
     if (!built || !container.current) return;
     const { graph } = built;
     const neighbours = (node: string) => new Set([node, ...graph.neighbors(node)]);
+    // A selected topic can vanish from the graph (merged away, or emptied): never focus a missing node.
+    const focusOf = (s: typeof state.current) => s.hovered || (s.selected && graph.hasNode(s.selected) ? s.selected : null);
     const sigma = new Sigma(graph, container.current, {
       settings: { labelRenderedSizeThreshold: 9, labelDensity: 0.8, minCameraRatio: 0.08, maxCameraRatio: 3, stagePadding: 40 },
       nodeReducer: (node, display) => {
         const s = state.current;
-        const focus = s.hovered || s.selected;
+        const focus = focusOf(s);
         const attrs = graph.getNodeAttributes(node);
         const out: Partial<typeof display> = {};
         if (s.category && attrs.category !== s.category) return { color: "#E9E7E1", label: null, zIndex: 0 };
@@ -101,7 +108,7 @@ export function GraphPage() {
       },
       edgeReducer: (edge, display) => {
         const s = state.current;
-        const focus = s.hovered || s.selected;
+        const focus = focusOf(s);
         const [a, b] = graph.extremities(edge);
         if (s.category && (graph.getNodeAttribute(a, "category") !== s.category || graph.getNodeAttribute(b, "category") !== s.category)) {
           return { visibility: "hidden" };
@@ -120,6 +127,11 @@ export function GraphPage() {
   }, [built]);
 
   useEffect(() => { state.current.selected = selected; sigmaRef.current?.refresh(); }, [selected]);
+  // The address can name a topic that is no longer on the map: drop it instead of showing an empty panel.
+  useEffect(() => {
+    if (built && selected && !built.graph.hasNode(selected)) select(null, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [built, selected]);
   useEffect(() => { state.current.category = category; sigmaRef.current?.refresh(); }, [category]);
 
   const flyTo = (node: string) => {

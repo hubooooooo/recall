@@ -585,7 +585,9 @@ def list_items(*, limit: int = 30, before_id: int | None = None, stage: str | No
     query = select(BrainItem)
     if before_id:
         query = query.where(BrainItem.id < before_id)
-    if stage:
+    if stage == "processing":  # any stage still on its way to done (the library's 处理中 filter)
+        query = query.where(BrainItem.stage.in_(STAGES[:6]))
+    elif stage:
         query = query.where(BrainItem.stage == stage)
     if category:
         query = query.where(BrainItem.category_code == category)

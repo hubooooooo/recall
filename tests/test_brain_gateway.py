@@ -69,6 +69,8 @@ def test_cli_structured_output_with_schema(fake_claude):
     assert json.loads(comp.content) == {"summary_zh": "摘要", "points": ["一"]}
     args = fake_claude()[0]["args"]
     assert json.loads(args[args.index("--json-schema") + 1]) == {"type": "object"}
+    # Structured output can need a second (or retry) turn; tools stay off either way.
+    assert args[args.index("--max-turns") + 1] == "3" and args[args.index("--tools") + 1] == ""
 
 
 @pytest.mark.parametrize("mode,kind", [("tool", "bad_request"), ("limit", "rate_limited")])

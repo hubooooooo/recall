@@ -47,6 +47,31 @@ def test_items_can_be_filtered_by_platform_depth_and_topic(client, auth, owner):
     assert ids(stage="coarse", platform="douyin") == [b]
 
 
+def test_processing_filter_covers_every_stage_on_the_way_to_done(client, auth, owner):
+    with user_scope(owner):
+        queued = add("bilibili", stage="queued")
+        reading = add("youtube", depth="coarse", stage="understanding")  # an old favourite being deep-read
+        fetching = add("douyin", stage="fetching")
+        add("bilibili")  # done
+        add("bilibili", depth="coarse", stage="coarse")
+        add("bilibili", stage="failed")
+    listing = client.get("/api/brain/items", params={"stage": "processing"}, headers=auth(owner)).json()["data"]["items"]
+    assert [i["id"] for i in listing] == [fetching, reading, queued]
+
+
+def test_search_snippet_does_not_repeat_the_title_and_author(client, auth, owner, monkeypatch):
+    from app.brain import retrieval
+
+    with user_scope(owner):
+        a = add("x", depth="coarse", stage="coarse", title="多 agent 系统设计指南")
+        brain.update_item(a, author="yibie")
+        items = brain.get_items([a])
+    monkeypatch.setattr(retrieval, "search", lambda *a_, **k: retrieval.Retrieved(items=items, passages=[
+        retrieval.Passage(item_id=a, kind="meta", text="多 agent 系统设计指南 yibie 读容易并行，写容易冲突")]))
+    data = client.get("/api/brain/search", params={"q": "agent"}, headers=auth(owner)).json()["data"]
+    assert data["items"][0]["match"]["text"] == "读容易并行，写容易冲突"
+
+
 def test_search_returns_the_matching_items_with_their_passage(client, auth, owner, monkeypatch):
     from app.brain import retrieval
 

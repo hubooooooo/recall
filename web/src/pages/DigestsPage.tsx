@@ -1,4 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import { toast } from "sonner";
 import { ArrowRight, CalendarDays, Sparkles } from "lucide-react";
@@ -13,19 +14,30 @@ import { useItemParam } from "@/lib/useItemParam";
 import { RELATIONS, when } from "@/lib/utils";
 
 export function DigestsPage() {
-  const client = useQueryClient();
-  const { data, isLoading } = useQuery({ queryKey: ["digests"], queryFn: () => api<DigestSummary[]>("/digests?limit=60") });
+  // After 生成: check every 10 s (for up to 5 minutes) until a digest newer than the click shows up.
+  const [waitingSince, setWaitingSince] = useState<number | null>(null);
+  const { data, isLoading } = useQuery({
+    queryKey: ["digests"], queryFn: () => api<DigestSummary[]>("/digests?limit=60"),
+    refetchInterval: () => (waitingSince && Date.now() - waitingSince < 300_000 ? 10_000 : false),
+  });
+  useEffect(() => {
+    if (waitingSince && data?.some((d) => new Date(d.created_at).getTime() > waitingSince)) {
+      setWaitingSince(null);
+      toast("已生成");
+    }
+  }, [data, waitingSince]);
   const make = useMutation({
     mutationFn: (kind: "daily" | "weekly") => api("/digests", { method: "POST", body: { kind } }),
-    onSuccess: () => { toast("正在生成，大约一分钟"); setTimeout(() => client.invalidateQueries({ queryKey: ["digests"] }), 30_000); },
+    onSuccess: () => { toast("正在生成，大约一分钟，好了会出现在列表里"); setWaitingSince(Date.now()); },
     onError: (err) => toast((err as Error).message),
   });
+  const busy = make.isPending || waitingSince !== null;
   return (
     <Page>
       <PageHeader title="日报和周报" subtitle={<>每天挑最值得看的新关联，每周总结收获和观点变化 · <Link to="/app/settings" className="text-accent-ink">推送时间</Link></>}
         actions={<>
-          <Button size="sm" variant="outline" disabled={make.isPending} onClick={() => make.mutate("daily")}><Sparkles /> 生成今天的日报</Button>
-          <Button size="sm" variant="outline" disabled={make.isPending} onClick={() => make.mutate("weekly")}><CalendarDays /> 生成本周总结</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => make.mutate("daily")}><Sparkles /> 生成今天的日报</Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => make.mutate("weekly")}><CalendarDays /> 生成本周总结</Button>
         </>} />
       <div className="mt-6 divide-y divide-line rounded-[var(--radius-card)] border border-line bg-panel">
         {isLoading && <div className="p-4"><Skeleton className="h-5 w-2/3" /></div>}
@@ -53,7 +65,8 @@ function ItemLink({ item }: { item: ItemBrief }) {
 
 export function DigestPage() {
   const { digestId = "" } = useParams();
-  const { data: d, isLoading } = useQuery({ queryKey: ["digest", digestId], queryFn: () => api<Digest>(`/digests/${digestId}`) });
+  const { data: d, isLoading, error } = useQuery({ queryKey: ["digest", digestId], queryFn: () => api<Digest>(`/digests/${digestId}`) });
+  if (error) return <Page><p className="text-muted">{(error as Error).message || "没有这份日报"} · <Link to="/app/digests" className="text-accent-ink">回到列表</Link></p></Page>;
   if (isLoading || !d) return <Page><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-40 w-full" /></Page>;
   const items = d.items || {};
   const numberOf = new Map(Object.keys(items).map((k, n) => [Number(k), n + 1]));

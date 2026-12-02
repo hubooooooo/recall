@@ -7,13 +7,18 @@ V1, docs/第二大脑-验证报告.md):
 * ``--tools ""``                  every built-in tool disabled;
 * ``--strict-mcp-config``         no MCP servers (none are passed);
 * ``--setting-sources ""``        user/project settings, hooks and CLAUDE.md ignored;
-* ``--no-session-persistence --max-turns 1``;
+* ``--no-session-persistence --max-turns 1`` (3 with a JSON schema, see below);
 * an empty temporary working directory, and ANTHROPIC_API_KEY removed so the
   subscription login is used rather than metered API billing.
 
 With a JSON schema, ``--json-schema`` constrains the output; the result is read
 from ``structured_output`` and re-serialised, so the gateway's own validation
-(response_model) still runs on it.
+(response_model) still runs on it. The CLI delivers structured output through its
+own internal output step, which can take a second turn (and a third when the first
+draft fails the schema); with one turn such calls ended in ``error_max_turns``
+(2026-12-01: every chat answer, and about 7% of background calls, fell back to the
+strong tier after ~20 s). Built-in tools stay disabled, so the extra turns can
+only retry the output.
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ from typing import Any, Optional
 from app.gateway.config import ModelSpec
 
 # Fixed flags; tests assert these stay present.
+SCHEMA_MAX_TURNS = "3"
 SAFE_FLAGS = ("--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
               "--no-session-persistence", "--max-turns", "1")
 _STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
@@ -47,6 +53,7 @@ def available() -> bool:
 def build_command(spec: ModelSpec, system: str, json_schema: Optional[dict[str, Any]] = None) -> list[str]:
     cmd = [binary(), "-p", "--model", spec.model, *SAFE_FLAGS, "--system-prompt", system]
     if json_schema is not None:
+        cmd[cmd.index("--max-turns") + 1] = SCHEMA_MAX_TURNS
         cmd += ["--json-schema", json.dumps(json_schema, ensure_ascii=False)]
     return cmd
 

@@ -1,12 +1,13 @@
 import { Suspense, useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { toast } from "sonner";
 import { Ellipsis, Plus, Search, Trash2 } from "lucide-react";
 import { AddLinkDialog } from "@/components/AddLink";
 import { CommandMenu } from "@/components/CommandMenu";
 import { PageError } from "@/components/PageError";
 import { ItemDrawer } from "@/components/ItemDrawer";
 import { Tooltip } from "@/components/ui/tooltip";
-import { deleteChat, newChatId, useChats } from "@/lib/chats";
+import { deleteChat, getChat, newChatId, saveChat, useChats } from "@/lib/chats";
 import { MORE_PAGES, NAV, SYSTEM, WORK } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 
@@ -58,7 +59,7 @@ export function AppShell() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         <main className="min-h-0 flex-1">
-          <PageError resetKey={location.pathname}>
+          <PageError resetKey={location.key}>
             <Suspense fallback={<div className="grid h-full place-items-center text-[14px] text-faint">加载中…</div>}>
               <Outlet context={{ openSearch: () => setSearchOpen(true), addLink: () => setAddOpen(true) }} />
             </Suspense>
@@ -93,8 +94,13 @@ function RecentChats({ active }: { active: string }) {
           return (
             <div key={c.id} className={cn("group flex items-center rounded-[10px] hover:bg-black/[0.04]", here && "bg-black/[0.05]")}>
               <NavLink to={`/app/chat/${c.id}`} className="min-w-0 flex-1 truncate px-3 py-1.5 text-[13px] text-ink-2">{c.title || "新对话"}</NavLink>
-              <button type="button" aria-label="删除这段对话" onClick={() => { deleteChat(c.id); if (here) navigate("/app/chat"); }}
-                className="mr-1 hidden size-6 place-items-center rounded-md text-faint hover:text-bad group-hover:grid"><Trash2 className="size-3.5" /></button>
+              <button type="button" aria-label="删除这段对话" onClick={() => {
+                const record = getChat(c.id);
+                deleteChat(c.id);
+                if (here) navigate(`/app/chat/${newChatId()}`);
+                if (record) toast("已删除这段对话", { action: { label: "撤销", onClick: () => saveChat(record) } });
+              }}
+                className="mr-1 hidden size-6 place-items-center rounded-md text-faint hover:text-bad group-hover:grid [@media(hover:none)]:grid"><Trash2 className="size-3.5" /></button>
             </div>
           );
         })}

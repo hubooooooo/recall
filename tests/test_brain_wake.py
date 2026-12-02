@@ -114,6 +114,14 @@ def test_daily_digest_without_a_model_sends_the_best_scored_links(owner):
     assert payload["picks"][0]["note"] == "矛盾的理由" and payload["headline"] == "今天发现 3 条新关联"
 
 
+def test_digest_items_carry_the_outdated_mark(owner):
+    old, new = add("旧结论", days_ago=100, platform="bilibili"), add("新结论")
+    link(new, old, "updates", 0.9, "新版本推翻了旧结论")
+    brain.update_item(old, outdated_status="suspected", outdated_reason="有更新的版本")
+    pick = digest.build_daily()["picks"][0]
+    assert pick["dst"]["outdated"] is True and pick["src"]["outdated"] is False
+
+
 def test_no_new_links_no_daily_push_but_a_manual_digest_says_so(owner):
     calls, answers, sent = owner
     add("孤立的内容")

@@ -43,3 +43,26 @@ export function deleteChat(id: string) {
 export function useChats(): ChatRecord[] {
   return useSyncExternalStore((fn) => { listeners.add(fn); return () => listeners.delete(fn); }, read, read);
 }
+
+// Another tab changed the list: drop the cached copy so this tab never writes a stale list back.
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key !== KEY && e.key !== null) return;
+    cache = null;
+    listeners.forEach((fn) => fn());
+  });
+}
+
+// Answers that finish after their page was left are saved here; the page shows them when it comes back.
+const pending = new Set<string>();
+const finished = new Map<string, number>();
+export const isAnswerPending = (id: string) => pending.has(id);
+export const finishedRevision = (id: string) => finished.get(id) || 0;
+export function markAnswerPending(id: string, on: boolean) {
+  if (on) pending.add(id); else pending.delete(id);
+  listeners.forEach((fn) => fn());
+}
+export function saveFinishedAnswer(record: ChatRecord) {
+  finished.set(record.id, finishedRevision(record.id) + 1);
+  saveChat(record);
+}

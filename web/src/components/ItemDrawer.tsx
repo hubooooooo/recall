@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink, MessageSquareText, RotateCw, Sparkles, Trash2 } from "lucide-react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
@@ -11,6 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Confirm } from "@/components/Confirm";
 import { Cover } from "@/components/Cover";
 import { api, type ItemDetail } from "@/lib/api";
+import { inProgress, refreshItemViews } from "@/lib/refresh";
 import { useItemParam } from "@/lib/useItemParam";
 import { RELATIONS, clock, cn, duration, when } from "@/lib/utils";
 
@@ -27,7 +28,7 @@ export function ItemDrawer() {
   const open = itemId !== null;
   return (
     <Sheet open={open} onOpenChange={(o) => !o && setItemId(null)} title="收藏详情">
-      {open && <ItemDetailView id={itemId} onOpenItem={setItemId} onClose={() => setItemId(null)} />}
+      {open && <ItemDetailView key={itemId} id={itemId} onOpenItem={setItemId} onClose={() => setItemId(null)} />}
     </Sheet>
   );
 }
@@ -35,24 +36,34 @@ export function ItemDrawer() {
 function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (id: number) => void; onClose: () => void }) {
   const navigate = useNavigate();
   const client = useQueryClient();
-  const { data, isLoading, error } = useQuery({ queryKey: ["item", id], queryFn: () => api<ItemDetail>(`/items/${id}`) });
+  // While the item is still being processed, check back every few seconds; refresh the lists once it settles.
+  const { data, isLoading, error } = useQuery({
+    queryKey: ["item", id], queryFn: () => api<ItemDetail>(`/items/${id}`),
+    refetchInterval: (query) => (inProgress(query.state.data?.item.stage) ? 5000 : false),
+  });
+  const stage = data?.item.stage;
+  const wasInProgress = useRef(false);
+  useEffect(() => {
+    if (wasInProgress.current && stage && !inProgress(stage)) refreshItemViews(client);
+    wasInProgress.current = inProgress(stage);
+  }, [stage, client]);
   const deepen = useMutation({
     mutationFn: () => api(`/items/${id}/deepen`, { method: "POST" }),
-    onSuccess: () => { toast("已排上精读，几分钟后回来看"); client.invalidateQueries({ queryKey: ["item", id] }); },
+    onSuccess: () => { toast("已排上精读，几分钟后回来看"); refreshItemViews(client, id); },
   });
   const retry = useMutation({
     mutationFn: () => api(`/items/${id}/retry`, { method: "POST" }),
-    onSuccess: () => { toast("已重新开始处理"); client.invalidateQueries({ queryKey: ["item", id] }); },
+    onSuccess: () => { toast("已重新开始处理"); refreshItemViews(client, id); },
   });
   const [confirmDelete, setConfirmDelete] = useState(false);
   const remove = useMutation({
     mutationFn: () => api(`/items/${id}?confirm=true`, { method: "DELETE" }),
-    onSuccess: () => { toast("已删除"); client.invalidateQueries({ queryKey: ["items"] }); client.removeQueries({ queryKey: ["item", id] }); onClose(); },
+    onSuccess: () => { toast("已删除"); client.removeQueries({ queryKey: ["item", id] }); refreshItemViews(client); onClose(); },
     onError: (e) => toast((e as Error).message),
   });
   const stillValid = useMutation({
     mutationFn: () => api(`/items/${id}/still-valid`, { method: "POST" }),
-    onSuccess: () => { toast("已取消过时标记"); client.invalidateQueries({ queryKey: ["item", id] }); },
+    onSuccess: () => { toast("已取消过时标记"); refreshItemViews(client, id); },
   });
 
   if (isLoading) {

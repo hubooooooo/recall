@@ -4,6 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { api, type Item } from "@/lib/api";
+import { refreshItemViews } from "@/lib/refresh";
 import { useItemParam } from "@/lib/useItemParam";
 
 /** Save a link (or pasted share text) to the second brain, then open it. */
@@ -14,7 +15,7 @@ export function useAddLink() {
     mutationFn: (text: string) => api<{ item: Item; created: boolean }>("/items", { method: "POST", body: { text } }),
     onSuccess: (d) => {
       toast(d.created ? "已添加，正在处理" : "这条之前已经收藏过了");
-      client.invalidateQueries({ queryKey: ["items"] });
+      refreshItemViews(client);
       openItem(d.item.id);
     },
     onError: (e) => toast((e as Error).message),
@@ -26,7 +27,7 @@ export function AddLinkDialog({ open, onOpenChange }: { open: boolean; onOpenCha
   const add = useAddLink();
   const submit = () => {
     const t = text.trim();
-    if (!t) return;
+    if (!t || add.isPending) return;
     add.mutate(t, { onSuccess: () => { setText(""); onOpenChange(false); } });
   };
   return (
