@@ -444,6 +444,8 @@ def test_a_poisoned_name_is_fetched_by_name_through_the_crawl_proxy(crawl, monke
 def test_the_crawl_proxy_still_refuses_names_that_lead_inside(crawl, monkeypatch):
     router, _, calls, _ = crawl
     monkeypatch.setenv("CRAWL_PROXY_URL", "http://127.0.0.1:1082")
+    # The extractor must be importable (CI does not install it), or the adapter stops before the address check.
+    monkeypatch.setitem(sys.modules, "trafilatura", SimpleNamespace(extract=lambda html, **k: "text"))
     for inside in ("10.0.0.2", "127.0.0.1", "100.101.102.103", "fd7a:115c:a1e0::1", "::ffff:192.168.1.1"):
         monkeypatch.setattr(socket, "getaddrinfo", _answers("93.184.216.34", inside))
         assert router.route("web.trafilatura", url=f"https://x{len(calls)}.example/a")["status"] == "error", inside
