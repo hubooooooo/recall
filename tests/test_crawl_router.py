@@ -2,8 +2,10 @@
 import copy
 import json
 import socket
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -394,3 +396,73 @@ def test_budget_reservation_atomic(crawl):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: router.store.reserve("test", "month", 1, 3), range(20)))
     assert sum(results) == 3
+
+
+def test_one_slow_domain_does_not_hold_the_others_back():
+    """Requests waiting for one domain's rate must not take every network slot."""
+    import time
+
+    limiter = RateLimiter(concurrency=4)
+
+    class Slow:
+        rate_requests, rate_seconds = 1, 0.5  # one request per half second on this domain
+
+    def one(domain):
+        with limiter.slot(domain, Slow):
+            return time.monotonic()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        start = time.monotonic()
+        waiting = [pool.submit(one, "slow.example") for _ in range(5)]  # at 0, 0.5, 1, 1.5, 2 s
+        time.sleep(0.1)  # the first is done; the other four wait for their turn
+        other = pool.submit(one, "other.example").result()
+        assert other - start < 0.35  # it did not queue behind the slow domain
+        done = sorted(f.result() for f in waiting)
+    assert done[-1] - done[0] >= 1.8  # the slow domain itself stayed spaced out
+
+
+def _answers(*ips):
+    return lambda *a, **k: [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))
+                            for ip in ips]
+
+
+def test_a_poisoned_name_is_fetched_by_name_through_the_crawl_proxy(crawl, monkeypatch):
+    """A blocked site resolves to junk here (e.g. 2001::1): without a proxy it is refused with a hint;
+    through CRAWL_PROXY_URL the proxy resolves the name itself."""
+    router, handlers, calls, _ = crawl
+    monkeypatch.setattr(socket, "getaddrinfo", _answers("199.16.158.8", "2001::1"))
+    handlers["https://blocked.example/article"] = http.Response(200, b"<p>text</p>", {})
+    monkeypatch.setitem(sys.modules, "trafilatura", SimpleNamespace(extract=lambda html, **k: "article text"))
+    out = router.route("web.trafilatura", url="https://blocked.example/article")
+    assert out["status"] == "error" and "CRAWL_PROXY_URL" in " ".join(out["errors"]) and not calls
+    monkeypatch.setenv("CRAWL_PROXY_URL", "http://127.0.0.1:1082")
+    out = router.route("web.trafilatura", url="https://blocked.example/article")
+    assert out["status"] == "ok" and out["items"][0]["markdown"] == "article text"
+    assert all(ip is None and kw["proxy"] == "http://127.0.0.1:1082" for _, ip, kw in calls)
+
+
+def test_the_crawl_proxy_still_refuses_names_that_lead_inside(crawl, monkeypatch):
+    router, _, calls, _ = crawl
+    monkeypatch.setenv("CRAWL_PROXY_URL", "http://127.0.0.1:1082")
+    # The extractor must be importable (CI does not install it), or the adapter stops before the address check.
+    monkeypatch.setitem(sys.modules, "trafilatura", SimpleNamespace(extract=lambda html, **k: "text"))
+    for inside in ("10.0.0.2", "127.0.0.1", "100.101.102.103", "fd7a:115c:a1e0::1", "::ffff:192.168.1.1"):
+        monkeypatch.setattr(socket, "getaddrinfo", _answers("93.184.216.34", inside))
+        assert router.route("web.trafilatura", url=f"https://x{len(calls)}.example/a")["status"] == "error", inside
+    assert not calls
+    monkeypatch.setattr(socket, "getaddrinfo", Mock(side_effect=socket.gaierror("no answer here")))
+    assert http.resolve_public("https://only-the-proxy-knows.example/", via_proxy=True) is None
+
+
+def test_the_tunnel_names_the_host_when_the_proxy_resolves_it(monkeypatch):
+    import http.client as hc
+
+    tunnels = []
+    monkeypatch.setattr(hc.HTTPConnection, "set_tunnel",
+                        lambda self, host, port=None, headers=None: tunnels.append((host, port)))
+    monkeypatch.setattr(hc.HTTPConnection, "request", Mock(side_effect=RuntimeError("stop here")))
+    with pytest.raises(RuntimeError):
+        http.send("https://blocked.example/a", None, proxy="http://127.0.0.1:1082")
+    with pytest.raises(RuntimeError):
+        http.send("https://open.example/a", "93.184.216.34", proxy="http://127.0.0.1:1082")
+    assert tunnels == [("blocked.example", 443), ("93.184.216.34", 443)]

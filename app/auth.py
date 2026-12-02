@@ -47,6 +47,18 @@ def mint_user_token(user_id: str, ttl_seconds: Optional[int] = None) -> str:
     return f"{body}.{_sign(body)}"
 
 
+def token_issued_at(token: str) -> Optional[int]:
+    """When a session token was minted: its expiry minus the session lifetime (session tokens are
+    always minted with DEFAULT_TTL_SECONDS). None for anything that is not a v1 token."""
+    parts = (token or "").strip().split(".")
+    if len(parts) != 4 or parts[0] != "v1":
+        return None
+    try:
+        return int(parts[2]) - DEFAULT_TTL_SECONDS
+    except ValueError:
+        return None
+
+
 def mint_pair_code(ttl_seconds: int) -> str:
     """A pairing code: "p1.<nonce>.<exp>.<sig>". It names no user and is not a session token
     (verify_user_token rejects it), so it cannot be used as a Bearer credential; the brain

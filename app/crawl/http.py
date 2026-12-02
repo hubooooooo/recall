@@ -62,17 +62,41 @@ def public_url(url):
         raise CrawlError("SSRF: non-public URL rejected") from None
 
 
-def resolve_public(url):
+# Addresses on this machine or its own networks. Through a proxy only these are refused: a
+# poisoned answer (e.g. 2001::1 for a blocked site) is not "local", and the proxy resolves the
+# name itself. Includes the tailnet (100.64.0.0/10) and IPv6 unique-local / link-local ranges.
+_LOCAL_NETS = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.168.0.0/16", "::/128", "::1/128", "fc00::/7", "fe80::/10")]
+
+
+def _is_local(ip):
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return ip.is_multicast or any(ip.version == net.version and ip in net for net in _LOCAL_NETS)
+
+
+def resolve_public(url, *, via_proxy=False):
+    """The IP address to connect to, after checking the name does not lead into this machine's
+    networks. With via_proxy the proxy connects by name (returns None): the name may still not
+    resolve to a local address here, but a poisoned or unresolvable answer is left to the proxy."""
     p = public_url(url)
     try:
         addresses = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == "https" else 80),
                                        type=socket.SOCK_STREAM)
         ips = [ipaddress.ip_address(row[4][0]) for row in addresses]
-        if not ips or any(not ip.is_global or ip.is_multicast for ip in ips):
-            raise CrawlError("SSRF: non-public DNS address rejected")
-        return str(ips[0])
     except (OSError, ValueError):
+        if via_proxy:
+            return None
         raise CrawlError("DNS resolution failed") from None
+    if via_proxy:
+        if any(_is_local(ip) for ip in ips):
+            raise CrawlError("SSRF: non-public DNS address rejected")
+        return None
+    if not ips or any(not ip.is_global or ip.is_multicast for ip in ips):
+        raise CrawlError("SSRF: non-public DNS address rejected"
+                         "（域名在本机解析到了非公网地址；被墙网站的 DNS 常被污染，配置 CRAWL_PROXY_URL 可经代理抓取）")
+    return str(ips[0])
 
 
 def audit_url(url):
@@ -185,7 +209,8 @@ def send(url, ip, *, proxy=None, headers=None, method="GET", body=None):
     connection = (_PinnedHTTPS(host, connect_port, p.hostname, timeout=15)
                   if p.scheme == "https" else http.client.HTTPConnection(host, connect_port, timeout=15))
     if proxy:
-        connection.set_tunnel(ip, port, headers=tunnel_headers)
+        # ip is None when the proxy resolves the name itself (see resolve_public(via_proxy=True)).
+        connection.set_tunnel(ip or p.hostname, port, headers=tunnel_headers)
     request_headers = {**(headers or {}), "Host": p.netloc, "User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
     try:
         connection.request(method, urlunsplit(("", "", p.path or "/", p.query, "")), body, request_headers)
@@ -228,8 +253,9 @@ class Fetcher:
             url += ("&" if "?" in url else "?") + urlencode({k: v for k, v in params.items() if v is not None})
         parsed = urlsplit(url)
         origin = (parsed.scheme, parsed.netloc)
+        proxy = os.getenv("CRAWL_PROXY_URL") if self.policy.proxy else None
         for _ in range(6):
-            ip = resolve_public(url)
+            ip = resolve_public(url, via_proxy=bool(proxy))
             if check_robots:
                 self.robots(url)
             p = public_url(url)
@@ -239,8 +265,7 @@ class Fetcher:
             status, size = "error", 0
             try:
                 with self.router.limiter.slot(p.hostname, self.policy):
-                    response = self.router.sender(url, ip, proxy=os.getenv("CRAWL_PROXY_URL") if self.policy.proxy else None,
-                                                  headers=headers, method=method, body=body)
+                    response = self.router.sender(url, ip, proxy=proxy, headers=headers, method=method, body=body)
                 size, status = len(response.content), str(response.status_code)
                 if size > MAX_BYTES:
                     raise CrawlError("Response exceeds crawl byte limit")

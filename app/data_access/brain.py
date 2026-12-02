@@ -961,6 +961,61 @@ def defer_job(job_id: int, seconds: int, reason: str = "") -> None:
             row.last_error = reason[:2000]
 
 
+def update_job_payload(job_id: int, **fields) -> None:
+    """Merge fields into a job's payload; it survives the job's own retries (same row)."""
+    _owner()
+    with write_session() as session:
+        row = session.get(BrainJob, job_id)
+        if row is None:
+            return
+        try:
+            payload = json.loads(row.payload_json or "{}")
+        except ValueError:
+            payload = {}
+        row.payload_json = _dumps({**(payload if isinstance(payload, dict) else {}), **fields})
+
+
+AUTO_RETRY_SKIP = ("Permanent:", "unknown job kind", "BrainLLMError: not_configured")
+
+
+def retryable_failed_items(*, failed_before: datetime, max_auto: int, limit: int = 50) -> list[dict]:
+    """Failed items whose last job used up its attempts on a passing problem (a network blip, a
+    site that answered badly, a crash) rather than a permanent one, and that were automatically
+    retried fewer than max_auto times: [{item_id, kind, lane, priority, auto_retry}]."""
+    _owner()
+
+    def utc(value: datetime) -> datetime:  # SQLite hands back naive UTC; compare like with like
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+    cutoff = utc(failed_before)
+    out: list[dict] = []
+    seen: set[int] = set()
+    with memory_session() as session:
+        rows = session.execute(
+            select(BrainJob).join(BrainItem, BrainItem.id == BrainJob.item_id)
+            .where(BrainItem.stage == "failed", BrainJob.item_id.is_not(None))
+            .order_by(BrainJob.item_id, BrainJob.id.desc())).scalars().all()
+        for job in rows:
+            if job.item_id in seen:
+                continue
+            seen.add(job.item_id)  # only the item's latest job tells why it stopped
+            if job.status != "failed" or job.updated_at is None or utc(job.updated_at) >= cutoff:
+                continue
+            if (job.last_error or "").startswith(AUTO_RETRY_SKIP):
+                continue
+            try:
+                done = int(json.loads(job.payload_json or "{}").get("auto_retry") or 0)
+            except (ValueError, AttributeError):
+                done = 0
+            if done >= max_auto:
+                continue
+            out.append({"item_id": job.item_id, "kind": job.kind, "lane": job.lane, "priority": job.priority,
+                        "auto_retry": done})
+            if len(out) >= limit:
+                break
+    return out
+
+
 def wake_pending_job(kind: str, **payload_match) -> bool:
     """If an item-less job of this kind whose payload contains payload_match is queued or running,
     make a queued one due now and return True (e.g. resuming an import must not start a second chain)."""
@@ -1080,7 +1135,8 @@ def delete_push_subscription(endpoint: str) -> bool:
 
 # ---------------------------------------------------------------- usage
 
-def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day: str | None = None) -> None:
+def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day: str | None = None,
+                 calls: int = 1) -> None:
     uid = _owner()
     day = day or _now().astimezone().strftime("%Y-%m-%d")
     with write_session() as session:
@@ -1089,8 +1145,28 @@ def record_usage(task: str, *, lane: str = "realtime", est_tokens: int = 0, day:
         if row is None:
             row = BrainUsage(user_id=uid, day=day, lane=lane, task=task)
             session.add(row)
-        row.calls = (row.calls or 0) + 1
+        row.calls = max(0, (row.calls or 0) + int(calls))
         row.est_tokens = (row.est_tokens or 0) + int(est_tokens)
+
+
+def reserve_usage(task: str, *, lane: str, quota: int, day: str | None = None) -> bool:
+    """Count one call against the lane's daily quota if any is left; False when it is used up.
+    Check and count are one write transaction (BEGIN IMMEDIATE), so the web service and the
+    worker cannot both take the last call."""
+    uid = _owner()
+    day = day or _now().astimezone().strftime("%Y-%m-%d")
+    with write_session() as session:
+        used = session.scalar(select(func.sum(BrainUsage.calls)).where(BrainUsage.day == day,
+                                                                       BrainUsage.lane == lane)) or 0
+        if used >= quota:
+            return False
+        row = session.scalar(select(BrainUsage).where(BrainUsage.day == day, BrainUsage.lane == lane,
+                                                      BrainUsage.task == task))
+        if row is None:
+            row = BrainUsage(user_id=uid, day=day, lane=lane, task=task, calls=0, est_tokens=0)
+            session.add(row)
+        row.calls = (row.calls or 0) + 1
+        return True
 
 
 def insight_stats(*, months: int = 12, days: int = 14, now: datetime | None = None) -> dict:
@@ -1138,4 +1214,4 @@ def usage_for_day(day: str | None = None) -> dict[str, int]:
     with memory_session() as session:
         rows = session.execute(select(BrainUsage.lane, func.sum(BrainUsage.calls))
                                .where(BrainUsage.day == day).group_by(BrainUsage.lane)).all()
-        return {lane: int(calls or 0) for lane, calls in rows}
+        return {lane: int(calls) for lane, calls in rows if calls}  # a refunded reservation leaves 0

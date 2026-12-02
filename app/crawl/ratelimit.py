@@ -31,7 +31,9 @@ class RateLimiter:
 
     @contextmanager
     def slot(self, domain, policy):
-        # Reserve rate while holding the slot: queued callers cannot burst later.
+        # Wait for this domain's turn first, then take a network slot. Each caller reserves its own
+        # time in the domain's bucket, so callers queued on one domain stay spaced out; waiting while
+        # holding a slot instead let four requests to one slow domain stall every other domain.
+        self.acquire(domain, policy.rate_requests, policy.rate_seconds)
         with self._slots:
-            self.acquire(domain, policy.rate_requests, policy.rate_seconds)
             yield

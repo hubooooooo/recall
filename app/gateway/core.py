@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ValidationError
 
-from app.gateway import limiter, providers, usage
+from app.gateway import cancel, limiter, providers, usage
 from app.gateway.config import GatewayConfig, ModelSpec, get_config
 
 log = logging.getLogger("app.gateway")
@@ -134,6 +134,9 @@ def _run_chain(
         attempt = -1
         while True:
             attempt += 1
+            if cancel.requested():  # the caller stopped waiting: no further attempt, no other model
+                res.last_error = "cancelled"
+                return
             remaining = deadline - _now()
             if remaining < 0.5:
                 res.last_error = "deadline"
@@ -213,8 +216,10 @@ def _run_chain(
             from app.agent.harness.redact import redact_text
 
             res.last_error = redact_text(f"{spec.id}:{err}", max_len=200)
-            if err.kind != "busy":  # the usage line has only the kind; the reason is needed to fix it
+            if err.kind not in ("busy", "cancelled"):  # the usage line has only the kind; the reason is needed to fix it
                 log.warning("%s attempt %d failed: %s", task or tier, attempt, res.last_error)
+            if err.kind == "cancelled":
+                return
             if err.kind == "schema":
                 if schema_failures < 2:
                     continue

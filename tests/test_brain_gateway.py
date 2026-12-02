@@ -27,6 +27,9 @@ if mode == "ok":
         out["structured_output"] = {{"summary_zh": "摘要", "points": ["一"]}}
 elif mode == "tool":
     out = {{"type": "result", "is_error": False, "result": "x", "permission_denials": [{{"tool_name": "Bash"}}]}}
+elif mode == "slow":
+    import time; time.sleep(30)
+    out = {{"type": "result", "is_error": False, "result": "too late", "permission_denials": []}}
 elif mode == "limit":
     out = {{"type": "result", "is_error": True, "result": "Claude AI usage limit reached"}}
     print(json.dumps(out)); sys.exit(1)
@@ -258,3 +261,49 @@ def test_subscription_usage_limit_is_tried_once_and_waits(fake_claude, monkeypat
         llm.run("brain_extract", "s", "u", Summary)
     assert exc.value.kind == "limited" and exc.value.retryable
     assert len(fake_claude()) == 1  # no retry burst against a usage limit
+
+
+def test_the_last_call_of_the_quota_goes_to_one_caller_only(owner, monkeypatch):
+    """The web service and the worker check the quota at the same time: only one gets the last call."""
+    import threading
+
+    from app.brain import budget
+    from app.data_access import current_user
+
+    monkeypatch.setenv("RECALL_QUOTA_BACKLOG", "1")
+    uid, got, start = current_user(), [], threading.Barrier(6)
+
+    def caller():
+        with user_scope(uid):
+            start.wait()
+            try:
+                budget.reserve("backlog", "brain_extract")
+                got.append(1)
+            except Exception:  # noqa: BLE001 - quota
+                pass
+    threads = [threading.Thread(target=caller) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert got == [1] and brain.usage_for_day() == {"backlog": 1}
+
+
+def test_a_stopped_answer_kills_the_cli_at_once(fake_claude, monkeypatch):
+    """The owner pressed stop: the CLI is ended, not left running for minutes holding a model slot."""
+    import threading
+    import time
+
+    from app.gateway import cancel
+
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "slow")
+    stop = threading.Event()
+    cancel.bind(stop)
+    threading.Timer(0.6, stop.set).start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(providers.ProviderError) as exc:
+            claude_cli.call_claude_cli(SPEC, system="s", user="u", timeout=60)
+    finally:
+        cancel.bind(threading.Event())  # this test thread's later calls are not cancelled
+    assert exc.value.kind == "cancelled" and time.monotonic() - started < 5

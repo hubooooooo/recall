@@ -8,9 +8,10 @@ defaults:
   daily_cap: 1000
   cache_ttl_s: 7200
 adapters:
-  web.trafilatura: {}
-  web.crawl4ai: {}
-  web.jina: {}
+  # Articles may sit on sites blocked here: these go through CRAWL_PROXY_URL when it is set.
+  web.trafilatura: {proxy: true}
+  web.crawl4ai: {proxy: true}
+  web.jina: {proxy: true}
   feed.rss: {cache_ttl_s: 1800}
   feed.rsshub: {cache_ttl_s: 1800}
   hn.firebase: {}

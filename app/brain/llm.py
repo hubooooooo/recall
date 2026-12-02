@@ -50,8 +50,9 @@ def run(task: str, system: str, user: str, response_model: type[T], *, lane: str
                         temperature=0.2, response_model=response_model)
     errors = [a.get("error") for a in res.attempts]
     if errors and all(e == "busy" for e in errors):
-        # Every model slot was taken (e.g. two drafts are being written): nothing was sent, so
-        # nothing is counted against the quota. Callers wait a few minutes and try again.
+        # Every model slot was taken (e.g. two drafts are being written): nothing was sent, so the
+        # reserved call goes back to the quota. Callers wait a few minutes and try again.
+        budget.release(lane, task)
         raise BrainLLMError("busy", res.last_error or "all model slots are in use")
     tokens = sum(int(a.get("prompt_tokens") or 0) + int(a.get("completion_tokens") or 0) for a in res.attempts)
     budget.record(lane, task, tokens)

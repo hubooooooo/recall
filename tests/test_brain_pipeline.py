@@ -8,6 +8,7 @@ import pytest
 
 from app import db
 from app.brain import jobs, llm
+from app.brain.collectors import ego
 from app.brain.pipeline import chunk, media, stages
 from app.brain.schemas import Insight, LinkResult
 from app.brain.worker import Worker
@@ -389,3 +390,69 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
     monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": False})
     with pytest.raises(jobs.Permanent):
         stages.transcribe({"item_id": item["id"], "lane": "realtime"})
+
+
+def test_an_understand_retry_reuses_the_model_answer(env, monkeypatch):
+    """Topics fail to match after the model answered (Ollama down): the retry must not pay again."""
+    uid, calls = env
+    item, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
+    brain.update_item(item["id"], title="RAG 入门")
+    brain.save_content(item["id"], body_text="RAG 检索 增强 生成 先 检索 再 生成 " * 5)
+    brain.enqueue_job("understand", item_id=item["id"])
+    real = stages.knowledge.organise
+    broken = {"left": 1}
+
+    def organise_once_broken(*a, **k):
+        if broken["left"]:
+            broken["left"] -= 1
+            raise RuntimeError("ollama down")
+        return real(*a, **k)
+    monkeypatch.setattr(stages.knowledge, "organise", organise_once_broken)
+    [job] = brain.item_jobs(item["id"])
+    with pytest.raises(RuntimeError):
+        stages.understand(job)
+    [job] = brain.item_jobs(item["id"])  # the same job, as its retry sees it
+    assert stages.understand(job) == "embed"
+    assert [c["task"] for c in calls].count("brain_extract") == 1
+    assert brain.get_insight(item["id"])["summary_zh"].startswith("讲 RAG")
+
+
+def test_missing_whisper_waits_instead_of_failing(env, monkeypatch, tmp_path):
+    uid, _ = env
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    wav = tmp_path / "a.wav"
+
+    def download(url, cookies=None):
+        wav.write_bytes(b"RIFF")
+        return wav
+    monkeypatch.setattr(media, "download_audio_wav", download)
+    monkeypatch.setattr(media.config, "whisper_model", lambda: tmp_path / "no-model.bin")
+    item_id = share("https://youtu.be/w", "播客")
+    Worker(uid).drain()
+    item = brain.get_item(item_id)
+    assert item["stage"] == "queued" and "安装" in item["error"]
+    waiting = [j for j in brain.item_jobs(item_id) if j["status"] == "queued"]
+    assert waiting and waiting[0]["kind"] == "transcribe" and waiting[0]["attempts"] == 0
+    assert not wav.exists()
+
+
+def test_ego_lite_unavailable_waits_but_a_page_error_is_retried(monkeypatch):
+    from subprocess import CompletedProcess
+
+    def finished(stderr):
+        return lambda *a, **k: CompletedProcess(a[0], 1, "", stderr)
+    monkeypatch.setattr(ego.subprocess, "run", finished("Error: connect ECONNREFUSED 127.0.0.1:9222"))
+    with pytest.raises(ego.EgoError) as down:
+        ego._run_locked("/bin/ego-browser", "await save(1)", 5, stages_config())
+    monkeypatch.setattr(ego.subprocess, "run", finished("Error: page.goto failed: net::ERR_ABORTED"))
+    with pytest.raises(ego.EgoError) as page:
+        ego._run_locked("/bin/ego-browser", "await save(1)", 5, stages_config())
+    assert down.value.unavailable and not page.value.unavailable
+    assert isinstance(stages._ego_error(down.value), jobs.Deferred)
+    assert type(stages._ego_error(page.value)) is RuntimeError
+
+
+def stages_config():
+    from app.brain import config
+    return config

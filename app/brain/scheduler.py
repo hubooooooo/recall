@@ -90,6 +90,25 @@ def queue_digest(kind: str) -> int:
     return 1
 
 
+AUTO_RETRIES = 3  # per item and stage: a problem still there after three days needs the owner
+
+
+def queue_failed_retries(now: Optional[datetime] = None) -> int:
+    """Give items that failed for a passing reason (network, a site answering badly, an
+    interrupted job) another go, once a day, up to AUTO_RETRIES times; permanent failures
+    (removed content, a login needed, nothing to understand) wait for the owner's retry."""
+    from datetime import timezone
+
+    before = (now or datetime.now(timezone.utc)) - timedelta(hours=1)
+    count = 0
+    for row in brain.retryable_failed_items(failed_before=before, max_auto=AUTO_RETRIES):
+        brain.update_item(row["item_id"], stage="queued", error="")
+        brain.enqueue_job(row["kind"], item_id=row["item_id"], lane=row["lane"], priority=row["priority"],
+                          payload={"auto_retry": row["auto_retry"] + 1})
+        count += 1
+    return count
+
+
 def queue_backup() -> int:
     brain.enqueue_job("backup", lane="realtime", payload={}, max_attempts=3)
     return 1
@@ -111,6 +130,7 @@ TASKS = (
     Task("topic_pages", hour=3, run=queue_topic_pages),             # every night at 03:00
     Task("outdated_review", hour=4, weekday=6, run=queue_reviews),  # Sundays at 04:00
     Task("backup", hour=2, run=queue_backup),  # every night at 02:00 (design §12.2); runs once right after deploy
+    Task("retry_failed", hour=5, run=queue_failed_retries),  # every morning at 05:00
     # Phase 5 pushes: time and switch come from the settings page.
     Task("daily_digest", hour=_push("daily", "hour"), run=lambda: queue_digest("daily"),
          enabled=_push("daily", "enabled"), catch_up_first=False),

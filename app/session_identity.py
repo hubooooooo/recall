@@ -25,7 +25,7 @@ from starlette.routing import Match
 
 from app.data_access import user_scope
 
-from app.auth import SESSION_COOKIE, auth_configured, verify_user_token
+from app.auth import SESSION_COOKIE, auth_configured, token_issued_at, verify_user_token
 from app.agent.harness.context import step_context
 
 
@@ -49,11 +49,30 @@ def token_from_scope(headers: dict[str, str], cookies: dict[str, str]) -> str:
     return tok or (headers.get("x-user-token") or "").strip() or (cookies.get(SESSION_COOKIE) or "").strip()
 
 
+SESSIONS_VALID_AFTER = "session.valid_after"  # per-user setting: "sign out every other device"
+
+
 def session_user(request: Request) -> Optional[str]:
     tok = token_from_scope(
         {k.lower(): v for k, v in request.headers.items()}, dict(request.cookies)
     )
-    return verify_user_token(tok) if tok else None
+    uid = verify_user_token(tok) if tok else None
+    if uid and _revoked(uid, token_issued_at(tok)):
+        return None
+    return uid
+
+
+def _revoked(uid: str, issued_at: Optional[int]) -> bool:
+    """A session minted before the user signed out every other device no longer counts (and cannot
+    be renewed through /api/session either)."""
+    from app.data_access import brain_wake
+
+    try:
+        with user_scope(uid):
+            after = brain_wake.get_setting(SESSIONS_VALID_AFTER)
+    except Exception:  # noqa: BLE001 - no settings store for this user: nothing was revoked
+        return False
+    return bool(after) and (issued_at is None or issued_at < int(after))
 
 
 def new_anonymous_user_id() -> str:

@@ -60,6 +60,12 @@ export function SettingsPage() {
     onError: (e) => toast((e as Error).message),
   });
   const pair = useMutation({ mutationFn: () => api<{ url: string }>("/pair-link", { method: "POST" }), onSuccess: (d) => setPairUrl(d.url) });
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const signOutOthers = useMutation({
+    mutationFn: () => api("/sessions/sign-out-others", { method: "POST" }),
+    onSuccess: () => toast("其他设备都已退出，这台设备保持登录"),
+    onError: (e) => toast((e as Error).message),
+  });
   const newToken = useMutation({
     mutationFn: () => api<{ token: string }>("/devices", { method: "POST", body: { device_name: deviceName.trim() || "iPhone" } }),
     onSuccess: (d) => { setToken(d.token); devices.refetch(); },
@@ -131,7 +137,14 @@ export function SettingsPage() {
       <Section icon={<Link2 />} title="配对其他设备" note="生成一个 10 分钟有效的链接，在另一台设备上打开，它就能看到同一个第二大脑。那台设备要开着 Tailscale。">
         <Button size="sm" disabled={pair.isPending} onClick={() => pair.mutate()}>生成配对链接</Button>
         {pairUrl && <><code className="mt-3 block break-all rounded-lg bg-sidebar px-3 py-2 text-[12.5px]">{pairUrl}</code>
-          <p className="mt-1 text-[12.5px] text-faint">可以用隔空投送发到 iPhone。链接 10 分钟后失效，不要发给别人。</p></>}
+          <p className="mt-1 text-[12.5px] text-faint">可以用隔空投送发到 iPhone。链接 10 分钟后失效，只能用一次，不要发给别人。</p></>}
+        <div className="mt-4 border-t border-line pt-4">
+          <Button size="sm" variant="outline" disabled={signOutOthers.isPending} onClick={() => setConfirmSignOut(true)}>退出其他所有设备</Button>
+          <p className="mt-1 text-[12.5px] text-faint">手机丢了或在别人电脑上打开过时用。这台设备保持登录，其他设备要重新配对；快捷指令不受影响。</p>
+        </div>
+        <Confirm open={confirmSignOut} onOpenChange={setConfirmSignOut} title="退出其他所有设备？"
+          body="除了这台设备，所有已配对的浏览器和主屏幕 App 都会退出，要用配对链接重新配对。快捷指令和设备令牌不受影响。"
+          confirmText="全部退出" danger onConfirm={() => signOutOthers.mutate()} />
       </Section>
 
       <Section icon={<Download />} title="iPhone 快捷指令" note="在 iPhone 上点下面的按钮，下载后点「添加快捷指令」。以后在 B 站、抖音、小宇宙等 App 里点「分享 → 存到 Recall」就行。不需要令牌，开着 Tailscale 即可。">

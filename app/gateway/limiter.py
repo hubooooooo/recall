@@ -10,10 +10,13 @@ grows it by ~1/window up to ``max_concurrency``. Excess callers queue locally
 
 from __future__ import annotations
 
+import fcntl
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator, Optional
 
 
@@ -28,8 +31,39 @@ class Busy(Exception):
     pass
 
 
+def _lock_dir() -> Path:
+    return Path(os.getenv("LLM_LOCK_DIR") or Path(os.getenv("DATA_DIR") or "data") / "locks")
+
+
+def _shared_slot(group: str, n: int, deadline: float) -> Optional[int]:
+    """Take one of n cross-process slots (flock on n lock files); the fd to release, or None at the
+    deadline. Each call opens its own file description, so threads of one process exclude each other too."""
+    folder = _lock_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^\w.-]", "_", group)[:64]
+    while True:
+        for i in range(max(1, n)):
+            fd = os.open(folder / f"llm-{safe}-{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                os.close(fd)
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.2)
+
+
+def _release_shared(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 class _Bucket:
-    def __init__(self, max_concurrency: int, rpm: int):
+    def __init__(self, max_concurrency: int, rpm: int, group: str = ""):
+        self.group = group
         self.max_concurrency = max(1, max_concurrency)
         self.rpm = max(0, rpm)
         self.window = float(self.max_concurrency)
@@ -74,13 +108,24 @@ class _Bucket:
                         self.rejected += 1
                         raise Busy("concurrency")
             self.in_flight += 1
+        shared = None
         try:
+            # The vendor counts calls per account, not per process: the web service and the worker
+            # share max_concurrency through lock files (an in-process window alone let both use it).
+            if self.group:
+                shared = _shared_slot(self.group, self.max_concurrency, deadline)
+                if shared is None:
+                    with self._cond:
+                        self.rejected += 1
+                    raise Busy("concurrency")
             if not self._take_token(deadline):
                 with self._cond:
                     self.rejected += 1
                 raise Busy("rpm")
             yield
         finally:
+            if shared is not None:
+                _release_shared(shared)
             with self._cond:
                 self.in_flight -= 1
                 self._cond.notify()
@@ -109,6 +154,7 @@ def bucket(group: str, max_concurrency: Optional[int] = None, rpm: Optional[int]
             b = _Bucket(
                 max_concurrency if max_concurrency is not None else _int_env("LLM_MAX_CONCURRENCY", 8),
                 rpm if rpm is not None else _int_env("LLM_RPM", 0),
+                group=group,
             )
             _buckets[group] = b
     return b

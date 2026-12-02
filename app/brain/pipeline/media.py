@@ -22,11 +22,13 @@ PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "ai-zh", "en", 
 
 
 class MediaError(RuntimeError):
-    def __init__(self, message: str, *, permanent: bool = False, needs_login: bool = False, no_audio: bool = False):
+    def __init__(self, message: str, *, permanent: bool = False, needs_login: bool = False, no_audio: bool = False,
+                 missing_tool: bool = False):
         super().__init__(message)
         self.permanent = permanent
         self.needs_login = needs_login
         self.no_audio = no_audio  # the media has no sound track (e.g. a silent screen recording)
+        self.missing_tool = missing_tool  # ffmpeg / whisper.cpp not installed: wait until it is
 
 
 def _ydl_opts(cookies: Optional[str]) -> dict[str, Any]:
@@ -191,7 +193,10 @@ def to_wav(src: Path) -> Path:
         if "does not contain any stream" in stderr or "matches no streams" in stderr:
             raise MediaError("这段视频没有声音", no_audio=True) from None
         raise MediaError(f"ffmpeg 转码失败：{stderr.strip()[-200:] or 'CalledProcessError'}") from None
-    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+    except FileNotFoundError:
+        wav.unlink(missing_ok=True)
+        raise MediaError("本地没有 ffmpeg：运行 scripts/recall_setup.sh 安装", missing_tool=True) from None
+    except subprocess.TimeoutExpired as exc:
         wav.unlink(missing_ok=True)
         raise MediaError(f"ffmpeg 转码失败：{type(exc).__name__}") from None
     finally:
@@ -204,7 +209,7 @@ def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
     model = config.whisper_model()
     cli = config.bin_path("whisper-cli")
     if not model.exists() or not (shutil.which(cli) or Path(cli).exists()):
-        raise MediaError("本地转写没有安装：需要 ~/RecallData/bin/whisper-cli 和 whisper 模型", permanent=False)
+        raise MediaError("本地转写没有安装：需要 ~/RecallData/bin/whisper-cli 和 whisper 模型", missing_tool=True)
     out_base = wav.with_suffix("")
     try:
         subprocess.run([cli, "-m", str(model), "-f", str(wav), "-l", "auto", "-oj", "-of", str(out_base), "-np"],

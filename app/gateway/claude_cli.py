@@ -27,6 +27,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any, Optional
 
 from app.gateway.config import ModelSpec
@@ -64,6 +65,34 @@ def _env() -> dict[str, str]:
     return env
 
 
+def _run(cmd: list[str], user: str, cwd: str, timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run(), except that a cancelled call (app.gateway.cancel) kills the CLI at once
+    instead of letting it finish an answer nobody waits for (and hold a model slot meanwhile)."""
+    from app.gateway import cancel
+    from app.gateway.providers import ProviderError
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            cwd=cwd, env=_env(), text=True)
+    deadline = time.monotonic() + timeout
+    first = True
+    while True:
+        try:
+            out, err = proc.communicate(input=user if first else None, timeout=0.5)
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            first = False
+            if cancel.requested() or time.monotonic() >= deadline:
+                proc.kill()
+                proc.communicate()
+                if cancel.requested():
+                    raise ProviderError("cancelled", "the caller stopped waiting") from None
+                raise subprocess.TimeoutExpired(cmd, timeout) from None
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+
+
 def call_claude_cli(spec: ModelSpec, *, system: str, user: str, timeout: float,
                     json_schema: Optional[dict[str, Any]] = None, **_: Any):
     from app.gateway.providers import Completion, ProviderError
@@ -72,8 +101,7 @@ def call_claude_cli(spec: ModelSpec, *, system: str, user: str, timeout: float,
         raise ProviderError("no_key", "claude CLI not found")
     with tempfile.TemporaryDirectory(prefix="recall-claude-") as cwd:
         try:
-            proc = subprocess.run(build_command(spec, system, json_schema), input=user, cwd=cwd, env=_env(),
-                                  capture_output=True, text=True, timeout=max(5.0, timeout))
+            proc = _run(build_command(spec, system, json_schema), user, cwd, max(5.0, timeout))
         except subprocess.TimeoutExpired as exc:
             raise ProviderError("timeout", "claude CLI timed out") from exc
         except OSError as exc:
