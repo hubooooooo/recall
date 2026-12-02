@@ -1,181 +1,122 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
-import Graph from "graphology";
-import Sigma from "sigma";
-import forceAtlas2 from "graphology-layout-forceatlas2";
-import { Lightbulb, Search, X } from "lucide-react";
+import { Lightbulb, Orbit, Search, X } from "lucide-react";
 import { ProposalList } from "@/components/Proposals";
 import { TopicContent } from "@/components/TopicContent";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Sheet } from "@/components/ui/sheet";
 import { api, type Proposal, type TopicGraph } from "@/lib/api";
+import { STAGE, buildModel, createTopicScene, type Relation, type TopicScene } from "@/lib/graph3d";
 import { useMediaQuery } from "@/lib/useMediaQuery";
 import { cn } from "@/lib/utils";
 
-const CATEGORY_COLORS: Record<string, string> = { ai: "#4B57D6", growth: "#1F8A6A", life: "#D06A3B", edu: "#9A55C9" };
-const SPARE = ["#C2457A", "#3D7EA6", "#9C8A2E", "#5B6B7F"];
-const EDGES_PER_TOPIC = 3;
+// The page's own controls, laid over the stage: translucent, so the scene shows through.
+const CONTROL = "border-line-strong bg-panel/85 text-ink-2 backdrop-blur hover:bg-panel";
 
-// Seeded starting positions: the same data lays out the same way every time.
-function seeded(seed: number) {
-  let a = seed >>> 0;
-  return () => { a = (a + 0x6d2b79f5) >>> 0; let t = Math.imul(a ^ (a >>> 15), a | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
-}
-
-function buildGraph(data: TopicGraph) {
-  const graph = new Graph();
-  const colors = new Map(data.categories.map((c, i) => [c.code, CATEGORY_COLORS[c.code] || SPARE[i % SPARE.length]]));
-  data.categories.forEach((cat, ci) => {
-    const angle = (ci / Math.max(1, data.categories.length)) * Math.PI * 2;
-    for (const t of cat.topics) {
-      const r = seeded(t.id * 2654435761);
-      graph.addNode(String(t.id), {
-        label: t.name, size: 4 + Math.sqrt(t.item_count) * 2.6, color: colors.get(cat.code),
-        x: Math.cos(angle) * 10 + (r() - 0.5) * 6, y: Math.sin(angle) * 10 + (r() - 0.5) * 6,
-        category: cat.code, items: t.item_count, recent: t.new_7d,
-      });
-    }
-  });
-  // Only each topic's strongest connections (a backbone): drawing all of them makes a hairball.
-  const kept = new Map<string, number>();
-  const perNode = new Map<number, typeof data.links>();
-  for (const l of data.links) {
-    if (l.weight < 2) continue;
-    for (const n of [l.a, l.b]) perNode.set(n, [...(perNode.get(n) || []), l]);
-  }
-  for (const links of perNode.values()) {
-    links.sort((x, y) => y.weight - x.weight).slice(0, EDGES_PER_TOPIC).forEach((l) => kept.set(`${l.a}-${l.b}`, l.weight));
-  }
-  for (const [key, weight] of kept) {
-    const [a, b] = key.split("-");
-    if (graph.hasNode(a) && graph.hasNode(b) && !graph.hasEdge(a, b)) {
-      graph.addEdge(a, b, { size: Math.min(3, 0.5 + Math.log2(weight) * 0.45), color: "#DEDBD3", weight });
-    }
-  }
-  forceAtlas2.assign(graph, { iterations: 400, settings: { ...forceAtlas2.inferSettings(graph), gravity: 0.6, scalingRatio: 12, slowDown: 2, barnesHutOptimize: false } });
-  return { graph, colors };
-}
-
+/** The knowledge graph: a 3D scene of topics (lib/graph3d) on its stage, with the reading panel beside it. */
 export function GraphPage() {
   const [params, setParams] = useSearchParams();
   const selected = params.get("topic");
   const { data } = useQuery({ queryKey: ["map-graph"], queryFn: () => api<TopicGraph>("/map/graph"), staleTime: 300_000 });
   const { data: proposals } = useQuery({ queryKey: ["proposals"], queryFn: () => api<Proposal[]>("/proposals") });
   const container = useRef<HTMLDivElement>(null);
-  const sigmaRef = useRef<Sigma | null>(null);
-  const state = useRef({ hovered: null as string | null, selected: selected as string | null, category: "" });
+  const scene = useRef<TopicScene | null>(null);
+  const current = useRef(selected);  // the selection as the scene's click handlers see it
   const [category, setCategory] = useState("");
   const [find, setFind] = useState("");
   const [showProposals, setShowProposals] = useState(false);
-  const built = useMemo(() => (data ? buildGraph(data) : null), [data]);
+  const [unsupported, setUnsupported] = useState(false);
+  const [reading, setReading] = useState(false);  // phones: the reading sheet covers the scene, so it opens on request
+  const model = useMemo(() => (data ? buildModel(data) : null), [data]);
   const wide = useMediaQuery("(min-width: 1024px)");
 
-  // Read the current selection from the ref: the renderer's click handlers outlive this render.
   const select = (id: string | null, replace = false) => {
-    if (id === state.current.selected) return;
-    state.current.selected = id;
+    if (id === current.current) return;
+    current.current = id;
     setParams((p) => {
       const n = new URLSearchParams(p);
       if (id) n.set("topic", id); else n.delete("topic");
       return n;
     }, { replace });
   };
+  const selectLatest = useRef(select);  // the scene outlives renders: always call the newest one
+  selectLatest.current = select;
 
-  // The renderer: one per graph; React state reaches it through refs and refresh().
+  // One scene per graph; React state reaches it through its methods.
   useEffect(() => {
-    if (!built || !container.current) return;
-    const { graph } = built;
-    const neighbours = (node: string) => new Set([node, ...graph.neighbors(node)]);
-    // A selected topic can vanish from the graph (merged away, or emptied): never focus a missing node.
-    const focusOf = (s: typeof state.current) => s.hovered || (s.selected && graph.hasNode(s.selected) ? s.selected : null);
-    const sigma = new Sigma(graph, container.current, {
-      settings: { labelRenderedSizeThreshold: 9, labelDensity: 0.8, minCameraRatio: 0.08, maxCameraRatio: 3, stagePadding: 40 },
-      nodeReducer: (node, display) => {
-        const s = state.current;
-        const focus = focusOf(s);
-        const attrs = graph.getNodeAttributes(node);
-        const out: Partial<typeof display> = {};
-        if (s.category && attrs.category !== s.category) return { color: "#E9E7E1", label: null, zIndex: 0 };
-        if (focus) {
-          const near = neighbours(focus);
-          if (!near.has(node)) { out.color = "#E4E2DC"; out.label = null; out.zIndex = 0; }
-          else { out.zIndex = 2; out.labelVisibility = "visible"; }
-          if (node === focus) { out.highlighted = true; out.zIndex = 3; }
-        }
-        return out;
-      },
-      edgeReducer: (edge, display) => {
-        const s = state.current;
-        const focus = focusOf(s);
-        const [a, b] = graph.extremities(edge);
-        if (s.category && (graph.getNodeAttribute(a, "category") !== s.category || graph.getNodeAttribute(b, "category") !== s.category)) {
-          return { visibility: "hidden" };
-        }
-        if (focus) return a === focus || b === focus ? { color: "#8E93D9", zIndex: 1 } : { visibility: "hidden" };
-        return display;
-      },
-    });
-    sigma.on("enterNode", ({ node }) => { state.current.hovered = node; container.current!.style.cursor = "pointer"; sigma.refresh(); });
-    sigma.on("leaveNode", () => { state.current.hovered = null; container.current!.style.cursor = ""; sigma.refresh(); });
-    sigma.on("clickNode", ({ node }) => select(node));
-    sigma.on("clickStage", () => select(null));
-    sigmaRef.current = sigma;
-    return () => { sigma.kill(); sigmaRef.current = null; };
+    if (!model || !container.current) return;
+    try {
+      scene.current = createTopicScene(container.current, model, (id) => selectLatest.current(id));
+    } catch {
+      setUnsupported(true);  // no WebGL on this device
+      return;
+    }
+    scene.current.setCategory(category);
+    scene.current.setSelected(current.current);
+    return () => { scene.current?.destroy(); scene.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [built]);
+  }, [model]);
 
-  useEffect(() => { state.current.selected = selected; sigmaRef.current?.refresh(); }, [selected]);
+  useEffect(() => {
+    current.current = selected;
+    scene.current?.setSelected(selected);
+    if (!selected) setReading(false);
+  }, [selected]);
   // The address can name a topic that is no longer on the map: drop it instead of showing an empty panel.
   useEffect(() => {
-    if (built && selected && !built.graph.hasNode(selected)) select(null, true);
+    if (model && selected && !model.relations.has(selected)) select(null, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [built, selected]);
-  useEffect(() => { state.current.category = category; sigmaRef.current?.refresh(); }, [category]);
+  }, [model, selected]);
+  useEffect(() => { scene.current?.setCategory(category); }, [category]);
 
-  const flyTo = (node: string) => {
-    const sigma = sigmaRef.current;
-    const pos = sigma?.getNodeDisplayData(node);
-    if (sigma && pos) sigma.getCamera().animate({ x: pos.x, y: pos.y, ratio: 0.45 }, { duration: 500 });
-  };
   const matches = useMemo(() => {
     const q = find.trim().toLowerCase();
-    if (!q || !data) return [];
-    return data.categories.flatMap((c) => c.topics).filter((t) => t.name.toLowerCase().includes(q)).slice(0, 8);
-  }, [find, data]);
+    if (!q || !model) return [];
+    return model.nodes.filter((t) => t.name.toLowerCase().includes(q)).slice(0, 8);
+  }, [find, model]);
 
-  const topicCount = data?.categories.reduce((n, c) => n + c.topics.length, 0) || 0;
+  const chosen = selected && model?.relations.has(selected) ? selected : null;
+  const chosenNode = chosen ? model!.nodes.find((n) => n.id === chosen) : undefined;
+  const panel = chosen && (
+    <>
+      <Relations key={chosen} list={model!.relations.get(chosen) || []} onOpen={(id) => select(id)} />
+      <TopicContent id={Number(chosen)} compact />
+    </>
+  );
+
   return (
     <div className="relative flex h-full">
-      <div className="relative min-w-0 flex-1">
-        <div ref={container} className="absolute inset-0" />
+      <div className="graph3d relative min-w-0 flex-1 overflow-hidden" style={{ background: STAGE.background }}>
+        {/* isolate: the scene gives its names z-indexes; keep them under the page's own controls */}
+        <div ref={container} className="absolute inset-0 isolate" />
         <div className="pointer-events-none absolute inset-x-0 top-0 flex flex-wrap items-start justify-between gap-3 p-4 sm:p-6">
           <div className="pointer-events-auto">
-            <h1 className="text-[22px] font-semibold tracking-tight">知识图谱</h1>
-            <p className="mt-0.5 text-[13px] text-muted">{topicCount} 个主题 · 圆点越大收藏越多 · 连线是每个主题关联最多的几个主题</p>
+            <h1 className="text-[22px] font-semibold tracking-tight text-ink">知识图谱</h1>
+            <p className="mt-0.5 text-[13px] text-muted">{model?.nodes.length ?? 0} 个主题 · 球越大收藏越多 · 线越深关联越强</p>
             <div className="mt-3 flex flex-wrap gap-1">
               <Chip active={!category} onClick={() => setCategory("")}>全部</Chip>
-              {data?.categories.filter((c) => c.topics.length).map((c) => (
+              {model?.categories.map((c) => (
                 <Chip key={c.code} active={category === c.code} onClick={() => setCategory(category === c.code ? "" : c.code)}>
-                  <i className="size-2 rounded-full" style={{ background: built?.colors.get(c.code) }} />{c.name}
+                  <i className="size-2 rounded-full" style={{ background: model.colors.get(c.code) }} />{c.name}
                 </Chip>
               ))}
             </div>
           </div>
           <div className="pointer-events-auto flex items-start gap-2">
             {proposals && proposals.length > 0 && (
-              <Button variant="outline" size="sm" onClick={() => setShowProposals(true)}><Lightbulb /> 整理建议 {proposals.length}</Button>
+              <Button variant="outline" size="sm" onClick={() => setShowProposals(true)} className={CONTROL}><Lightbulb /> 整理建议 {proposals.length}</Button>
             )}
             <div className="relative w-56">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-faint" />
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 z-10 size-4 -translate-y-1/2 text-faint" />
               <Input value={find} onChange={(e) => setFind(e.target.value)} placeholder="找主题" className="h-8 bg-panel/90 pl-8 text-[14px]" />
               {matches.length > 0 && (
                 <ul className="absolute right-0 top-9 z-10 w-full overflow-hidden rounded-xl border border-line bg-panel shadow-lg">
                   {matches.map((t) => (
                     <li key={t.id}>
-                      <button type="button" onClick={() => { select(String(t.id)); flyTo(String(t.id)); setFind(""); }}
-                        className="block w-full truncate px-3 py-2 text-left text-[13.5px] hover:bg-black/[0.04]">{t.name}<span className="ml-1 text-faint">· {t.item_count}</span></button>
+                      <button type="button" onClick={() => { select(t.id); setFind(""); }}
+                        className="block w-full truncate px-3 py-2 text-left text-[13.5px] hover:bg-black/[0.04]">{t.name}<span className="ml-1 text-faint">· {t.items}</span></button>
                     </li>
                   ))}
                 </ul>
@@ -183,20 +124,48 @@ export function GraphPage() {
             </div>
           </div>
         </div>
+
+        {!unsupported && model && !(chosenNode && !wide) && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-between gap-3 p-4 sm:p-6">
+            <p className="text-[12px] text-faint">
+              <span className="hidden md:inline">拖动旋转 · 滚轮缩放 · 点一个主题，看它和哪些主题有关联</span>
+              <span className="md:hidden">单指旋转 · 双指缩放 · 点主题看关联</span>
+            </p>
+            <button type="button" onClick={() => { select(null); scene.current?.resetView(); }}
+              className={cn("pointer-events-auto inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[13px]", CONTROL)}>
+              <Orbit className="size-3.5" /> 回到全景
+            </button>
+          </div>
+        )}
         {!data && <div className="absolute inset-0 grid place-items-center text-[14px] text-muted">正在排布主题…</div>}
+        {unsupported && model && <PlainList model={model} onOpen={(id) => select(id)} />}
       </div>
 
-      {selected && wide && (
+      {panel && wide && (
         <aside className="scroll-quiet w-[440px] shrink-0 overflow-y-auto border-l border-line bg-panel p-6">
           <div className="mb-3 flex justify-end">
             <button type="button" aria-label="关闭" onClick={() => select(null)} className="grid size-8 place-items-center rounded-full text-muted hover:bg-sidebar hover:text-ink"><X className="size-4" /></button>
           </div>
-          <TopicContent id={Number(selected)} compact />
+          {panel}
         </aside>
       )}
+      {!wide && chosenNode && !reading && (
+        <div className="absolute inset-x-3 bottom-3 rounded-2xl border border-white/10 bg-panel p-4 shadow-[0_12px_40px_rgba(0,0,0,.45)]">
+          <div className="flex items-start gap-2">
+            <i className="mt-1.5 size-2.5 shrink-0 rounded-full" style={{ background: chosenNode.color }} />
+            <div className="min-w-0 flex-1">
+              <h2 className="truncate text-[16px] font-semibold text-ink">{chosenNode.name}</h2>
+              <p className="text-[12.5px] text-muted">{chosenNode.items} 条收藏 · {model!.relations.get(chosen!)?.length ?? 0} 个关联主题</p>
+            </div>
+            <button type="button" aria-label="取消选中" onClick={() => select(null)} className="grid size-8 shrink-0 place-items-center rounded-full text-muted hover:bg-sidebar"><X className="size-4" /></button>
+          </div>
+          {chosenNode.description && <p className="mt-2 line-clamp-2 text-[13.5px] leading-relaxed text-ink-2">{chosenNode.description}</p>}
+          <Button size="sm" className="mt-3 w-full" onClick={() => setReading(true)}>查看关联和内容</Button>
+        </div>
+      )}
       {!wide && (
-        <Sheet open={!!selected} onOpenChange={(o) => !o && select(null)} title="主题">
-          <div className="scroll-quiet flex-1 overflow-y-auto px-5 pb-8 pt-14">{selected && <TopicContent id={Number(selected)} compact />}</div>
+        <Sheet open={!!panel && reading} onOpenChange={(o) => !o && setReading(false)} title="主题">
+          <div className="scroll-quiet flex-1 overflow-y-auto px-5 pb-8 pt-14">{panel}</div>
         </Sheet>
       )}
       <Sheet open={showProposals} onOpenChange={setShowProposals} title="主题整理建议">
@@ -210,11 +179,63 @@ export function GraphPage() {
   );
 }
 
+/** The selected topic's connections as a list: the same lines the scene lights up, readable as text. */
+function Relations({ list, onOpen }: { list: Relation[]; onOpen: (id: string) => void }) {
+  const [all, setAll] = useState(false);
+  const strongest = list[0]?.weight || 1;
+  return (
+    <section className="mb-5 rounded-[var(--radius-card)] border border-line bg-bg p-4">
+      <h3 className="px-2 text-[13px] font-medium text-faint">关联主题{list.length ? ` · ${list.length} 个` : ""}</h3>
+      {list.length === 0 && <p className="mt-1.5 px-2 text-[13.5px] text-muted">这个主题暂时还没有和别的主题连上。</p>}
+      <ul className="mt-1.5">
+        {(all ? list : list.slice(0, 6)).map((r) => (
+          <li key={r.id}>
+            <button type="button" onClick={() => onOpen(r.id)} className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-black/[0.04]">
+              <i className="size-2 shrink-0 rounded-full" style={{ background: r.color }} />
+              <span className="min-w-0 flex-1 truncate text-[14px] text-ink">{r.name}</span>
+              <span className="h-1.5 w-16 shrink-0 overflow-hidden rounded-full bg-line">
+                <i className="block h-full rounded-full bg-accent" style={{ width: `${Math.max(8, (r.weight / strongest) * 100)}%` }} />
+              </span>
+              <span className="w-7 shrink-0 text-right text-[12.5px] tabular-nums text-muted">{r.weight}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {list.length > 6 && (
+        <button type="button" onClick={() => setAll(!all)} className="mt-1 px-2 text-[12.5px] text-accent-ink hover:underline">
+          {all ? "收起" : `显示全部 ${list.length} 个`}
+        </button>
+      )}
+      {list.length > 0 && <p className="mt-2 px-2 text-[12px] leading-relaxed text-faint">数字是两个主题之间的关联数：互相关联的收藏，加上同时属于两边的收藏。点一个主题可以跳过去。</p>}
+    </section>
+  );
+}
+
+/** Without WebGL there is no scene: the topics as plain lists, so the page still leads somewhere. */
+function PlainList({ model, onOpen }: { model: ReturnType<typeof buildModel>; onOpen: (id: string) => void }) {
+  return (
+    <div className="scroll-quiet absolute inset-0 overflow-y-auto px-4 pb-10 pt-36 sm:px-6">
+      <p className="text-[13.5px] text-muted">这台设备的浏览器不支持 3D 显示，下面按大类列出主题。</p>
+      {model.categories.map((c) => (
+        <section key={c.code} className="mt-5">
+          <h2 className="text-[14px] font-medium" style={{ color: model.colors.get(c.code) }}>{c.name}</h2>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {model.nodes.filter((n) => n.category === c.code).sort((a, b) => b.items - a.items).map((n) => (
+              <button key={n.id} type="button" onClick={() => onOpen(n.id)}
+                className={cn("rounded-full border px-3 py-1 text-[13px]", CONTROL)}>{n.name} · {n.items}</button>
+            ))}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
 function Chip({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
     <button type="button" onClick={onClick} aria-pressed={active}
-      className={cn("inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-panel/90 px-3 text-[13px] text-muted backdrop-blur hover:text-ink",
-        active && "border-ink bg-ink text-white hover:text-white")}>
+      className={cn("inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[13px]",
+        active ? "border-ink bg-ink text-white" : "border-line bg-panel/85 text-muted backdrop-blur hover:text-ink")}>
       {children}
     </button>
   );
