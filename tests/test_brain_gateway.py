@@ -5,12 +5,13 @@ import stat
 import sys
 import uuid
 
+import httpx
 import pytest
 from pydantic import BaseModel
 
 from app import db
 from app.data_access import brain, user_scope
-from app.gateway import claude_cli, config as gcfg, providers
+from app.gateway import claude_cli, config as gcfg, embeddings, providers
 
 FAKE = r'''#!{python}
 import json, os, sys
@@ -107,6 +108,71 @@ def test_brain_embed_falls_back_to_memory_embed_config(monkeypatch):
     monkeypatch.delenv("RECALL_EMBED_OLLAMA", raising=False)
     gcfg.reset_config_cache()
     assert gcfg.get_config().embedding_model("brain_embed").id == "siliconflow-bge-m3"
+
+
+@pytest.fixture
+def embedding_transport(monkeypatch):
+    for name in ("RECALL_EMBED_OLLAMA", "LLM_CONFIG_FILE", "LLM_CONFIG_JSON"):
+        monkeypatch.delenv(name, raising=False)
+    gcfg.reset_config_cache()
+    requests, response = [], {"data": [{"embedding": [0.5] * 1024}]}
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=response)
+
+    providers.set_transport_factory(lambda: httpx.MockTransport(handle))
+    yield requests, response
+    providers.set_transport_factory(None)
+    gcfg.reset_config_cache()
+
+
+def test_brain_embedding_request_and_configured_endpoint(embedding_transport, monkeypatch):
+    requests, _ = embedding_transport
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "test-placeholder")  # dummy value
+    result = embeddings.embed_for_task("一段收藏", "brain_embed")
+    assert result.model == "BAAI/bge-m3" and len(result.vector) == 1024
+    assert str(requests[0].url) == "https://api.siliconflow.cn/v1/embeddings"
+    assert requests[0].headers["Authorization"] == "Bearer test-placeholder"
+    assert json.loads(requests[0].content) == {"input": "一段收藏", "model": "BAAI/bge-m3", "encoding_format": "float"}
+    monkeypatch.setenv("LLM_CONFIG_JSON", json.dumps({
+        "providers": {"sf": {"base_url": "https://embedding.example.test/v1", "api_key_env": "EMBED_TEST_API_KEY"}},
+        "models": {"bge": {"provider": "sf", "model": "BAAI/bge-m3", "timeout": 7}},
+        "embedding_tasks": {"brain_embed": "bge"},
+    }))
+    monkeypatch.setenv("EMBED_TEST_API_KEY", "custom-test-placeholder")
+    gcfg.reset_config_cache()
+    embeddings.embed_for_task("第二段", "brain_embed")
+    assert str(requests[1].url) == "https://embedding.example.test/v1/embeddings"
+    assert requests[1].headers["Authorization"] == "Bearer custom-test-placeholder"
+    assert requests[1].extensions["timeout"]["read"] == 7
+
+
+def test_brain_embedding_needs_a_key(embedding_transport, monkeypatch):
+    requests, _ = embedding_transport
+    monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+    with pytest.raises(providers.ProviderError, match="not configured"):
+        embeddings.embed_for_task("x", "brain_embed")
+    assert requests == []
+
+
+@pytest.mark.parametrize("response", [{}, {"data": []}, {"data": [{"embedding": [1.0]}]}, {"data": [{"embedding": [0.0] * 1024}]}])
+def test_brain_embedding_rejects_invalid_responses(embedding_transport, monkeypatch, response):
+    _, payload = embedding_transport
+    payload.clear()
+    payload.update(response)
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "test-placeholder")
+    with pytest.raises(providers.ProviderError, match="invalid embedding response"):
+        embeddings.embed_for_task("x", "brain_embed")
+
+
+def test_embedding_config_rejects_unknown_model(monkeypatch):
+    monkeypatch.delenv("LLM_CONFIG_FILE", raising=False)
+    monkeypatch.setenv("LLM_CONFIG_JSON", json.dumps({"embedding_tasks": {"brain_embed": "missing"}}))
+    gcfg.reset_config_cache()
+    with pytest.raises(gcfg.ConfigError, match="undeclared model"):
+        gcfg.get_config()
+    gcfg.reset_config_cache()
 
 
 class Summary(BaseModel):

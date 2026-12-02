@@ -1,8 +1,10 @@
-"""SQLite (default) or Postgres persistence for user profiles (JSON blob)."""
+"""The database: one SQLite file in DATA_DIR (profiles.db) holding the second brain's tables.
+
+Sessions come from app.data_access (owner-scoped); this module owns the engine, the
+schema bootstrap and the serialized write transaction.
+"""
 
 from __future__ import annotations
-
-from app.agent.tool_registry import tool
 
 import json
 import logging
@@ -14,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import DateTime, Float, String, Text, create_engine, inspect, select, text
+from sqlalchemy import DateTime, String, Text, create_engine, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 
@@ -49,26 +51,10 @@ class UserProfile(Base):
     )
 
 
-class TurnResult(Base):
-    """Register recoverable turn responses with the core persistence schema."""
-
-    __tablename__ = "turn_results"
-
-    user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    started_at: Mapped[float] = mapped_column(Float)
-    status: Mapped[str] = mapped_column(String(16), default="running")
-    response_json: Mapped[str] = mapped_column(Text, default="")
-
-
 _schema_lock = threading.RLock()
 
 
 def init_db() -> None:
-    from app.agent.schedules import models as schedule_models  # noqa: F401
-    from app.admin.models import AdminChangeLog, AdminUserFlag  # noqa: F401
-    from app.data_access.memory_facts import MemoryFact  # noqa: F401
-    from app.data_access.memory_migration import MigrationReceipt  # noqa: F401
     from app.data_access import brain  # noqa: F401
 
     if ENGINE.dialect.name == "postgresql":
@@ -168,7 +154,6 @@ def memory_session():
             yield session
 
 
-@tool('profile_read', risk_level='read', description='get profile')
 def get_profile(user_id: str) -> dict[str, Any]:
     return read_profile_data(user_id)
 
@@ -186,7 +171,6 @@ def read_profile_data(user_id: str) -> dict[str, Any]:
             return {}
 
 
-@tool('profile_save', risk_level='self_write', description='save profile')
 def save_profile(user_id: str, profile: dict[str, Any]) -> dict[str, Any]:
     profile = dict(profile or {})
     with memory_transaction() as session:
@@ -214,7 +198,6 @@ def save_profile(user_id: str, profile: dict[str, Any]) -> dict[str, Any]:
     return profile
 
 
-@tool('profile_update', risk_level='self_write', description='merge and save')
 def merge_and_save(user_id: str, patch: dict[str, Any]) -> dict[str, Any]:
     """Merge a patch: lists are appended without duplicates, scalars replaced.
 

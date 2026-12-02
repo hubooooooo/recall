@@ -1,10 +1,8 @@
 # Crawl sources (PR1)
 
 `from app.crawl import crawl_router; crawl_router.route("web", url=...)`
-is the common entry point for chat and scheduled read-only tasks. The six read-only
-tools are registered in `app.agent.tool_registry`. Chat uses model-planned calls
-through the existing task loop; no crawl keywords are used for routing. Plans
-are fixed before retrieval, and escaped source data cannot authorize more tools.
+is the common entry point. Recall uses the `web` route (articles, via jina) and
+`app.crawl.http.public_url` (cover checks); the other adapters are kept but unused.
 
 ## Operator configuration
 

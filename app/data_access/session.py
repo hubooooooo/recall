@@ -32,11 +32,7 @@ def _enable_sqlite_foreign_keys(connection, connection_record):
 
 # Private business stores. Audit/public tables retain their own policy.
 _PRIVATE_TABLES = {
-    "user_profiles", "episodic_events", "confirm_decisions",
-    "confirm_tokens", "channel_conversations",
-    "channel_bindings", "channel_link_tokens", "user_secrets",
-    "user_schedules", "user_schedule_runs", "user_schedule_proposals", "user_activity",
-    "proactive_items", "proactive_runs", "memory_facts", "memory_migration_receipts", "turn_results",
+    "user_profiles",
     # Second brain (app.data_access.brain); SQLite-only, see brain_search.py.
     "brain_items", "brain_contents", "brain_insights", "brain_chunks", "brain_item_vectors",
     "brain_categories", "brain_topics", "brain_item_topics", "brain_links", "brain_jobs",
@@ -49,11 +45,7 @@ _PRIVATE_TABLES = {
 
 def related_owner(model):
     """Ownership for rows whose owner lives on their parent record."""
-    name = getattr(getattr(model, "__table__", None), "name", None)
-    if name == "channel_conversations":
-        from app.channels.binding import ChannelBinding
-        return ChannelBinding, ("channel", "external_user_id"), "user_id"
-    return None
+    return None  # every Recall table carries its own user_id
 
 
 def related_predicate(model, uid):

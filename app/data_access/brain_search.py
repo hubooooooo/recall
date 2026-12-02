@@ -2,25 +2,59 @@
 
 The FTS table is a raw SQLite virtual table, so the ScopedSession cannot add
 owner predicates to it: every statement here binds user_id = current_user()
-explicitly. Vector search reuses sqlite-vec when loadable (exact cosine) and
-falls back to Python cosine, like app.data_access.memory_facts.
+explicitly. Vector search uses sqlite-vec when loadable (exact cosine) and
+falls back to Python cosine.
 SQLite only; the Postgres RLS deployment does not cover the second brain.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
+import sqlite3
 import struct
+import threading
 
 from sqlalchemy import func, select, text
 
 from app.data_access import IdentityRequired, current_user
 from app.data_access.brain import BrainChunk, BrainConcept, BrainItem, BrainItemVector, BrainTopic
-from app.data_access.memory_facts import _has_sqlite_vec
 from app.data_access.session import memory_session
+
+log = logging.getLogger(__name__)
+_fallback_lock = threading.Lock()
+_fallback_logged = False
 
 FTS_DDL = ("CREATE VIRTUAL TABLE IF NOT EXISTS brain_fts USING fts5("
            "title, body, user_id UNINDEXED, item_id UNINDEXED, tokenize='trigram')")
+
+
+def _load_sqlite_vec(connection) -> None:
+    import sqlite_vec
+
+    try:
+        connection.enable_load_extension(True)
+        sqlite_vec.load(connection)
+    finally:
+        connection.enable_load_extension(False)
+
+
+def _has_sqlite_vec(session) -> bool:
+    """Load sqlite-vec once per connection; remember when it cannot load."""
+    global _fallback_logged
+    connection = session.connection()
+    if "memory_sqlite_vec" not in connection.info:
+        try:
+            _load_sqlite_vec(connection.connection.driver_connection)
+        except (ImportError, AttributeError, OSError, sqlite3.Error):
+            connection.info["memory_sqlite_vec"] = False
+            with _fallback_lock:
+                if not _fallback_logged:
+                    log.warning("sqlite-vec unavailable; brain search uses user-scoped Python cosine")
+                    _fallback_logged = True
+        else:
+            connection.info["memory_sqlite_vec"] = True
+    return connection.info["memory_sqlite_vec"]
 
 
 def _owner() -> str:

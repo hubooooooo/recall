@@ -16,9 +16,6 @@ build/
 
 *.log
 
-# Golden reports
-golden-report.*
-
 # new front end (web/): dependencies stay local; the build lands in static/app
 web/node_modules/
 web/*.tsbuildinfo

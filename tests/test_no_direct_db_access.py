@@ -23,10 +23,6 @@ ALLOWLIST = {
     ("app/db.py", "ENGINE"): "Bootstrap the shared SQLite engine used by the DAL.",
     ("app/db.py", "init_db"): "Create schema on the existing transaction connection to avoid self-deadlock.",
     ("app/db.py", "memory_transaction"): "Acquire SQLite's BEGIN IMMEDIATE transaction lock; no raw row access.",
-    ("app/audit_db.py", "AUDIT_ENGINE"): "Bootstrap the independent audit database so audit writes survive business rollback.",
-    ("app/audit_db.py", "ensure_audit_table"): "Migrate legacy audit tables once into the independent audit database.",
-    ("app/agent/harness/traces.py", "_ensure"): "Upgrade only the audit trace schema on its configured bind.",
-    ("app/agent/cost_ledger.py", "_ensure"): "Create the plan schema on the active transaction connection without self-deadlock.",
 }
 
 
