@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 from app.gateway.config import ModelSpec
@@ -43,7 +46,7 @@ _STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_UR
 def binary() -> str:
     configured = (os.getenv("RECALL_CLAUDE_BIN") or "").strip()
     if configured:
-        return configured if os.access(configured, os.X_OK) else ""
+        return configured if os.path.isfile(configured) and os.access(configured, os.X_OK) else ""
     return shutil.which("claude") or ""
 
 
@@ -51,8 +54,45 @@ def available() -> bool:
     return bool(binary())
 
 
+def command_prefix(exe: Optional[str] = None) -> list[str]:
+    """Resolve Windows .cmd/.bat shims to their underlying binary so cmd.exe does not
+    truncate multi-line --system-prompt arguments at the first newline."""
+    target = exe or binary()
+    if not target:
+        return []
+    if sys.platform != "win32" or Path(target).suffix.lower() not in (".cmd", ".bat"):
+        return [target]
+    return _unwrap_windows_shim(Path(target))
+
+
+def _unwrap_windows_shim(shim: Path) -> list[str]:
+    try:
+        text = shim.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [str(shim)]
+    base = shim.parent
+    # npm binary shim, e.g. "%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*
+    m = re.search(r'"%(?:~?dp0)%\\([^"\r\n]+\.exe)"\s+%\*', text, re.I)
+    if m:
+        resolved = (base / m.group(1).replace("\\", "/")).resolve()
+        if resolved.is_file():
+            return [str(resolved)]
+    # npm JS shim, e.g. "%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*
+    m = re.search(r'"%(?:~?dp0)%\\([^"\r\n]+\.(?:js|mjs|cjs))"\s+%\*', text, re.I)
+    if m:
+        resolved = (base / m.group(1).replace("\\", "/")).resolve()
+        node = str(base / "node.exe") if (base / "node.exe").is_file() else (shutil.which("node") or "")
+        if resolved.is_file() and node:
+            return [node, str(resolved)]
+    # Explicit two-path wrapper, e.g. "C:\...\python.exe" "C:\...\script.py" %*
+    m = re.search(r'^\s*"([^"\r\n]+)"\s+"([^"\r\n]+)"\s+%\*\s*$', text, re.M)
+    if m and Path(m.group(1)).is_file() and Path(m.group(2)).is_file():
+        return [m.group(1), m.group(2)]
+    return [str(shim)]
+
+
 def build_command(spec: ModelSpec, system: str, json_schema: Optional[dict[str, Any]] = None) -> list[str]:
-    cmd = [binary(), "-p", "--model", spec.model, *SAFE_FLAGS, "--system-prompt", system]
+    cmd = [*command_prefix(), "-p", "--model", spec.model, *SAFE_FLAGS, "--system-prompt", system]
     if json_schema is not None:
         cmd[cmd.index("--max-turns") + 1] = SCHEMA_MAX_TURNS
         cmd += ["--json-schema", json.dumps(json_schema, ensure_ascii=False)]
@@ -65,6 +105,16 @@ def _env() -> dict[str, str]:
     return env
 
 
+def _kill_process(proc: subprocess.Popen) -> None:
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _run(cmd: list[str], user: str, cwd: str, timeout: float) -> subprocess.CompletedProcess:
     """subprocess.run(), except that a cancelled call (app.gateway.cancel) kills the CLI at once
     instead of letting it finish an answer nobody waits for (and hold a model slot meanwhile)."""
@@ -72,7 +122,7 @@ def _run(cmd: list[str], user: str, cwd: str, timeout: float) -> subprocess.Comp
     from app.gateway.providers import ProviderError
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            cwd=cwd, env=_env(), text=True)
+                            cwd=cwd, env=_env(), text=True, encoding="utf-8", errors="replace")
     deadline = time.monotonic() + timeout
     first = True
     while True:
@@ -82,13 +132,13 @@ def _run(cmd: list[str], user: str, cwd: str, timeout: float) -> subprocess.Comp
         except subprocess.TimeoutExpired:
             first = False
             if cancel.requested() or time.monotonic() >= deadline:
-                proc.kill()
+                _kill_process(proc)
                 proc.communicate()
                 if cancel.requested():
                     raise ProviderError("cancelled", "the caller stopped waiting") from None
                 raise subprocess.TimeoutExpired(cmd, timeout) from None
         except BaseException:
-            proc.kill()
+            _kill_process(proc)
             proc.communicate()
             raise
 

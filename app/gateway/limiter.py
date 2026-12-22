@@ -10,7 +10,6 @@ grows it by ~1/window up to ``max_concurrency``. Excess callers queue locally
 
 from __future__ import annotations
 
-import fcntl
 import os
 import re
 import threading
@@ -18,6 +17,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
+
+from app import filelock
 
 
 def _int_env(name: str, default: int) -> int:
@@ -44,11 +45,9 @@ def _shared_slot(group: str, n: int, deadline: float) -> Optional[int]:
     while True:
         for i in range(max(1, n)):
             fd = os.open(folder / f"llm-{safe}-{i}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if filelock.try_lock(fd):
                 return fd
-            except BlockingIOError:
-                os.close(fd)
+            os.close(fd)
         if time.monotonic() >= deadline:
             return None
         time.sleep(0.2)
@@ -56,7 +55,7 @@ def _shared_slot(group: str, n: int, deadline: float) -> Optional[int]:
 
 def _release_shared(fd: int) -> None:
     try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        filelock.unlock(fd)
     finally:
         os.close(fd)
 

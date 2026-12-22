@@ -36,8 +36,25 @@ def crawl(monkeypatch, tmp_path):
     for key in (*http.SECRET_ENV, "RSSHUB_BASE_URL", "SEARXNG_URL", "X_MONTHLY_SPEND_CAP_USD",
                 "CRAWL_POLICY_OVERRIDES"):
         monkeypatch.delenv(key, raising=False)
+    real_connect = socket.socket.connect
+    real_socketpair = socket.socketpair
+    local = threading.local()
+
+    def guarded_connect(self, address):
+        if getattr(local, "in_socketpair", False):
+            return real_connect(self, address)
+        raise AssertionError("Real network forbidden")
+
+    def allowed_socketpair(*args, **kwargs):
+        local.in_socketpair = True
+        try:
+            return real_socketpair(*args, **kwargs)
+        finally:
+            local.in_socketpair = False
+
     monkeypatch.setattr(socket, "create_connection", Mock(side_effect=AssertionError("Real network forbidden")))
-    monkeypatch.setattr(socket.socket, "connect", Mock(side_effect=AssertionError("Real network forbidden")))
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket, "socketpair", allowed_socketpair)
     monkeypatch.setattr(socket, "getaddrinfo", Mock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]))
     clock = Clock()
     handlers = {}

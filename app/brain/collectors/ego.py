@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -64,8 +65,12 @@ def binary() -> str | None:
     found = shutil.which("ego-browser")
     if found:
         return found
-    fallback = Path.home() / ".local" / "bin" / "ego-browser"
-    return str(fallback) if fallback.exists() else None
+    names = ("ego-browser.exe", "ego-browser.cmd", "ego-browser") if sys.platform == "win32" else ("ego-browser",)
+    for name in names:
+        fallback = Path.home() / ".local" / "bin" / name
+        if fallback.exists():
+            return str(fallback)
+    return None
 
 
 def enabled_for(platform: str) -> bool:
@@ -106,7 +111,7 @@ def _run_locked(exe: str, script: str, timeout: float, config) -> Any:
     try:
         try:
             done = subprocess.run([exe, "nodejs"], input=prelude + script, capture_output=True, text=True,
-                                  timeout=timeout)
+                                  encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise EgoError("ego lite 没有及时响应", unavailable=True) from None
         text = Path(out).read_text(encoding="utf-8")

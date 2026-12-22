@@ -9,9 +9,12 @@ jobs finish.
 from __future__ import annotations
 
 import logging
+import os
 import signal
+import sys
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from app import db
@@ -144,6 +147,29 @@ class Worker:
         raise TimeoutError("brain jobs did not finish in time")
 
 
+@contextmanager
+def _prevent_idle_sleep():
+    """Windows equivalent of `caffeinate -i`: keep the system awake while the worker runs."""
+    if sys.platform != "win32" or os.getenv("RECALL_PREVENT_SLEEP", "1") == "0":
+        yield
+        return
+    import ctypes
+
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    try:
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+    except Exception:  # noqa: BLE001
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
@@ -158,9 +184,13 @@ def main() -> int:
         return 2
     db.init_db()
     worker = Worker(owner)
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    signals = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, "SIGBREAK"):
+        signals.append(signal.SIGBREAK)
+    for sig in signals:
         signal.signal(sig, lambda *_: worker.stop.set())
-    worker.run_forever()
+    with _prevent_idle_sleep():
+        worker.run_forever()
     return 0
 
 

@@ -40,7 +40,8 @@ def check_env() -> None:
 def check_tools() -> None:
     from app.brain import config
 
-    for tool, hint in (("ffmpeg", "scripts/recall_setup.sh 会安装"), ("whisper-cli", "scripts/recall_setup.sh 会编译")):
+    setup = "scripts/recall_setup.ps1" if sys.platform == "win32" else "scripts/recall_setup.sh"
+    for tool, hint in (("ffmpeg", f"{setup} 会安装"), ("whisper-cli", f"{setup} 会安装")):
         path = config.bin_path(tool)
         found = Path(path).exists() or shutil.which(path)
         report("✓" if found else "✗", tool, path if found else hint)
@@ -69,7 +70,8 @@ def check_claude() -> None:
         report("✗", "Claude Code CLI", "找不到 claude 命令")
         return
     try:
-        out = subprocess.run([claude_cli.binary(), "auth", "status"], capture_output=True, text=True, timeout=20)
+        out = subprocess.run([*claude_cli.command_prefix(), "auth", "status"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=20)
         data = json.loads(out.stdout or "{}")
     except Exception as exc:  # noqa: BLE001
         report("!", "Claude Code 登录", f"无法读取登录状态（{type(exc).__name__}）")
@@ -94,10 +96,12 @@ def check_claude() -> None:
 
 
 def check_chat() -> None:
+    setup = ("powershell -ExecutionPolicy Bypass -File scripts/recall_setup.ps1"
+             if sys.platform == "win32" else "bash scripts/recall_setup.sh")
     try:
         import ag_ui.core  # noqa: F401 - /api/brain/agui needs it (requirements.txt)
     except ImportError:
-        report("✗", "对话接口", "缺少 ag-ui-protocol，提问会失败：bash scripts/recall_setup.sh")
+        report("✗", "对话接口", f"缺少 ag-ui-protocol，提问会失败：{setup}")
         return
     report("✓", "对话接口", "ag-ui-protocol 已安装")
 
@@ -122,13 +126,27 @@ def check_browser() -> None:
         report("✓" if ok else "!", f"{name} 登录", "" if ok else f"未登录：python scripts/recall_login.py {platform}")
 
 
+def _tailscale_cli() -> str | None:
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    if sys.platform == "darwin":
+        mac = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        return str(mac) if mac.exists() else None
+    if sys.platform == "win32":
+        win = Path(os.getenv("ProgramFiles") or r"C:\Program Files") / "Tailscale" / "tailscale.exe"
+        return str(win) if win.exists() else None
+    return None
+
+
 def check_tailscale() -> None:
-    cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-    if not Path(cli).exists():
+    cli = _tailscale_cli()
+    if not cli:
         report("!", "Tailscale", "未安装：iPhone 无法从外面访问")
         return
     try:
-        serve = subprocess.run([cli, "serve", "status"], capture_output=True, text=True, timeout=15).stdout
+        serve = subprocess.run([cli, "serve", "status"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=15).stdout
     except Exception:  # noqa: BLE001
         serve = ""
     port = os.getenv("PORT", "8787")

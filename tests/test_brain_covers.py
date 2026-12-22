@@ -1,5 +1,6 @@
 """The local cover copies (docs/第二大脑-前端改版需求.md §四)."""
 import os
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -58,7 +59,9 @@ def test_cover_is_downloaded_once_and_kept_privately(owner, monkeypatch):
     seen = mock_client(monkeypatch, lambda r: httpx.Response(200, headers={"content-type": "image/jpeg"}, content=b"jpeg"))
     entry = {"id": 7, "cover_url": "http://i0.hdslb.com/bfs/a.jpg"}
     path = covers.fetch(entry)
-    assert path.read_bytes() == b"jpeg" and path.suffix == ".jpg" and oct(os.stat(path).st_mode)[-3:] == "600"
+    assert path.read_bytes() == b"jpeg" and path.suffix == ".jpg"
+    if sys.platform != "win32":
+        assert oct(os.stat(path).st_mode)[-3:] == "600"
     assert covers.fetch(entry) == path and seen == ["https://i0.hdslb.com/bfs/a.jpg"]  # https, and only once
     assert covers.remove(7) == 1 and not path.exists()
 

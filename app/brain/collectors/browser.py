@@ -8,7 +8,6 @@ mode 0600 and deleted right after use. Cookies are never logged.
 """
 from __future__ import annotations
 
-import fcntl
 import os
 import tempfile
 import time
@@ -16,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
 
+from app import filelock
 from app.brain import config
 
 DOMAINS = {
@@ -51,17 +51,15 @@ def _profile_lock(wait_s: float, *, name: str = "browser-profile.lock") -> Itera
     deadline = time.monotonic() + wait_s
     try:
         while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if filelock.try_lock(fd):
                 break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise BrowserBusy("采集浏览器正被另一个任务使用，稍后再试") from None
-                time.sleep(0.5)
+            if time.monotonic() >= deadline:
+                raise BrowserBusy("采集浏览器正被另一个任务使用，稍后再试") from None
+            time.sleep(0.5)
         try:
             yield
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            filelock.unlock(fd)
     finally:
         os.close(fd)
 
@@ -136,7 +134,8 @@ def cookies_file(platform: str) -> Iterator[Optional[str]]:
         return
     fd, path = tempfile.mkstemp(prefix=f"recall-{platform}-", suffix=".txt", dir=config.tmp_dir())
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(_netscape(cookies))
         yield path

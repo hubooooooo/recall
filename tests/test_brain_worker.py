@@ -178,15 +178,21 @@ def test_worker_never_runs_another_owners_jobs(owner):
 
 def test_every_job_kind_has_a_handler_in_a_fresh_process():
     """The worker imports knowledge first (start-up backfill); every kind must still resolve."""
+    import os
     import subprocess
     import sys
     from pathlib import Path
 
     code = ("from app.brain import knowledge, jobs; missing = set(jobs.ALL_KINDS) - set(jobs.handlers()); "
             "print(sorted(missing))")
+    env = {"PYTHON_DOTENV_DISABLED": "1", "PYTHONUTF8": "1", "PATH": "/usr/bin:/bin"}
+    if sys.platform == "win32":
+        for key in ("SYSTEMROOT", "WINDIR", "PATHEXT", "TEMP", "TMP"):
+            if key in os.environ:
+                env[key] = os.environ[key]
     out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],
-                         capture_output=True, text=True, env={"PYTHON_DOTENV_DISABLED": "1", "PATH": "/usr/bin:/bin"})
-    assert out.stdout.strip() == "[]", out.stderr[-800:]
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    assert out.stdout.strip() == "[]", (out.stderr or "")[-800:]
 
 
 def test_an_item_deleted_while_its_job_runs_leaves_nothing_behind(owner, monkeypatch):

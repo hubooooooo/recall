@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 
@@ -36,8 +37,12 @@ def tmp_dir() -> Path:
 
 def bin_path(name: str) -> str:
     """Local tools live in ~/RecallData/bin (no Homebrew, see the design §1.1)."""
-    candidate = data_root() / "bin" / name
-    return str(candidate) if candidate.exists() else name
+    bin_dir = data_root() / "bin"
+    candidates = (bin_dir / f"{name}.exe", bin_dir / name) if sys.platform == "win32" else (bin_dir / name,)
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return name
 
 
 def whisper_model() -> Path:

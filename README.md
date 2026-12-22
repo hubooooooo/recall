@@ -156,7 +156,7 @@ python scripts/recall_launchd.py install     # 注册为后台服务
 tailscale serve --bg 8787                    # 发布到你的 tailnet
 ```
 
-配置项、日常运维、备份恢复见 [安装与运维](docs/recall-安装.md)；iPhone 上的「存到 Recall」见 [快捷指令](docs/iphone-快捷指令.md)。
+配置项、日常运维、备份恢复见 [安装与运维（macOS）](docs/recall-安装.md) 或 [安装与运维（Windows）](docs/recall-安装-Windows.md)；iPhone 上的「存到 Recall」见 [快捷指令](docs/iphone-快捷指令.md)。
 
 ## 开发
 
@@ -187,7 +187,8 @@ python -m pytest -q
 | [技术设计](docs/第二大脑-技术设计.md) | 选型、运行环境、总体架构 |
 | [验证报告](docs/第二大脑-验证报告.md) | 开工前的技术验证（模型调用、本地转写等） |
 | [前端改版需求](docs/第二大脑-前端改版需求.md) | 网页的界面、视觉约定和技术方案 |
-| [安装与运维](docs/recall-安装.md) | 安装、配置、运维、备份恢复 |
+| [安装与运维](docs/recall-安装.md) | macOS 安装、配置、运维、备份恢复 |
+| [Windows 安装与配置](docs/recall-安装-Windows.md) | Windows 对应的脚本、`.env` 配置与平台差异 |
 | [iPhone 快捷指令](docs/iphone-快捷指令.md) | 分享即收录 |
 
 ## 来源与许可

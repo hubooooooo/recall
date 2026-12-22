@@ -352,6 +352,7 @@ def test_a_busy_model_is_retried_before_the_digest_falls_back(owner, monkeypatch
 def test_backup_copies_checks_and_prunes_only_nightly_copies(tmp_path):
     import os
     import sqlite3
+    import sys
 
     from app.data_access import brain_backup
 
@@ -374,7 +375,8 @@ def test_backup_copies_checks_and_prunes_only_nightly_copies(tmp_path):
     with sqlite3.connect(copy) as raw:
         assert raw.execute("SELECT x FROM t").fetchall() == [("还在 WAL 里的数据",)]
     assert manual.exists() and not old.exists() and not list(dest.glob("*.part"))
-    assert oct(copy.stat().st_mode & 0o777) == "0o600"
+    if sys.platform != "win32":
+        assert oct(copy.stat().st_mode & 0o777) == "0o600"
 
 
 def test_backup_job_pushes_only_when_the_last_attempt_fails(owner, monkeypatch):
