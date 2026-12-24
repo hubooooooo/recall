@@ -33,8 +33,10 @@ def check_env() -> None:
     # The Shortcut sends no device token: without this every share from the iPhone gets a 401.
     report("✓" if os.getenv("RECALL_TAILSCALE_LOGIN") else "!", "RECALL_TAILSCALE_LOGIN",
            "" if os.getenv("RECALL_TAILSCALE_LOGIN") else "未设置（iPhone 快捷指令靠它识别你，没有它分享会被拒绝）")
-    for key in ("RECALL_LLM_CLAUDE_CLI", "RECALL_EMBED_OLLAMA"):
-        report("✓" if os.getenv(key) == "1" else "✗", key, "" if os.getenv(key) == "1" else "应设为 1")
+
+
+def _flag_on(name: str) -> bool:
+    return (os.getenv(name) or "").strip().lower() in ("1", "true", "yes")
 
 
 def check_tools() -> None:
@@ -49,6 +51,9 @@ def check_tools() -> None:
 
 
 def check_ollama() -> None:
+    if not _flag_on("RECALL_EMBED_OLLAMA"):
+        report("!", "Ollama", "未启用（可选：本机向量通道 RECALL_EMBED_OLLAMA=1）")
+        return
     import httpx
 
     base = (os.getenv("RECALL_OLLAMA_URL") or "http://127.0.0.1:11434/v1").removesuffix("/v1")
@@ -62,7 +67,31 @@ def check_ollama() -> None:
         report("✗", "Ollama", f"连不上 {base}（{type(exc).__name__}）：启动 ollama serve")
 
 
+def check_embeddings() -> None:
+    """The embedding model every import batch needs: configured, and answering a tiny call."""
+    from app.gateway import embeddings, providers
+    from app.gateway.config import ConfigError, get_config
+
+    try:
+        spec = get_config().embedding_model("brain_embed")
+    except ConfigError as exc:
+        report("✗", "向量模型", f"配置有误：{exc}")
+        return
+    if not spec.has_key():
+        report("✗", "向量模型", "没有可用的 key：在模型配置文件里指定 brain_embed（docs/llm-gateway.md），"
+                             "或设置 SILICONFLOW_API_KEY，或启用 RECALL_EMBED_OLLAMA=1")
+        return
+    try:
+        embeddings.embed_for_task("自检", "brain_embed", timeout=15)
+        report("✓", "向量模型", f"{spec.model}（{spec.base_url}）")
+    except providers.ProviderError as exc:
+        report("✗", "向量模型", f"{spec.model} 调用失败（{exc.kind}）：{exc}；检查中转站地址和 key，或改用其他通道")
+
+
 def check_claude() -> None:
+    if not _flag_on("RECALL_LLM_CLAUDE_CLI"):
+        report("!", "Claude Code CLI", "未启用（可选：本机订阅通道 RECALL_LLM_CLAUDE_CLI=1）")
+        return
     from app.gateway import claude_cli
 
     if not claude_cli.available():
@@ -160,8 +189,8 @@ def main() -> int:
     except ImportError:
         pass
     print("Recall 自检\n")
-    for check in (check_env, check_tools, check_ollama, check_claude, check_chat, check_browser, check_tailscale,
-                  check_database):
+    for check in (check_env, check_tools, check_ollama, check_embeddings, check_claude, check_chat, check_browser,
+                  check_tailscale, check_database):
         try:
             check()
         except Exception as exc:  # noqa: BLE001 - one broken check must not hide the others

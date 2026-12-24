@@ -176,3 +176,24 @@ def test_topic_links_count_item_links_and_shared_items(owner):
     got = {pair(l["a"], l["b"]): l["weight"] for l in kn.topic_links()}
     assert got == {pair(rag, habit): 2, pair(work, habit): 1, pair(rag, work): 1}
     assert kn.topic_links(limit=1)[0]["weight"] == 2  # strongest first
+
+
+def test_embed_errors_map_to_permanent_and_deferred(monkeypatch):
+    """API embedding mode without Ollama: no key is a permanent config problem, an unreachable
+    embedding service is a wait — the copy must not assume Ollama either way."""
+    from app.brain import jobs
+    from app.gateway import providers
+
+    def raise_kind(kind):
+        def _f(text, task, **kw):
+            raise providers.ProviderError(kind, "x")
+        return _f
+
+    monkeypatch.setattr(knowledge.embeddings, "embed_for_task", raise_kind("no_key"))
+    with pytest.raises(jobs.Permanent) as exc:
+        knowledge.embed("t")
+    assert "向量模型没有配置" in str(exc.value) and "Ollama" not in str(exc.value)
+    monkeypatch.setattr(knowledge.embeddings, "embed_for_task", raise_kind("connect"))
+    with pytest.raises(jobs.Deferred) as exc:
+        knowledge.embed("t")
+    assert "向量服务暂时连不上" in str(exc.value) and "Ollama" not in str(exc.value)

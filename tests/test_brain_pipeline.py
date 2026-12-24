@@ -266,11 +266,12 @@ def test_unconfigured_embedding_is_permanent(env, monkeypatch):
     monkeypatch.setattr(stages.embeddings, "embed_for_task", no_key)
     item_id = share("https://youtu.be/d", "t")
     Worker(uid).drain()
-    assert brain.get_item(item_id)["stage"] == "failed" and "Ollama" in brain.get_item(item_id)["error"]
+    assert brain.get_item(item_id)["stage"] == "failed" and "向量模型没有配置" in brain.get_item(item_id)["error"]
 
 
 def test_unreachable_embedding_waits_instead_of_failing(env, monkeypatch):
-    """Ollama not up yet (e.g. right after a restart): the item waits; attempts are not spent."""
+    """Embedding service not up yet (relay unreachable, Ollama after a restart): the item waits;
+    attempts are not spent."""
     from app.gateway.providers import ProviderError
     uid, _ = env
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "t", "description": "文字内容" * 30,
@@ -282,7 +283,7 @@ def test_unreachable_embedding_waits_instead_of_failing(env, monkeypatch):
     item_id = share("https://youtu.be/e", "t")
     Worker(uid).drain()
     item = brain.get_item(item_id)
-    assert item["stage"] == "queued" and "Ollama" in item["error"]
+    assert item["stage"] == "queued" and "向量服务暂时连不上" in item["error"]
     waiting = [j for j in brain.item_jobs(item_id) if j["status"] == "queued"]
     assert waiting and waiting[0]["attempts"] == 0
 

@@ -395,6 +395,10 @@ BRAIN_TASKS = ("brain_extract", "brain_link", "brain_answer", "brain_topic_page"
 def _recall_defaults(cfg: GatewayConfig) -> None:
     """Second-brain defaults, switched on by RECALL_* flags; LLM_CONFIG_* still overrides them.
 
+    The recommended setup is a relay config file (docs/llm_models.relay.example.json): it decides
+    the brain chains and ``brain_embed`` on its own. These flags enable the optional local
+    channels on top of it:
+
     RECALL_LLM_CLAUDE_CLI=1  brain tasks use the local Claude Code CLI (Sonnet), then the strong tier.
     RECALL_EMBED_OLLAMA=1    brain_embed uses local Ollama bge-m3 (1024 dims, like memory_embed).
     """

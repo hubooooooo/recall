@@ -159,7 +159,7 @@ def test_brain_embedding_needs_a_key(embedding_transport, monkeypatch):
     assert requests == []
 
 
-@pytest.mark.parametrize("response", [{}, {"data": []}, {"data": [{"embedding": [1.0]}]}, {"data": [{"embedding": [0.0] * 1024}]}])
+@pytest.mark.parametrize("response", [{}, {"data": []}, {"data": [{"embedding": [0.0] * 1024}]}])
 def test_brain_embedding_rejects_invalid_responses(embedding_transport, monkeypatch, response):
     _, payload = embedding_transport
     payload.clear()
@@ -167,6 +167,37 @@ def test_brain_embedding_rejects_invalid_responses(embedding_transport, monkeypa
     monkeypatch.setenv("SILICONFLOW_API_KEY", "test-placeholder")
     with pytest.raises(providers.ProviderError, match="invalid embedding response"):
         embeddings.embed_for_task("x", "brain_embed")
+
+
+def test_brain_embedding_dimension_mismatch_names_the_model(embedding_transport, monkeypatch):
+    """"Wrong dims" is a model-choice error: the message must name the model and the 1024 requirement."""
+    _, payload = embedding_transport
+    payload.clear()
+    payload.update({"data": [{"embedding": [1.0]}]})
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "test-placeholder")
+    with pytest.raises(providers.ProviderError, match="dimension mismatch") as exc:
+        embeddings.embed_for_task("x", "brain_embed")
+    assert "BAAI/bge-m3" in str(exc.value) and "1024" in str(exc.value)
+
+
+def test_relay_embedding_works_without_ollama(relay_config, monkeypatch):
+    """API embedding mode: no RECALL_EMBED_OLLAMA, no Ollama — just the relay's brain_embed."""
+    monkeypatch.setenv("RELAY_API_KEY", "relay-test-key")
+    gcfg.reset_config_cache()
+    requests, response = [], {"data": [{"embedding": [0.5] * 1024}]}
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=response)
+
+    providers.set_transport_factory(lambda: httpx.MockTransport(handle))
+    try:
+        result = embeddings.embed_for_task("一段收藏", "brain_embed")
+    finally:
+        providers.set_transport_factory(None)
+    assert result.model == "bge-m3" and len(result.vector) == 1024
+    assert str(requests[0].url) == "https://relay.example.test/v1/embeddings"
+    assert requests[0].headers["Authorization"] == "Bearer relay-test-key"
 
 
 def test_embedding_config_rejects_unknown_model(monkeypatch):
