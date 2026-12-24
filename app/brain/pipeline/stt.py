@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import subprocess
 import uuid
 from pathlib import Path
@@ -160,12 +161,21 @@ def _to_upload_wav(path: Path) -> Path:
 
 
 def _duration(path: Path) -> Optional[float]:
+    """Media duration read from ffmpeg's own stderr ("Duration: HH:MM:SS.xx").
+
+    imageio-ffmpeg ships only the ffmpeg binary, so ffprobe cannot be assumed on a
+    slim install; without a duration the big-file chunking would silently give up.
+    """
     try:
-        out = subprocess.run([config.bin_path("ffprobe"), "-v", "error", "-show_entries", "format=duration",
-                              "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=60)
-        return float(out.stdout.strip())
-    except (subprocess.SubprocessError, OSError, ValueError):
+        proc = subprocess.run([config.bin_path("ffmpeg"), "-hide_banner", "-i", str(path)],
+                              capture_output=True, text=True, timeout=120)
+    except (subprocess.SubprocessError, OSError):
         return None
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
+    if not match:
+        return None
+    hours, minutes, seconds = match.groups()
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
 def _split_if_big(path: Path) -> list[tuple[Path, float]]:

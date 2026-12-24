@@ -332,7 +332,9 @@ def test_cloud_stt_failure_falls_back_to_whisper(env, monkeypatch, tmp_path):
     assert converted and not wav.exists()
 
 
-def test_cloud_stt_down_but_no_whisper_spells_out_both_options(env, monkeypatch, tmp_path):
+def test_cloud_stt_down_but_no_whisper_retries_normally(env, monkeypatch, tmp_path):
+    """Transient cloud failure without whisper: normal backoff retry, not a 30-minute
+    "missing tool" park and not the two-options config lecture (Gemini review 2026-12-24)."""
     from app.gateway import providers
 
     uid, _ = env
@@ -348,13 +350,37 @@ def test_cloud_stt_down_but_no_whisper_spells_out_both_options(env, monkeypatch,
     monkeypatch.setattr(media, "transcribe_wav", no_whisper)
     item_id = share("https://youtu.be/stt-both", "播客")
     try:
-        Worker(uid).drain()
+        with pytest.raises(media.MediaError) as exc:
+            stages.transcribe({"item_id": item_id, "lane": "realtime"})
     finally:
         providers.set_transport_factory(None)
-    item = brain.get_item(item_id)
-    assert item["stage"] == "queued"  # Deferred: installing either side is the fix
-    assert "云端转写也没成功" in item["error"] and "RECALL_STT_BASE_URL" not in item["error"]
-    assert "scripts/recall_setup.sh --with-local-models" in item["error"] and "二选一" in item["error"]
+    assert not exc.value.missing_tool and not exc.value.permanent  # an ordinary retryable error
+    assert "云端转写暂时失败" in str(exc.value) and "稍后自动重试" in str(exc.value)
+    assert "二选一" not in str(exc.value)
+
+
+def test_empty_cloud_result_without_whisper_is_permanent(env, monkeypatch, tmp_path):
+    """The cloud already judged the audio speechless; no local second opinion is possible."""
+    from app.gateway import providers
+
+    uid, _ = env
+    _stt_on(monkeypatch)
+    providers.set_transport_factory(lambda: httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"language": "zh", "segments": [], "text": ""})))
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    _fake_audio(monkeypatch, tmp_path)
+
+    def no_whisper(path):
+        raise media.MediaError("本地转写没有安装", missing_tool=True)
+    monkeypatch.setattr(media, "to_wav", lambda p: p)
+    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
+    item_id = share("https://youtu.be/stt-empty", "播客")
+    try:
+        with pytest.raises(jobs.Permanent):
+            stages.transcribe({"item_id": item_id, "lane": "realtime"})
+    finally:
+        providers.set_transport_factory(None)
 
 
 def test_no_stt_and_no_whisper_names_the_two_ways_out(env, monkeypatch, tmp_path):
@@ -398,6 +424,26 @@ def test_stt_chunks_big_files_and_offsets_their_segments(monkeypatch, tmp_path):
     assert lang == "zh" and len(posted) == 3
     assert [(s["start"], s["text"]) for s in segments] == [(0.5, "第1块"), (600.5, "第2块"), (1200.5, "第3块")]
     assert not any(Path(config.tmp_dir()).glob("stt_*"))  # chunk files cleaned up
+
+
+def test_stt_duration_comes_from_ffmpeg_stderr_without_ffprobe(monkeypatch, tmp_path):
+    """Slim installs ship only ffmpeg (imageio-ffmpeg): duration must not need ffprobe."""
+    from app.brain.pipeline import stt
+
+    media_file = tmp_path / "clip.m4a"
+    media_file.write_bytes(b"x")
+
+    def fake_run(cmd, **kw):
+        assert cmd[0].endswith("ffmpeg") and "-i" in cmd  # ffmpeg itself, no ffprobe
+        return subprocess.CompletedProcess(cmd, 1, "", "  Duration: 00:21:40.50, start: 0.000000, bitrate: 64 kb/s")
+    monkeypatch.setattr(stt.subprocess, "run", fake_run)
+    monkeypatch.setattr(stt.config, "bin_path", lambda name: "/usr/local/bin/" + name)
+    assert stt._duration(media_file) == 1300.5
+
+    def no_duration(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, "", "no duration here")
+    monkeypatch.setattr(stt.subprocess, "run", no_duration)
+    assert stt._duration(media_file) is None
 
 
 def test_stt_accepts_a_text_only_answer_as_one_segment():

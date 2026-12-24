@@ -18,7 +18,9 @@ MIMO = register(AgentConfig(
     prompt_via_stdin=False,
     models={"sonnet": "mimo-pro", "haiku": "mimo-flash"},  # TODO verify model names
     native_json_schema=False,
-    strip_env=(),
+    # TODO verify which keys the MIMO CLI would bill; known vendor keys are stripped anyway
+    strip_env=("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MOONSHOT_API_KEY", "KIMI_API_KEY",
+               "DEEPSEEK_API_KEY", "DASHSCOPE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
     timeout=180.0,
     max_concurrency=2,
     envelope=False,

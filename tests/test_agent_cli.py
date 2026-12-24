@@ -179,6 +179,19 @@ def test_failures_are_classified(fake_bin, agent_env, monkeypatch):
     assert exc.value.kind == "rate_limited" and exc.value.retry_after == 600
 
 
+def test_unverified_template_agents_are_blocked_at_run_time(fake_bin, agent_env):
+    """A needs_help_check template must never drive a real workload: verify --help first."""
+    path, calls = fake_bin
+    agent = agent_env("placeholder", path, needs_help_check=True, verify_hint="先跑 placeholder --help")
+    with pytest.raises(providers.ProviderError) as exc:
+        agent_cli.call_agent_cli(agent, SPEC, system="s", user="u", timeout=30)
+    assert exc.value.kind == "bad_request"
+    assert "needs_help_check" in str(exc.value) and "placeholder --help" in str(exc.value)
+    assert calls() == []  # the process never started
+    for name in ("gemini", "mimo", "kimi"):  # the built-in templates ship blocked too
+        assert get(name).needs_help_check
+
+
 def test_gateway_config_requires_a_registered_agent(monkeypatch):
     from app.gateway.config import ConfigError, get_config
 

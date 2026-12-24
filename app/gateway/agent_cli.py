@@ -124,6 +124,14 @@ def call_agent_cli(agent: AgentConfig, spec: ModelSpec, *, system: str, user: st
                    json_schema: Optional[dict[str, Any]] = None, **_: Any):
     from app.gateway.providers import Completion, ProviderError
 
+    if agent.needs_help_check:
+        # An unverified template must never silently drive a real workload: its flags are
+        # guesses, and its tools are not confirmed disabled. Verify against --help first.
+        raise ProviderError(
+            "bad_request",
+            f"{agent.name} CLI 的参数模板还没按 --help 核对，拒绝运行："
+            f"核对 app/gateway/agents/{agent.name}.py 并把 needs_help_check 改为 False 后再用。{agent.verify_hint}",
+        )
     if not available(agent):
         raise ProviderError("no_key", f"{agent.name} CLI not found")
     prompt = user
