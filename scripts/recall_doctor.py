@@ -138,6 +138,35 @@ def check_claude() -> None:
     report(status, "Claude Code 登录", detail)
 
 
+def check_agents() -> None:
+    """CLI agents chosen by the model config: binary present, and each template's own caveat."""
+    from app.gateway import agent_cli
+    from app.gateway.agents import all_agents
+    from app.gateway.config import PROTOCOL_AGENT_CLI, get_config
+
+    used = {spec.agent for spec in get_config().models.values() if spec.protocol == PROTOCOL_AGENT_CLI}
+    for name in sorted(used):
+        agent = all_agents().get(name)
+        if agent is None:
+            report("✗", f"agent {name}", "配置引用了未注册的 agent：app/gateway/agents/")
+            continue
+        binary = agent_cli.binary(agent)
+        if not binary:
+            report("✗", f"agent {name}", f"找不到命令（{'、'.join(agent.binary_names)}）：{agent.verify_hint}")
+            continue
+        detail = binary
+        if agent.needs_help_check:
+            report("!", f"agent {name}", f"{detail}；参数模板未按 --help 核对：{agent.verify_hint}")
+            continue
+        try:
+            out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=15)
+            first = (out.stdout or out.stderr or "").strip().splitlines()[:1]
+            detail = f"{detail}；{first[0]}" if first else detail
+        except Exception as exc:  # noqa: BLE001
+            detail = f"{detail}；无法读取版本（{type(exc).__name__}）"
+        report("✓", f"agent {name}", detail)
+
+
 def check_chat() -> None:
     try:
         import ag_ui.core  # noqa: F401 - /api/brain/agui needs it (requirements.txt)
@@ -205,8 +234,8 @@ def main() -> int:
     except ImportError:
         pass
     print("Recall 自检\n")
-    for check in (check_env, check_tools, check_transcribe, check_ollama, check_embeddings, check_claude, check_chat,
-                  check_browser, check_tailscale, check_database):
+    for check in (check_env, check_tools, check_transcribe, check_ollama, check_embeddings, check_claude, check_agents,
+                  check_chat, check_browser, check_tailscale, check_database):
         try:
             check()
         except Exception as exc:  # noqa: BLE001 - one broken check must not hide the others

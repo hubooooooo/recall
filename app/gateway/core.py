@@ -14,7 +14,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, ValidationError
 
 from app.gateway import cancel, limiter, providers, usage
-from app.gateway.config import GatewayConfig, ModelSpec, get_config
+from app.gateway.config import PROTOCOL_AGENT_CLI, PROTOCOL_CLAUDE_CLI, GatewayConfig, ModelSpec, get_config
 
 log = logging.getLogger("app.gateway")
 
@@ -160,9 +160,9 @@ def _run_chain(
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **({"logprobs": True} if logprobs else {}),
-                        # Only the claude_cli protocol can enforce a schema natively.
                         **({"json_schema": response_model.model_json_schema()}
-                           if response_model is not None and spec.protocol == "claude_cli" else {}),
+                           if response_model is not None
+                           and spec.protocol in (PROTOCOL_CLAUDE_CLI, PROTOCOL_AGENT_CLI) else {}),
                     )
             except limiter.Busy as e:
                 err = providers.ProviderError("busy", str(e))
