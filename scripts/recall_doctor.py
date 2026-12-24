@@ -42,12 +42,28 @@ def _flag_on(name: str) -> bool:
 def check_tools() -> None:
     from app.brain import config
 
-    for tool, hint in (("ffmpeg", "scripts/recall_setup.sh 会安装"), ("whisper-cli", "scripts/recall_setup.sh 会编译")):
-        path = config.bin_path(tool)
-        found = Path(path).exists() or shutil.which(path)
-        report("✓" if found else "✗", tool, path if found else hint)
-    model = config.whisper_model()
-    report("✓" if model.exists() else "✗", "whisper 模型", str(model) if model.exists() else "缺少 ggml-large-v3-turbo-q5_0.bin")
+    tool, hint = "ffmpeg", "scripts/recall_setup.sh 会安装"
+    path = config.bin_path(tool)
+    found = Path(path).exists() or shutil.which(path)
+    report("✓" if found else "✗", tool, path if found else hint)
+
+
+def check_transcribe() -> None:
+    """Cloud STT or local whisper — either one is enough; show which is in use."""
+    from app.brain import config
+    from app.brain.pipeline import stt
+
+    model, cli = config.whisper_model(), config.bin_path("whisper-cli")
+    local = model.exists() and bool(Path(cli).exists() or shutil.which(cli))
+    if stt.configured() and local:
+        report("✓", "转写", f"云端 STT（{stt.describe()}），本地 whisper 兜底")
+    elif stt.configured():
+        report("✓", "转写", f"云端 STT（{stt.describe()}）")
+    elif local:
+        report("✓", "转写", "本地 whisper")
+    else:
+        report("✗", "转写", "云端转写和本地 whisper 都没配：设置 RECALL_STT_BASE_URL 和 RECALL_STT_API_KEY"
+                          "（中转站模式下填同一地址和 RELAY_API_KEY），或运行 scripts/recall_setup.sh --with-local-models 安装本地 whisper")
 
 
 def check_ollama() -> None:
@@ -189,8 +205,8 @@ def main() -> int:
     except ImportError:
         pass
     print("Recall 自检\n")
-    for check in (check_env, check_tools, check_ollama, check_embeddings, check_claude, check_chat, check_browser,
-                  check_tailscale, check_database):
+    for check in (check_env, check_tools, check_transcribe, check_ollama, check_embeddings, check_claude, check_chat,
+                  check_browser, check_tailscale, check_database):
         try:
             check()
         except Exception as exc:  # noqa: BLE001 - one broken check must not hide the others

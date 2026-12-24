@@ -1,8 +1,9 @@
 """Media access: yt-dlp metadata, platform subtitles, audio download, whisper.cpp.
 
 Subtitles come first (design §6.3): a manual or platform AI subtitle skips
-transcription. Audio is downloaded only when needed, converted to 16 kHz mono
-WAV with ffmpeg and transcribed by whisper.cpp in a subprocess (V2 winner);
+transcription. Without one, audio is downloaded in its original container and
+transcribed by the cloud STT endpoint (app.brain.pipeline.stt) or, when that is
+unavailable, by whisper.cpp after a 16 kHz mono WAV conversion (V2 winner);
 temporary files are always deleted.
 """
 from __future__ import annotations
@@ -160,8 +161,8 @@ def download_subtitle(fmt: dict[str, Any], *, cookies: Optional[str] = None) -> 
     return parse_subtitle(raw, fmt.get("ext", "vtt"))
 
 
-def download_audio_wav(url: str, *, cookies: Optional[str] = None) -> Path:
-    """Best audio as 16 kHz mono WAV in the temp dir. Caller deletes it."""
+def download_audio_file(url: str, *, cookies: Optional[str] = None) -> Path:
+    """Best audio track in its original container in the temp dir. Caller deletes it."""
     import yt_dlp
 
     base = config.tmp_dir() / f"audio_{uuid.uuid4().hex}"
@@ -178,7 +179,12 @@ def download_audio_wav(url: str, *, cookies: Optional[str] = None) -> Path:
         raise MediaError("音频下载后找不到文件")
     for extra in sources[1:]:
         extra.unlink(missing_ok=True)
-    return to_wav(sources[0])
+    return sources[0]
+
+
+def download_audio_wav(url: str, *, cookies: Optional[str] = None) -> Path:
+    """Best audio as 16 kHz mono WAV in the temp dir. Caller deletes it."""
+    return to_wav(download_audio_file(url, cookies=cookies))
 
 
 def to_wav(src: Path) -> Path:
