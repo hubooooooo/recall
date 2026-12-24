@@ -5,14 +5,17 @@
 ## 第一次安装
 
 ```bash
-bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg、whisper.cpp、Ollama 和两个模型
-cp .env.example .env                         # 然后编辑 .env，见下文「配置」
+bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地模型可选：--with-local-models
+cp .env.example .env                         # 然后编辑 .env：配中转站的地址和 key，见下文「配置」
 python scripts/recall_pair.py --init         # 生成主人身份，打印本机的配对链接
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音（YouTube 可选）
 python scripts/recall_doctor.py              # 自检，按提示补齐
 python scripts/recall_launchd.py install     # 注册为登录后自动运行、崩溃自动重启的后台服务
 tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 用 https://…ts.net 访问
 ```
+
+默认安装不再下载 whisper.cpp 和 Ollama：聊天、向量、语音转写都走中转站 API。
+想要本地转写或本地向量时加 `bash scripts/recall_setup.sh --with-local-models`（会编译 whisper.cpp 并下载模型，约 1.8 GB）。
 
 官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`。
 

@@ -101,7 +101,7 @@ def check_embeddings() -> None:
         embeddings.embed_for_task("自检", "brain_embed", timeout=15)
         report("✓", "向量模型", f"{spec.model}（{spec.base_url}）")
     except providers.ProviderError as exc:
-        report("✗", "向量模型", f"{spec.model} 调用失败（{exc.kind}）：{exc}；检查中转站地址和 key，或改用其他通道")
+        report("✗", "向量模型", f"{spec.model} 调用失败（{exc.kind}）：{exc}；检查服务是否在运行、地址和 key 是否正确")
 
 
 def check_claude() -> None:

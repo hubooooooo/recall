@@ -89,8 +89,8 @@ flowchart TB
     A2["iPhone 分享<br/>链接即收录"] --> PIPE
     subgraph PIPE [处理流水线]
         direction LR
-        F["抓取<br/>元数据 · 字幕"] --> T["转写<br/>whisper.cpp"]
-        T --> U["理解<br/>Claude 摘要 · 分类"]
+        F["抓取<br/>元数据 · 字幕"] --> T["转写<br/>云端或本地 ASR"]
+        T --> U["理解<br/>大模型摘要 · 分类"]
         U --> E["索引<br/>向量 · 全文"]
         E --> L["串联<br/>关联旧收藏"]
     end
@@ -101,8 +101,8 @@ flowchart TB
 
 运行在一台常开的 Mac 上：网页服务 + 后台工作进程，由 launchd 托管，崩溃自动重启。
 
-- **AI**：用本机 Claude Code 的订阅额度，每天上限新内容 300 次、旧收藏 200 次（可在 `.env` 调）
-- **向量**：本机 Ollama（bge-m3）
+- **AI**：聊天、向量、语音转写默认走一个中转站（OpenAI 兼容，配 `LLM_CONFIG_FILE` 和 `RELAY_API_KEY` 即可）；每天上限新内容 300 次、旧收藏 200 次（可在 `.env` 调）
+- **可选本地通道**：Claude Code 订阅（理解、问答）、Ollama bge-m3（向量）、whisper.cpp（转写），装不装都不影响默认路径
 - **访问**：只通过 Tailscale，不对公网开放
 - **备份**：每晚 2 点备份数据库到 `~/RecallData/backups`，保留 14 天，失败会推送通知
 - 每一步失败都会自动重试，仍失败时网页上会显示原因和「重试」按钮
@@ -147,8 +147,8 @@ Agent 本身的只读和确认原则不变。
 需要一台常开的 Apple 芯片 Mac。全程不需要 Homebrew 和管理员密码。
 
 ```bash
-bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg、whisper.cpp、Ollama 和模型
-cp .env.example .env                         # 然后编辑 .env
+bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地模型可选加 --with-local-models
+cp .env.example .env                         # 然后编辑 .env：配中转站的地址和 key
 python scripts/recall_pair.py --init         # 生成主人身份，打印配对链接
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音
 python scripts/recall_doctor.py              # 自检
@@ -164,7 +164,7 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet
 |---|---|
 | 后端 | Python 3.12 · FastAPI · SQLAlchemy · SQLite + sqlite-vec · yt-dlp · Playwright |
 | 前端 | React 19 · Vite · Tailwind CSS · assistant-ui · 3d-force-graph，源码在 `web/` |
-| 模型 | Claude Code CLI（理解、串联、问答）· Ollama bge-m3（向量）· whisper.cpp（转写） |
+| 模型 | 中转站（OpenAI 兼容）：理解、串联、问答、向量、转写全走 API；可选本机 Claude Code CLI、Ollama bge-m3、whisper.cpp |
 
 **前端**：打包结果在 `static/app/`，随代码一起提交，所以运行时不需要 Node。改了 `web/` 之后：
 
