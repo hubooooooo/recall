@@ -20,12 +20,18 @@ task ──▶ 有序模型链 [m1, m2, ...]
 
 ## 大脑任务的路由
 
+推荐用**中转站模式**：一个 OpenAI 兼容的中转站配齐聊天和向量。把 [`llm_models.relay.example.json`](llm_models.relay.example.json) 复制一份、按中转站的模型目录改 `model` 名，然后 `.env` 里设 `LLM_CONFIG_FILE` 指向它、填 `RELAY_API_KEY`。
+配置文件里 `task_chains` 的 `brain_*` 任务直接指向中转站聊天模型（先 strong 后 fast 兜底），`embedding_tasks.brain_embed` 指向 1024 维向量模型（如 `bge-m3`）。
+不设 `RECALL_LLM_CLAUDE_CLI` 也能跑通全部大脑任务；配置文件的声明覆盖 `RECALL_*` 开关的默认值。
+
+可选的本机通道（旧路径，保留作兜底）：
+
 `RECALL_LLM_CLAUDE_CLI=1` 时，所有大脑任务（`brain_extract`、`brain_answer`、`brain_digest` 等）的链是
 `[claude-cli-sonnet, strong]`：先用本机 Claude Code 的 Sonnet，失败（额度用完、超时、报错）时换 STRONG 档。
 带输出格式（JSON Schema）的调用允许 3 轮，用来让命令行交出结构化结果。
 
-`RECALL_EMBED_OLLAMA=1` 时，`brain_embed` 用本机 Ollama 的 `bge-m3`（`http://127.0.0.1:11434/v1`，不走系统代理，不需要 key）；
-否则回退到 `memory_embed` 的配置（默认 SiliconFlow `BAAI/bge-m3`，读 `SILICONFLOW_API_KEY`）。
+`RECALL_EMBED_OLLAMA=1` 时，`brain_embed` 用本机 Ollama 的 `bge-m3`（`http://127.0.0.1:11434/v1`，不走系统代理，不需要 key）。
+不启用时 `brain_embed` 走配置文件里的向量模型（`embedding_tasks`），没有配置文件则回退到 `memory_embed` 的配置（默认 SiliconFlow `BAAI/bge-m3`，读 `SILICONFLOW_API_KEY`）。
 
 STRONG 档沿用 env：`LLM_STRONG_BASE_URL` / `LLM_STRONG_API_KEY` / `LLM_STRONG_MODEL`，`LLM_STRONG_FALLBACK_MODEL` 作为链里的第二个模型；
 附加请求字段用 `LLM_STRONG_PARAMS`（JSON 对象）。没有 key 的模型在链中自动跳过。
@@ -38,7 +44,7 @@ STRONG 档沿用 env：`LLM_STRONG_BASE_URL` / `LLM_STRONG_API_KEY` / `LLM_STRON
 2. `LLM_CONFIG_JSON='{"models":{...},"tiers":{...}}'`
 3. `LLM_STRONG_CHAIN=kimi-k3,kimi-k2.6`（只改顺序，id 须已声明）；单个任务用 `LLM_<TASK>_CHAIN`，例如 `LLM_BRAIN_ANSWER_CHAIN`
 
-示例见 [`llm_models.example.json`](llm_models.example.json)（价格为占位）。模型字段：`provider`、`protocol`（`openai`|`anthropic`）、
+示例见 [`llm_models.example.json`](llm_models.example.json)（价格为占位）；一个中转站配齐聊天和向量的最小示例见 [`llm_models.relay.example.json`](llm_models.relay.example.json)。模型字段：`provider`、`protocol`（`openai`|`anthropic`）、
 `base_url`、`api_key_env`（逗号分隔多个 env 名，按序取第一个非空）、`model`、`price.input/output`（每百万 token）、
 `price.currency`、`timeout`、`max_tokens`、`params`（原样并入请求体）、`max_concurrency` / `rpm` / `limit_group`。
 provider 上的字段被模型继承，模型可覆盖。向量模型在 `"embedding_tasks": {"brain_embed": "模型 id"}` 里指定。

@@ -5,11 +5,16 @@ Sources (later wins):
 1. Legacy env (``LLM_FAST_*`` / ``LLM_STRONG_*`` / ``MODEL_*`` / provider keys),
    resolved through ``app.llm.resolve_tier`` — this is the default and keeps the
    current two-tier Kimi deployment byte-for-byte equivalent in model choice.
-2. ``LLM_CONFIG_FILE`` (JSON, or TOML when the path ends in ``.toml``).
-3. ``LLM_CONFIG_JSON`` (inline JSON, handy for PaaS env-only setups).
-4. ``LLM_FAST_CHAIN`` / ``LLM_STRONG_CHAIN`` (comma-separated model ids).
+2. ``RECALL_*`` defaults (``_recall_defaults``): the opt-in local channels
+   (``RECALL_LLM_CLAUDE_CLI``, ``RECALL_EMBED_OLLAMA``).
+3. ``LLM_CONFIG_FILE`` (JSON, or TOML when the path ends in ``.toml``) — a relay
+   config here fully decides the brain task chains when the ``RECALL_*`` flags
+   are off, and overrides them when they are on.
+4. ``LLM_CONFIG_JSON`` (inline JSON, handy for PaaS env-only setups).
+5. ``LLM_FAST_CHAIN`` / ``LLM_STRONG_CHAIN`` (comma-separated model ids).
 
-See ``docs/llm-gateway.md`` for the schema.
+See ``docs/llm-gateway.md`` for the schema; ``docs/llm_models.relay.example.json``
+is the one-relay minimal setup.
 """
 
 from __future__ import annotations
@@ -435,6 +440,7 @@ def build_config() -> GatewayConfig:
 
 _ENV_PREFIXES = (
     "LLM_", "MODEL_", "OPENAI_", "KIMI_", "MOONSHOT_", "DEEPSEEK_", "DASHSCOPE_", "ANTHROPIC_",
+    "RELAY_", "SILICONFLOW_",
     "RECALL_LLM_", "RECALL_EMBED_", "RECALL_OLLAMA_",
 )
 _cache_lock = threading.Lock()

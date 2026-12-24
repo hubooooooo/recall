@@ -1,0 +1,50 @@
+{
+  "_readme": "一个 OpenAI 兼容中转站配齐聊天和向量的最小配置。用法：cp 本文件到自己的路径，按中转站的模型目录改 model 名，然后 .env 里设 LLM_CONFIG_FILE 指向它并填 RELAY_API_KEY。向量模型必须输出 1024 维（如 bge-m3），否则 sqlite-vec 无法索引。不设 RECALL_LLM_CLAUDE_CLI 也能跑通全部大脑任务。",
+  "providers": {
+    "relay": {
+      "protocol": "openai",
+      "base_url": "https://your-relay.example.com/v1",
+      "api_key_env": "RELAY_API_KEY",
+      "max_concurrency": 8,
+      "rpm": 120
+    }
+  },
+  "models": {
+    "relay-chat-fast": {
+      "provider": "relay",
+      "model": "small-chat-model",
+      "timeout": 60,
+      "max_tokens": 2048
+    },
+    "relay-chat-strong": {
+      "provider": "relay",
+      "model": "strong-chat-model",
+      "timeout": 120,
+      "max_tokens": 4096
+    },
+    "relay-embed": {
+      "provider": "relay",
+      "model": "bge-m3",
+      "timeout": 30
+    }
+  },
+  "tiers": {
+    "fast": ["relay-chat-fast"],
+    "strong": ["relay-chat-strong", "relay-chat-fast"]
+  },
+  "embedding_tasks": {
+    "brain_embed": "relay-embed"
+  },
+  "task_chains": {
+    "brain_extract": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_link": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_answer": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_topic_page": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_review": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_diagnose": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_digest": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_weekly": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_organize": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_output": ["relay-chat-strong", "relay-chat-fast"]
+  }
+}

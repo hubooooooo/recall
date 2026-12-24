@@ -30,8 +30,10 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 | `RECALL_OWNER_USER_ID` | 主人身份，`recall_pair.py --init` 自动写入 |
 | `RECALL_TAILSCALE_LOGIN` | 你的 Tailscale 登录名（如 `you@gmail.com`）。设置后，从你自己的设备经 Tailscale 发来的分享不需要设备令牌 |
 | `RECALL_PUBLIC_URL` | 本机的 Tailscale 地址，例如 `https://mac.tailnet.ts.net`，配对链接用它 |
-| `RECALL_LLM_CLAUDE_CLI=1` | AI 理解、串联、问答走本机 Claude Code（订阅额度） |
-| `RECALL_EMBED_OLLAMA=1` | 向量走本机 Ollama 的 bge-m3 |
+| `LLM_CONFIG_FILE` | 推荐：模型配置文件。把 `docs/llm_models.relay.example.json` 复制一份改模型名后指向它，聊天和向量全走中转站，见 [模型网关](llm-gateway.md) |
+| `RELAY_API_KEY` | 推荐：中转站的 key，配合上面的配置文件用 |
+| `RECALL_LLM_CLAUDE_CLI=1` | 可选：AI 理解、串联、问答走本机 Claude Code（订阅额度），不用中转站时启用 |
+| `RECALL_EMBED_OLLAMA=1` | 可选：向量走本机 Ollama 的 bge-m3，中转站已配向量时不需要 |
 | `RECALL_QUOTA_REALTIME` / `RECALL_QUOTA_BACKLOG` | 每天模型调用上限：新分享 300、旧收藏 200（默认） |
 | `RECALL_BACKUP_KEEP_DAYS` | 每晚 2 点的数据库备份保留天数，默认 14；备份在 `~/RecallData/backups/profiles-nightly-*.db` |
 | `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |
@@ -78,4 +80,4 @@ MacBook 合盖默认会睡眠：接电源，在「系统设置 → 电池 → �
 
 ## 一条内容怎么被处理
 
-分享 → `fetch`（元数据、平台字幕）→ `transcribe`（没有字幕时，本地 whisper.cpp）→ `understand`（Claude：摘要、观点、分类、主题）→ `embed`（切片、向量、全文索引）→ `link`（找相关的旧收藏，Claude 判断关系）。每一步失败会自动重试，仍失败时在网页上显示原因和「重试」按钮。
+分享 → `fetch`（元数据、平台字幕）→ `transcribe`（没有字幕时转写）→ `understand`（大模型：摘要、观点、分类、主题）→ `embed`（切片、向量、全文索引）→ `link`（找相关的旧收藏，大模型判断关系）。每一步失败会自动重试，仍失败时在网页上显示原因和「重试」按钮。
