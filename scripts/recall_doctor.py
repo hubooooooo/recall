@@ -27,12 +27,11 @@ def report(status: str, name: str, detail: str = "") -> None:
 
 def check_env() -> None:
     for key, why in (("AUTH_SECRET", "网页会话签名"), ("RECALL_OWNER_USER_ID", "运行 scripts/recall_pair.py --init"),
-                     ("RECALL_PUBLIC_URL", "iPhone 访问用的 https://…ts.net 地址")):
+                     ("RECALL_PUBLIC_URL", "对外访问地址（腾讯云中转域名或 tailnet 名）")):
         report("✓" if os.getenv(key) else ("!" if key == "RECALL_PUBLIC_URL" else "✗"), key,
                "" if os.getenv(key) else f"未设置（{why}）")
-    # The Shortcut sends no device token: without this every share from the iPhone gets a 401.
     report("✓" if os.getenv("RECALL_TAILSCALE_LOGIN") else "!", "RECALL_TAILSCALE_LOGIN",
-           "" if os.getenv("RECALL_TAILSCALE_LOGIN") else "未设置（iPhone 快捷指令靠它识别你，没有它分享会被拒绝）")
+           "" if os.getenv("RECALL_TAILSCALE_LOGIN") else "未设置（可选：走 Tailscale 免令牌分享才需要；默认用快捷指令里的设备令牌）")
 
 
 def _flag_on(name: str) -> bool:
@@ -196,18 +195,41 @@ def check_browser() -> None:
         report("✓" if ok else "!", f"{name} 登录", "" if ok else f"未登录：python scripts/recall_login.py {platform}")
 
 
+def check_relay() -> None:
+    """Phone access through the relay: the public URL must resolve, speak HTTPS and be Recall."""
+    import httpx
+
+    public = (os.getenv("RECALL_PUBLIC_URL") or "").strip()
+    if not public:
+        report("!", "对外访问", "未设置 RECALL_PUBLIC_URL：手机只能在同一网络访问。腾讯云中转配置见 docs/腾讯云中转.md")
+        return
+    try:
+        resp = httpx.get(public.rstrip("/") + "/health", timeout=15, follow_redirects=False)
+        body = resp.json() if resp.status_code == 200 else {}
+    except Exception as exc:  # noqa: BLE001
+        report("✗", "对外访问", f"{public} 打不开（{type(exc).__name__}）：检查域名解析、中转服务和 Mac 侧隧道客户端")
+        return
+    if resp.status_code == 200 and body.get("service") == "recall":
+        report("✓", "对外访问", f"{public} 正常（Recall {body.get('version', '')}）")
+    else:
+        report("✗", "对外访问", f"{public}/health 返回的不是 Recall（HTTP {resp.status_code}）：检查反向代理转发目标")
+
+
 def check_tailscale() -> None:
+    """Legacy access channel: informative only, the relay (check_relay) is the default."""
     cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
     if not Path(cli).exists():
-        report("!", "Tailscale", "未安装：iPhone 无法从外面访问")
+        report("!", "Tailscale", "未安装（可选：老的访问方式，走腾讯云中转不需要）")
         return
     try:
         serve = subprocess.run([cli, "serve", "status"], capture_output=True, text=True, timeout=15).stdout
     except Exception:  # noqa: BLE001
         serve = ""
     port = os.getenv("PORT", "8787")
-    report("✓" if f"127.0.0.1:{port}" in serve else "!", "tailscale serve",
-           "已发布" if f"127.0.0.1:{port}" in serve else f"未发布：tailscale serve --bg {port}")
+    if f"127.0.0.1:{port}" in serve:
+        report("✓", "tailscale serve", "已发布（可选的旧通道）")
+    else:
+        report("!", "tailscale serve", f"未发布（可选：不需要就不用管；需要时 tailscale serve --bg {port}）")
 
 
 def check_database() -> None:
@@ -235,7 +257,7 @@ def main() -> int:
         pass
     print("Recall 自检\n")
     for check in (check_env, check_tools, check_transcribe, check_ollama, check_embeddings, check_claude, check_agents,
-                  check_chat, check_browser, check_tailscale, check_database):
+                  check_chat, check_browser, check_relay, check_tailscale, check_database):
         try:
             check()
         except Exception as exc:  # noqa: BLE001 - one broken check must not hide the others

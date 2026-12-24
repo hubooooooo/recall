@@ -31,8 +31,9 @@ _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 def host_allowed(host_header: str) -> bool:
-    """The service listens on 127.0.0.1: it is reached as localhost, or through tailscale serve
-    under this Mac's tailnet name. Any other Host is a page that re-pointed its own domain at
+    """The service listens on 127.0.0.1: it is reached as localhost, or through whatever front
+    RECALL_PUBLIC_URL names (a Tencent Cloud relay domain, a tailnet name via tailscale serve).
+    RECALL_EXTRA_HOSTS adds more. Any other Host is a page that re-pointed its own domain at
     127.0.0.1 (DNS rebinding) to talk to Recall from the owner's browser: refused."""
     from urllib.parse import urlsplit
 

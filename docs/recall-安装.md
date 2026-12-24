@@ -11,11 +11,12 @@ python scripts/recall_pair.py --init         # 生成主人身份，打印本机
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音（YouTube 可选）
 python scripts/recall_doctor.py              # 自检，按提示补齐
 python scripts/recall_launchd.py install     # 注册为登录后自动运行、崩溃自动重启的后台服务
-tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 用 https://…ts.net 访问
 ```
 
 默认安装不再下载 whisper.cpp 和 Ollama：聊天、向量、语音转写都走中转站 API。
 想要本地转写或本地向量时加 `bash scripts/recall_setup.sh --with-local-models`（会编译 whisper.cpp 并下载模型，约 1.8 GB）。
+
+手机从外面访问走腾讯云中转（域名 + 隧道，手机不装软件），配置见 [腾讯云中转](腾讯云中转.md)；老的 Tailscale 方式仍可用：`tailscale serve --bg 8787`（官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`）。
 
 官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`。
 
@@ -31,8 +32,8 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 |---|---|
 | `AUTH_SECRET` | 必填，网页会话签名用的随机长字符串 |
 | `RECALL_OWNER_USER_ID` | 主人身份，`recall_pair.py --init` 自动写入 |
-| `RECALL_TAILSCALE_LOGIN` | 你的 Tailscale 登录名（如 `you@gmail.com`）。设置后，从你自己的设备经 Tailscale 发来的分享不需要设备令牌 |
-| `RECALL_PUBLIC_URL` | 本机的 Tailscale 地址，例如 `https://mac.tailnet.ts.net`，配对链接用它 |
+| `RECALL_TAILSCALE_LOGIN` | 可选（旧方式）：你的 Tailscale 登录名，设置后走 Tailscale 分享不需要设备令牌；默认用快捷指令里的设备令牌，不需要此项 |
+| `RECALL_PUBLIC_URL` | 对外访问地址（如 `https://recall.你的域名`），配对链接和快捷指令用它。手机从外面访问的配置见 [腾讯云中转](腾讯云中转.md) |
 | `LLM_CONFIG_FILE` | 推荐：模型配置文件。把 `docs/llm_models.relay.example.json` 复制一份改模型名后指向它，聊天和向量全走中转站，见 [模型网关](llm-gateway.md) |
 | `RELAY_API_KEY` | 推荐：中转站的 key，配合上面的配置文件用 |
 | `RECALL_LLM_CLAUDE_CLI=1` | 可选：AI 理解、串联、问答走本机 Claude Code（订阅额度），不用中转站时启用 |

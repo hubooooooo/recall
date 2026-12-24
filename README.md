@@ -103,7 +103,7 @@ flowchart TB
 
 - **AI**：聊天、向量、语音转写默认走一个中转站（OpenAI 兼容，配 `LLM_CONFIG_FILE` 和 `RELAY_API_KEY` 即可）；每天上限新内容 300 次、旧收藏 200 次（可在 `.env` 调）
 - **可选本地通道**：Claude Code 订阅（理解、问答）、Ollama bge-m3（向量）、whisper.cpp（转写），装不装都不影响默认路径
-- **访问**：只通过 Tailscale，不对公网开放
+- **访问**：手机走腾讯云中转（HTTPS 域名 + 隧道）或 Tailscale；Mac 侧只监听 127.0.0.1
 - **备份**：每晚 2 点备份数据库到 `~/RecallData/backups`，保留 14 天，失败会推送通知
 - 每一步失败都会自动重试，仍失败时网页上会显示原因和「重试」按钮
 
@@ -116,7 +116,7 @@ flowchart TB
 | 🏠 **数据留在本机** | 不把收藏上传到第三方存储；只有理解、问答和输出时把内容发给 Claude |
 | 📎 **不编造** | 问答和输出只依据你的收藏，每句标出处，资料不足就直说 |
 | ✋ **你说了算** | 主题合并、改名只给建议，你采纳才执行；采集故障的修复方案要你确认后才执行 |
-| 🌐 **不对公网开放** | 只在你的 Tailscale 网络里访问 |
+| 🌐 **访问只走你的通道** | 走你自己的域名（腾讯云中转）或 Tailscale 网络；Mac 侧只监听本机，鉴权靠会话和设备令牌 |
 
 小宇宙暂不支持自动同步：网页版看不到个人收藏，只能分享单集链接。
 
@@ -153,8 +153,9 @@ python scripts/recall_pair.py --init         # 生成主人身份，打印配对
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音
 python scripts/recall_doctor.py              # 自检
 python scripts/recall_launchd.py install     # 注册为后台服务
-tailscale serve --bg 8787                    # 发布到你的 tailnet
 ```
+
+手机从外面访问走腾讯云中转（[docs/腾讯云中转.md](docs/腾讯云中转.md)），老的 Tailscale 方式仍可用：`tailscale serve --bg 8787`。
 
 配置项、日常运维、备份恢复见 [安装与运维](docs/recall-安装.md)；iPhone 上的「存到 Recall」见 [快捷指令](docs/iphone-快捷指令.md)。
 
