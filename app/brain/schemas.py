@@ -63,11 +63,12 @@ class Citation(BaseModel):
 
 
 class Answer(BaseModel):
-    answer_zh: str = Field(max_length=4000)
-    # Required (an empty list is fine): when it was optional, models sometimes left it out and the
-    # answer was shown without a single source. Missing now means a retry.
+    # The order matters: models write the fields in schema order, and after a long answer_zh they
+    # sometimes closed the object without the fields behind it, on the retry too. Short fields first.
+    # citations is required (an empty list is fine): an answer without it would show no sources.
     citations: list[Citation] = Field(max_length=12)
     insufficient: bool = False
+    answer_zh: str = Field(max_length=4000)
 
 
 class PagePoint(BaseModel):
