@@ -8,11 +8,12 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from app.brain import actions, knowledge, llm
 from app.brain.collectors import browser, ego
 from app.brain.jobs import Deferred, Permanent, handler
-from app.brain.pipeline import chunk, media
+from app.brain.pipeline import chunk, media, stt
 from app.brain.schemas import Insight, LinkResult
 from app.data_access import brain, brain_knowledge, brain_search
 from app.gateway import embeddings  # noqa: F401 - tests patch stages.embeddings
@@ -211,7 +212,7 @@ def _douyin_audio(item: dict):
     if not got.get("saved") or not dest.exists():
         dest.unlink(missing_ok=True)
         return None
-    return media.to_wav(dest)
+    return dest
 
 
 def _understand_text_instead(item: dict, why: str):
@@ -222,21 +223,55 @@ def _understand_text_instead(item: dict, why: str):
     raise Permanent(f"{why}，文字也太短")
 
 
+def _transcribe_unavailable():
+    """Neither cloud STT nor local whisper is set up: spell out both ways out."""
+    return media.MediaError(
+        "转写不可用：云端转写没有配置（RECALL_STT_BASE_URL 和 RECALL_STT_API_KEY，中转站模式下填同一地址和 RELAY_API_KEY）。"
+        "二选一：配置云端转写，或运行 scripts/recall_setup.sh --with-local-models 安装本地 whisper",
+        missing_tool=True)
+
+
 @handler("transcribe")
 def transcribe(job: dict):
+    """Platform subtitles already skipped this; now cloud STT first, local whisper as fallback."""
     item = _item(job)
-    wav = None
+    src = wav = None
+    stt_error: Optional[Exception] = None
     try:
         if item["platform"] == "douyin" and ego.enabled_for("douyin"):
-            wav = _douyin_audio(item)
-            if wav is None:
+            src = _douyin_audio(item)
+            if src is None:
                 return _understand_text_instead(item, "抖音没有给出这个视频的音频")
         elif item["platform"] in PAGE_AUDIO:
-            wav = media.to_wav(_page_audio(item))
+            src = _page_audio(item)
         else:
             with browser.cookies_file(item["platform"]) as cookies:
-                wav = media.download_audio_wav(item["canonical_url"], cookies=cookies)
-        segments, lang = media.transcribe_wav(wav)
+                src = media.download_audio_file(item["canonical_url"], cookies=cookies)
+        segments, lang = [], ""
+        stt_ran = stt.configured()
+        if stt_ran:
+            try:
+                segments, lang = stt.transcribe_file(src)
+            except media.MediaError as exc:  # fall back to local whisper below
+                stt_error = exc
+                log.warning("cloud STT failed for item %s: %s", item["id"], exc)
+        if not segments:
+            # No cloud result (unset, failed or empty): local whisper. Converting to wav here
+            # also keeps the silent-track detection that feeds the text fallback below.
+            wav = media.to_wav(src)
+            src = None
+            try:
+                segments, lang = media.transcribe_wav(wav)
+            except media.MediaError as exc:
+                if not exc.missing_tool:
+                    raise
+                if stt_error is not None:
+                    # Cloud STT is configured and only failed transiently (429/503/timeout):
+                    # retry with the normal backoff, not the half-hour "missing tool" wait.
+                    raise media.MediaError(f"云端转写暂时失败（{stt_error}），本地 whisper 也未安装：稍后自动重试") from None
+                if stt_ran:  # the cloud already judged the audio speechless; no second opinion
+                    raise Permanent("转写结果为空（可能是纯音乐或没有人声）") from None
+                raise _transcribe_unavailable() from None
     except media.MediaError as exc:
         if exc.no_audio:  # a silent video: understand the post text or description instead
             text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
@@ -246,6 +281,8 @@ def transcribe(job: dict):
             raise Permanent("这段视频没有声音，也没有可用的文字") from None
         raise _media_error(exc) from None
     finally:
+        if src is not None:
+            src.unlink(missing_ok=True)
         if wav is not None:
             wav.unlink(missing_ok=True)
     if not segments:

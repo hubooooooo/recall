@@ -1,5 +1,7 @@
 """Gateway protocol ``claude_cli``: the local Claude Code CLI as a text-in, JSON-out model.
 
+Kept as a compatibility layer over the generic runner (``app.gateway.agent_cli``);
+the Claude invocation itself is one more ``AgentConfig`` (``app/gateway/agents/claude.py``).
 Uses the machine's Claude subscription (``claude -p``) instead of an API key.
 Saved content is untrusted, so the CLI runs with no capabilities (validated in
 V1, docs/第二大脑-验证报告.md):
@@ -22,115 +24,29 @@ only retry the output.
 """
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-import tempfile
-import time
+import shutil  # re-exported: tests patch claude_cli.shutil.which
 from typing import Any, Optional
 
+from app.gateway import agent_cli
+from app.gateway.agents.claude import SCHEMA_MAX_TURNS, SAFE_FLAGS, _STRIPPED_ENV, CLAUDE
 from app.gateway.config import ModelSpec
 
-# Fixed flags; tests assert these stay present.
-SCHEMA_MAX_TURNS = "3"
-SAFE_FLAGS = ("--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
-              "--no-session-persistence", "--max-turns", "1")
-_STRIPPED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
-                 "CLAUDE_CODE_USE_VERTEX")
+__all__ = ["binary", "available", "build_command", "call_claude_cli", "SAFE_FLAGS", "SCHEMA_MAX_TURNS"]
 
 
 def binary() -> str:
-    configured = (os.getenv("RECALL_CLAUDE_BIN") or "").strip()
-    if configured:
-        return configured if os.access(configured, os.X_OK) else ""
-    return shutil.which("claude") or ""
+    return agent_cli.binary(CLAUDE)
 
 
 def available() -> bool:
-    return bool(binary())
+    return agent_cli.available(CLAUDE)
 
 
 def build_command(spec: ModelSpec, system: str, json_schema: Optional[dict[str, Any]] = None) -> list[str]:
-    cmd = [binary(), "-p", "--model", spec.model, *SAFE_FLAGS, "--system-prompt", system]
-    if json_schema is not None:
-        cmd[cmd.index("--max-turns") + 1] = SCHEMA_MAX_TURNS
-        cmd += ["--json-schema", json.dumps(json_schema, ensure_ascii=False)]
-    return cmd
-
-
-def _env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV}
-    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-    return env
-
-
-def _run(cmd: list[str], user: str, cwd: str, timeout: float) -> subprocess.CompletedProcess:
-    """subprocess.run(), except that a cancelled call (app.gateway.cancel) kills the CLI at once
-    instead of letting it finish an answer nobody waits for (and hold a model slot meanwhile)."""
-    from app.gateway import cancel
-    from app.gateway.providers import ProviderError
-
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            cwd=cwd, env=_env(), text=True)
-    deadline = time.monotonic() + timeout
-    first = True
-    while True:
-        try:
-            out, err = proc.communicate(input=user if first else None, timeout=0.5)
-            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-        except subprocess.TimeoutExpired:
-            first = False
-            if cancel.requested() or time.monotonic() >= deadline:
-                proc.kill()
-                proc.communicate()
-                if cancel.requested():
-                    raise ProviderError("cancelled", "the caller stopped waiting") from None
-                raise subprocess.TimeoutExpired(cmd, timeout) from None
-        except BaseException:
-            proc.kill()
-            proc.communicate()
-            raise
+    return agent_cli.build_command(CLAUDE, spec, system=system, json_schema=json_schema)
 
 
 def call_claude_cli(spec: ModelSpec, *, system: str, user: str, timeout: float,
                     json_schema: Optional[dict[str, Any]] = None, **_: Any):
-    from app.gateway.providers import Completion, ProviderError
-
-    if not available():
-        raise ProviderError("no_key", "claude CLI not found")
-    with tempfile.TemporaryDirectory(prefix="recall-claude-") as cwd:
-        try:
-            proc = _run(build_command(spec, system, json_schema), user, cwd, max(5.0, timeout))
-        except subprocess.TimeoutExpired as exc:
-            raise ProviderError("timeout", "claude CLI timed out") from exc
-        except OSError as exc:
-            raise ProviderError("connect", f"claude CLI failed to start: {type(exc).__name__}") from exc
-    try:
-        data = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    if proc.returncode != 0 or data.get("is_error"):
-        # The reason may be only in stdout when it is not the JSON result (e.g. a crash or a CLI
-        # notice): keep its tail, or the failure reads as a bare "exit 1" (redacted downstream).
-        raw_tail = "" if data else " ".join((proc.stdout or "").split())[-200:]
-        message = str(data.get("result") or (proc.stderr or "").strip() or raw_tail or "")[-200:]
-        lowered = message.lower()
-        if "rate" in lowered and "limit" in lowered or "usage limit" in lowered:
-            raise ProviderError("rate_limited", message, retry_after=600)
-        if "login" in lowered or "auth" in lowered or "credential" in lowered:
-            raise ProviderError("auth", message)
-        kind = f" {data['subtype']}" if data.get("subtype") else ""  # e.g. error_max_turns, for the logs
-        raise ProviderError("server", message or f"exit {proc.returncode}{kind}")
-    if data.get("permission_denials"):
-        # The model tried to use a tool despite having none: treat as a failed call.
-        raise ProviderError("bad_request", "claude CLI attempted a tool call")
-    structured = data.get("structured_output")
-    content = json.dumps(structured, ensure_ascii=False) if structured is not None else str(data.get("result") or "")
-    usage = data.get("usage") or {}
-    prompt = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens",
-                                                  "cache_read_input_tokens")) or None
-    return Completion(content=content.strip(), prompt_tokens=prompt,
-                      completion_tokens=usage.get("output_tokens"), finish_reason=str(data.get("subtype") or ""))
+    return agent_cli.call_agent_cli(CLAUDE, spec, system=system, user=user, timeout=timeout,
+                                    json_schema=json_schema)

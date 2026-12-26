@@ -48,7 +48,19 @@ def _embed_text(text: str, *, task: str, timeout: float | None = None) -> Embedd
     )
     try:
         vector = data["data"][0]["embedding"]
+        dims = len(vector)
+    except (KeyError, IndexError, TypeError) as exc:
+        raise providers.ProviderError("server", "invalid embedding response") from exc
+    try:
         vector_blob(vector)
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except ValueError as exc:
+        if dims != DIMENSIONS:
+            # The model itself does not match the index: say so, or the user only sees
+            # "invalid response" and cannot tell they must pick a 1024-dim model (bge-m3).
+            raise providers.ProviderError(
+                "server",
+                f"embedding dimension mismatch: model {spec.model!r} returned {dims} dimensions, "
+                f"expected {DIMENSIONS} (configure a 1024-dim model such as bge-m3)",
+            ) from exc
         raise providers.ProviderError("server", "invalid embedding response") from exc
     return Embedding(vector=vector, model=spec.model)

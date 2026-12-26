@@ -5,14 +5,18 @@
 ## 第一次安装
 
 ```bash
-bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg、whisper.cpp、Ollama 和两个模型
-cp .env.example .env                         # 然后编辑 .env，见下文「配置」
+bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地模型可选：--with-local-models
+cp .env.example .env                         # 然后编辑 .env：配中转站的地址和 key，见下文「配置」
 python scripts/recall_pair.py --init         # 生成主人身份，打印本机的配对链接
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音（YouTube 可选）
 python scripts/recall_doctor.py              # 自检，按提示补齐
 python scripts/recall_launchd.py install     # 注册为登录后自动运行、崩溃自动重启的后台服务
-tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 用 https://…ts.net 访问
 ```
+
+默认安装不再下载 whisper.cpp 和 Ollama：聊天、向量、语音转写都走中转站 API。
+想要本地转写或本地向量时加 `bash scripts/recall_setup.sh --with-local-models`（会编译 whisper.cpp 并下载模型，约 1.8 GB）。
+
+手机从外面访问走腾讯云中转（域名 + 隧道，手机不装软件），配置见 [腾讯云中转](腾讯云中转.md)；老的 Tailscale 方式仍可用：`tailscale serve --bg 8787`（官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`）。
 
 官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`。
 
@@ -28,10 +32,14 @@ tailscale serve --bg 8787                    # 发布到你的 tailnet，iPhone 
 |---|---|
 | `AUTH_SECRET` | 必填，网页会话签名用的随机长字符串 |
 | `RECALL_OWNER_USER_ID` | 主人身份，`recall_pair.py --init` 自动写入 |
-| `RECALL_TAILSCALE_LOGIN` | 你的 Tailscale 登录名（如 `you@gmail.com`）。设置后，从你自己的设备经 Tailscale 发来的分享不需要设备令牌 |
-| `RECALL_PUBLIC_URL` | 本机的 Tailscale 地址，例如 `https://mac.tailnet.ts.net`，配对链接用它 |
-| `RECALL_LLM_CLAUDE_CLI=1` | AI 理解、串联、问答走本机 Claude Code（订阅额度） |
-| `RECALL_EMBED_OLLAMA=1` | 向量走本机 Ollama 的 bge-m3 |
+| `RECALL_TAILSCALE_LOGIN` | 可选（旧方式）：你的 Tailscale 登录名，设置后走 Tailscale 分享不需要设备令牌；默认用快捷指令里的设备令牌，不需要此项 |
+| `RECALL_PUBLIC_URL` | 对外访问地址（如 `https://recall.你的域名`），配对链接和快捷指令用它。手机从外面访问的配置见 [腾讯云中转](腾讯云中转.md) |
+| `LLM_CONFIG_FILE` | 推荐：模型配置文件。把 `docs/llm_models.relay.example.json` 复制一份改模型名后指向它，聊天和向量全走中转站，见 [模型网关](llm-gateway.md) |
+| `RELAY_API_KEY` | 推荐：中转站的 key，配合上面的配置文件用 |
+| `RECALL_LLM_CLAUDE_CLI=1` | 可选：AI 理解、串联、问答走本机 Claude Code（订阅额度），不用中转站时启用 |
+| `RECALL_EMBED_OLLAMA=1` | 可选：向量走本机 Ollama 的 bge-m3，中转站已配向量时不需要 |
+| `RECALL_STT_BASE_URL` / `RECALL_STT_API_KEY` | 无字幕视频的云端转写接口（OpenAI 兼容的 `/audio/transcriptions`）。中转站模式下填同一地址，key 不填则用 `RELAY_API_KEY`；两者都不装 whisper 时必须配它 |
+| `RECALL_STT_MODEL` | 云端转写模型名，默认 `whisper-1` |
 | `RECALL_QUOTA_REALTIME` / `RECALL_QUOTA_BACKLOG` | 每天模型调用上限：新分享 300、旧收藏 200（默认） |
 | `RECALL_BACKUP_KEEP_DAYS` | 每晚 2 点的数据库备份保留天数，默认 14；备份在 `~/RecallData/backups/profiles-nightly-*.db` |
 | `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |
@@ -78,4 +86,4 @@ MacBook 合盖默认会睡眠：接电源，在「系统设置 → 电池 → �
 
 ## 一条内容怎么被处理
 
-分享 → `fetch`（元数据、平台字幕）→ `transcribe`（没有字幕时，本地 whisper.cpp）→ `understand`（Claude：摘要、观点、分类、主题）→ `embed`（切片、向量、全文索引）→ `link`（找相关的旧收藏，Claude 判断关系）。每一步失败会自动重试，仍失败时在网页上显示原因和「重试」按钮。
+分享 → `fetch`（元数据、平台字幕）→ `transcribe`（没有字幕时转写）→ `understand`（大模型：摘要、观点、分类、主题）→ `embed`（切片、向量、全文索引）→ `link`（找相关的旧收藏，大模型判断关系）。每一步失败会自动重试，仍失败时在网页上显示原因和「重试」按钮。

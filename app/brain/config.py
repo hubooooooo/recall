@@ -18,8 +18,10 @@ def owner_id() -> str | None:
 
 
 def tailscale_login() -> str | None:
-    """The owner's Tailscale login (e.g. you@gmail.com). Requests that ``tailscale serve``
-    forwards from this login may use the Shortcut inbox without a device token."""
+    """The owner's Tailscale login (e.g. you@gmail.com). Optional legacy path: requests that
+    ``tailscale serve`` forwards from this login may use the Shortcut inbox without a device
+    token. The default since the relay rework is a device token (rcl_…), which works through
+    any reverse proxy and needs no Tailscale."""
     return (os.getenv("RECALL_TAILSCALE_LOGIN") or "").strip().lower() or None
 
 
@@ -45,7 +47,9 @@ def whisper_model() -> Path:
 
 
 def public_url() -> str:
-    """HTTPS address of this machine on the tailnet, e.g. https://mac.tailnet.ts.net"""
+    """This Mac's HTTPS address as the outside world sees it: a Tencent Cloud relay domain
+    (https://your-domain), a tailnet name (https://mac.tailnet.ts.net) or any other reverse
+    proxy front. Used in pairing links and the Shortcut's inbox URL."""
     return (os.getenv("RECALL_PUBLIC_URL") or "").rstrip("/")
 
 

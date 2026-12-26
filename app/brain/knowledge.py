@@ -4,7 +4,8 @@ A topic name proposed by the model joins an existing topic when the name is the
 same, or when its "name：description" vector is close to a topic in the same
 category; otherwise it becomes a new topic. Concepts are matched by normalised
 name or alias first, then by vector, so 「检索增强生成」 and 「RAG」 end up as one
-concept. Embeddings come from the local bge-m3 (no model quota is used).
+concept. Embeddings come from the configured brain_embed model (relay API or the
+local bge-m3; no chat-model quota is used).
 """
 from __future__ import annotations
 
@@ -25,11 +26,13 @@ def embed(text: str) -> bytes:
         return embeddings.vector_blob(embeddings.embed_for_task(text[:4000], "brain_embed").vector)
     except providers.ProviderError as exc:
         if exc.kind == "no_key":
-            raise Permanent("向量模型没有配置：设置 RECALL_EMBED_OLLAMA=1 并启动 Ollama") from None
+            raise Permanent("向量模型没有配置：在模型配置文件里指定 brain_embed（见 docs/llm-gateway.md），"
+                            "或设置 SILICONFLOW_API_KEY") from None
         if exc.kind in ("connect", "timeout"):
-            # Ollama not up yet (e.g. after a restart) or briefly overloaded: wait instead of
-            # spending the job's attempts, which would fail whole import batches within minutes.
-            raise Deferred(300, "向量模型暂时连不上（Ollama 可能没在运行），稍后自动继续") from None
+            # The embedding service is down or briefly overloaded (relay unreachable, Ollama not up
+            # yet after a restart): wait instead of spending the job's attempts, which would fail
+            # whole import batches within minutes.
+            raise Deferred(300, "向量服务暂时连不上，稍后自动继续") from None
         raise
 
 

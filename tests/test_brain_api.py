@@ -192,6 +192,22 @@ def test_only_localhost_and_the_tailnet_name_are_served(monkeypatch):
     assert host_allowed("mac.tailnet.ts.net") and not host_allowed("evil.example")
 
 
+def test_relay_domain_and_extra_hosts_are_served(monkeypatch):
+    """Tencent Cloud relay: the public domain passes, anything else still does not."""
+    from app.main import host_allowed
+
+    monkeypatch.setenv("RECALL_PUBLIC_URL", "https://recall.example.com")
+    assert host_allowed("recall.example.com") and host_allowed("RECALL.EXAMPLE.COM:443")
+    for bad in ("evil.example:8787", "other.example.com", "recall.example.com.evil.example",
+                "mac.tailnet.ts.net"):  # a tailnet name is not the configured front
+        assert not host_allowed(bad), bad
+    monkeypatch.setenv("RECALL_EXTRA_HOSTS", "lan.example, other.example")
+    assert host_allowed("lan.example") and host_allowed("other.example") and not host_allowed("evil.example")
+    monkeypatch.delenv("RECALL_PUBLIC_URL")  # nothing configured: no arbitrary domain opens up
+    monkeypatch.delenv("RECALL_EXTRA_HOSTS")
+    assert not host_allowed("evil.example") and not host_allowed("lan.example")
+
+
 def test_a_foreign_host_is_refused(owner):
     from starlette.testclient import TestClient
     from app.main import app

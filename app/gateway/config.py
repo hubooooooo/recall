@@ -5,11 +5,16 @@ Sources (later wins):
 1. Legacy env (``LLM_FAST_*`` / ``LLM_STRONG_*`` / ``MODEL_*`` / provider keys),
    resolved through ``app.llm.resolve_tier`` — this is the default and keeps the
    current two-tier Kimi deployment byte-for-byte equivalent in model choice.
-2. ``LLM_CONFIG_FILE`` (JSON, or TOML when the path ends in ``.toml``).
-3. ``LLM_CONFIG_JSON`` (inline JSON, handy for PaaS env-only setups).
-4. ``LLM_FAST_CHAIN`` / ``LLM_STRONG_CHAIN`` (comma-separated model ids).
+2. ``RECALL_*`` defaults (``_recall_defaults``): the opt-in local channels
+   (``RECALL_LLM_CLAUDE_CLI``, ``RECALL_EMBED_OLLAMA``).
+3. ``LLM_CONFIG_FILE`` (JSON, or TOML when the path ends in ``.toml``) — a relay
+   config here fully decides the brain task chains when the ``RECALL_*`` flags
+   are off, and overrides them when they are on.
+4. ``LLM_CONFIG_JSON`` (inline JSON, handy for PaaS env-only setups).
+5. ``LLM_FAST_CHAIN`` / ``LLM_STRONG_CHAIN`` (comma-separated model ids).
 
-See ``docs/llm-gateway.md`` for the schema.
+See ``docs/llm-gateway.md`` for the schema; ``docs/llm_models.relay.example.json``
+is the one-relay minimal setup.
 """
 
 from __future__ import annotations
@@ -27,7 +32,9 @@ PROTOCOL_OPENAI = "openai"
 PROTOCOL_ANTHROPIC = "anthropic"
 # Local Claude Code CLI on the subscription (app.gateway.claude_cli); no API key.
 PROTOCOL_CLAUDE_CLI = "claude_cli"
-PROTOCOLS = (PROTOCOL_OPENAI, PROTOCOL_ANTHROPIC, PROTOCOL_CLAUDE_CLI)
+# Any registered command-line agent (app.gateway.agents + agent_cli): Gemini CLI, MIMO CLI, …
+PROTOCOL_AGENT_CLI = "agent_cli"
+PROTOCOLS = (PROTOCOL_OPENAI, PROTOCOL_ANTHROPIC, PROTOCOL_CLAUDE_CLI, PROTOCOL_AGENT_CLI)
 
 TIERS = ("fast", "strong")
 
@@ -65,6 +72,8 @@ class ModelSpec:
     rpm: Optional[int] = None
     # Legacy specs resolve their key through app.llm.resolve_tier(tier).
     legacy_tier: str = ""
+    # agent_cli only: which registered AgentConfig drives this model (app.gateway.agents).
+    agent: str = ""
 
     def api_key(self) -> str:
         if self.protocol == PROTOCOL_CLAUDE_CLI:
@@ -72,6 +81,13 @@ class ModelSpec:
 
             # Not a secret: the CLI uses its own subscription login.
             return "claude-cli" if claude_cli.available() else ""
+        if self.protocol == PROTOCOL_AGENT_CLI:
+            from app.gateway import agent_cli
+            from app.gateway.agents import get as get_agent
+
+            config = get_agent(self.agent)
+            # Not a secret: the CLI uses its own login; "present" only when the binary exists.
+            return f"agent:{self.agent}" if config and agent_cli.available(config) else ""
         if self.legacy_tier:
             from app.llm import ModelTier, resolve_tier
 
@@ -97,6 +113,7 @@ class ModelSpec:
             "id": self.id,
             "model": self.model,
             "protocol": self.protocol,
+            "agent": self.agent,
             "vendor": self.vendor,
             "base_url": self.base_url,
             "api_key_env": list(self.api_key_env) or (["<legacy:" + self.legacy_tier + ">"] if self.legacy_tier else []),
@@ -295,9 +312,20 @@ def _parse_model(mid: str, raw: dict[str, Any], providers: dict[str, dict[str, A
     protocol = str(merged.get("protocol") or PROTOCOL_OPENAI).lower()
     if protocol not in PROTOCOLS:
         raise ConfigError(f"model {mid!r}: protocol must be one of {PROTOCOLS}")
+    agent = str(merged.get("agent") or "").strip()
+    if protocol == PROTOCOL_AGENT_CLI:
+        from app.gateway.agents import get as get_agent
+
+        if not agent:
+            raise ConfigError(f"model {mid!r}: protocol agent_cli needs an \"agent\" name")
+        if get_agent(agent) is None:
+            raise ConfigError(f"model {mid!r}: unknown agent {agent!r} (register one in app/gateway/agents)")
+    elif agent:
+        raise ConfigError(f"model {mid!r}: \"agent\" only applies to the agent_cli protocol")
     base = str(merged.get("base_url") or "").rstrip("/")
     if not base:
-        base = {PROTOCOL_ANTHROPIC: "https://api.anthropic.com", PROTOCOL_CLAUDE_CLI: "cli://claude"}.get(protocol, "")
+        base = {PROTOCOL_ANTHROPIC: "https://api.anthropic.com", PROTOCOL_CLAUDE_CLI: "cli://claude",
+                PROTOCOL_AGENT_CLI: f"cli://{agent}"}.get(protocol, "")
     if not base:
         raise ConfigError(f"model {mid!r}: base_url required")
     key_env = merged.get("api_key_env") or ()
@@ -320,6 +348,7 @@ def _parse_model(mid: str, raw: dict[str, Any], providers: dict[str, dict[str, A
         limit_group=str(merged.get("limit_group") or prov_name or ""),
         max_concurrency=_int_or_none(merged.get("max_concurrency")),
         rpm=_int_or_none(merged.get("rpm")),
+        agent=agent,
     )
 
 
@@ -390,7 +419,12 @@ BRAIN_TASKS = ("brain_extract", "brain_link", "brain_answer", "brain_topic_page"
 def _recall_defaults(cfg: GatewayConfig) -> None:
     """Second-brain defaults, switched on by RECALL_* flags; LLM_CONFIG_* still overrides them.
 
+    The recommended setup is a relay config file (docs/llm_models.relay.example.json): it decides
+    the brain chains and ``brain_embed`` on its own. These flags enable the optional local
+    channels on top of it:
+
     RECALL_LLM_CLAUDE_CLI=1  brain tasks use the local Claude Code CLI (Sonnet), then the strong tier.
+    RECALL_LLM_AGENT=NAME    same, but with any registered CLI agent (app/gateway/agents).
     RECALL_EMBED_OLLAMA=1    brain_embed uses local Ollama bge-m3 (1024 dims, like memory_embed).
     """
     if _env("RECALL_LLM_CLAUDE_CLI").lower() in ("1", "true", "yes"):
@@ -401,6 +435,20 @@ def _recall_defaults(cfg: GatewayConfig) -> None:
         for task in BRAIN_TASKS:
             cfg.task_chains[task] = ["claude-cli-sonnet", "strong"]
         cfg.sources.append("env:RECALL_LLM_CLAUDE_CLI")
+    agent_name = _env("RECALL_LLM_AGENT").lower()
+    if agent_name:
+        from app.gateway.agents import get as get_agent
+
+        agent = get_agent(agent_name)
+        if agent is None:
+            raise ConfigError(f"RECALL_LLM_AGENT: unknown agent {agent_name!r} (register one in app/gateway/agents)")
+        mid = f"agent-cli-{agent_name}"
+        cfg.models[mid] = ModelSpec(id=mid, model="sonnet", protocol=PROTOCOL_AGENT_CLI, base_url=f"cli://{agent_name}",
+                                    vendor=agent_name, agent=agent_name, limit_group=agent_name,
+                                    max_concurrency=agent.max_concurrency, timeout=agent.timeout)
+        for task in BRAIN_TASKS:
+            cfg.task_chains[task] = [mid, "strong"]
+        cfg.sources.append("env:RECALL_LLM_AGENT")
     if _env("RECALL_EMBED_OLLAMA").lower() in ("1", "true", "yes"):
         base = _env("RECALL_OLLAMA_URL") or "http://127.0.0.1:11434/v1"
         cfg.models["ollama-bge-m3"] = ModelSpec(id="ollama-bge-m3", model="bge-m3", base_url=base.rstrip("/"),
@@ -435,6 +483,7 @@ def build_config() -> GatewayConfig:
 
 _ENV_PREFIXES = (
     "LLM_", "MODEL_", "OPENAI_", "KIMI_", "MOONSHOT_", "DEEPSEEK_", "DASHSCOPE_", "ANTHROPIC_",
+    "RELAY_", "SILICONFLOW_",
     "RECALL_LLM_", "RECALL_EMBED_", "RECALL_OLLAMA_",
 )
 _cache_lock = threading.Lock()

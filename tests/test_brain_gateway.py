@@ -159,7 +159,7 @@ def test_brain_embedding_needs_a_key(embedding_transport, monkeypatch):
     assert requests == []
 
 
-@pytest.mark.parametrize("response", [{}, {"data": []}, {"data": [{"embedding": [1.0]}]}, {"data": [{"embedding": [0.0] * 1024}]}])
+@pytest.mark.parametrize("response", [{}, {"data": []}, {"data": [{"embedding": [0.0] * 1024}]}])
 def test_brain_embedding_rejects_invalid_responses(embedding_transport, monkeypatch, response):
     _, payload = embedding_transport
     payload.clear()
@@ -169,6 +169,37 @@ def test_brain_embedding_rejects_invalid_responses(embedding_transport, monkeypa
         embeddings.embed_for_task("x", "brain_embed")
 
 
+def test_brain_embedding_dimension_mismatch_names_the_model(embedding_transport, monkeypatch):
+    """"Wrong dims" is a model-choice error: the message must name the model and the 1024 requirement."""
+    _, payload = embedding_transport
+    payload.clear()
+    payload.update({"data": [{"embedding": [1.0]}]})
+    monkeypatch.setenv("SILICONFLOW_API_KEY", "test-placeholder")
+    with pytest.raises(providers.ProviderError, match="dimension mismatch") as exc:
+        embeddings.embed_for_task("x", "brain_embed")
+    assert "BAAI/bge-m3" in str(exc.value) and "1024" in str(exc.value)
+
+
+def test_relay_embedding_works_without_ollama(relay_config, monkeypatch):
+    """API embedding mode: no RECALL_EMBED_OLLAMA, no Ollama — just the relay's brain_embed."""
+    monkeypatch.setenv("RELAY_API_KEY", "relay-test-key")
+    gcfg.reset_config_cache()
+    requests, response = [], {"data": [{"embedding": [0.5] * 1024}]}
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=response)
+
+    providers.set_transport_factory(lambda: httpx.MockTransport(handle))
+    try:
+        result = embeddings.embed_for_task("一段收藏", "brain_embed")
+    finally:
+        providers.set_transport_factory(None)
+    assert result.model == "bge-m3" and len(result.vector) == 1024
+    assert str(requests[0].url) == "https://relay.example.test/v1/embeddings"
+    assert requests[0].headers["Authorization"] == "Bearer relay-test-key"
+
+
 def test_embedding_config_rejects_unknown_model(monkeypatch):
     monkeypatch.delenv("LLM_CONFIG_FILE", raising=False)
     monkeypatch.setenv("LLM_CONFIG_JSON", json.dumps({"embedding_tasks": {"brain_embed": "missing"}}))
@@ -176,6 +207,60 @@ def test_embedding_config_rejects_unknown_model(monkeypatch):
     with pytest.raises(gcfg.ConfigError, match="undeclared model"):
         gcfg.get_config()
     gcfg.reset_config_cache()
+
+
+# ------------------------------------------------------------ relay (one OpenAI-compatible relay) setup
+
+RELAY_DOC = {
+    "providers": {"relay": {"protocol": "openai", "base_url": "https://relay.example.test/v1",
+                            "api_key_env": "RELAY_API_KEY", "max_concurrency": 4}},
+    "models": {
+        "relay-fast": {"provider": "relay", "model": "chat-fast", "timeout": 30},
+        "relay-strong": {"provider": "relay", "model": "chat-strong", "timeout": 60},
+        "relay-embed": {"provider": "relay", "model": "bge-m3", "timeout": 20},
+    },
+    "tiers": {"fast": ["relay-fast"], "strong": ["relay-strong", "relay-fast"]},
+    "embedding_tasks": {"brain_embed": "relay-embed"},
+    "task_chains": {task: ["relay-strong", "relay-fast"] for task in gcfg.BRAIN_TASKS},
+}
+
+
+@pytest.fixture
+def relay_config(tmp_path, monkeypatch):
+    for name in ("RECALL_LLM_CLAUDE_CLI", "RECALL_EMBED_OLLAMA", "RELAY_API_KEY", "LLM_CONFIG_JSON"):
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path / "llm_models.json"
+    path.write_text(json.dumps(RELAY_DOC), encoding="utf-8")
+    monkeypatch.setenv("LLM_CONFIG_FILE", str(path))
+    gcfg.reset_config_cache()
+    yield path
+    gcfg.reset_config_cache()
+
+
+def test_relay_config_drives_brain_tasks_and_embeddings(relay_config, monkeypatch):
+    """Only LLM_CONFIG_FILE + RELAY_API_KEY: the brain chains and the embedding model come
+    from the relay file, with no RECALL_LLM_CLAUDE_CLI and no key in the environment."""
+    cfg = gcfg.get_config()
+    chain = cfg.task_chain("brain_answer", "fast")
+    assert [m.id for m in chain] == ["relay-strong", "relay-fast"]
+    assert all(m.base_url == "https://relay.example.test/v1" for m in chain)
+    embed = cfg.embedding_model("brain_embed")
+    assert embed.id == "relay-embed" and embed.model == "bge-m3"
+    assert not chain[0].has_key()  # parses fine without RELAY_API_KEY in the environment
+    monkeypatch.setenv("RELAY_API_KEY", "relay-test-key")
+    gcfg.reset_config_cache()
+    assert gcfg.get_config().task_chain("brain_answer", "fast")[0].api_key() == "relay-test-key"
+
+
+def test_config_file_overrides_claude_cli_defaults(relay_config, monkeypatch):
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "1")
+    gcfg.reset_config_cache()
+    cfg = gcfg.get_config()
+    assert "claude-cli-sonnet" in cfg.models  # the opt-in channel stays declared…
+    assert [m.id for m in cfg.task_chain("brain_extract", "strong")][:2] == ["relay-strong", "relay-fast"]  # …but the file wins
+    monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "0")
+    gcfg.reset_config_cache()
+    assert "claude-cli-sonnet" not in gcfg.get_config().models
 
 
 class Summary(BaseModel):

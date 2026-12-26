@@ -1,0 +1,53 @@
+{
+  "_readme": "AIHubMix 中转站配置：聊天 + 1024 维向量（text-embedding-3-small dimensions=1024）。API Key 从 .env 的 RELAY_API_KEY 读取。",
+  "providers": {
+    "relay": {
+      "protocol": "openai",
+      "base_url": "https://aihubmix.com/v1",
+      "api_key_env": "RELAY_API_KEY",
+      "max_concurrency": 8,
+      "rpm": 120
+    }
+  },
+  "models": {
+    "relay-chat-fast": {
+      "provider": "relay",
+      "model": "gpt-4o-mini",
+      "timeout": 60,
+      "max_tokens": 2048
+    },
+    "relay-chat-strong": {
+      "provider": "relay",
+      "model": "claude-sonnet-4-6",
+      "timeout": 120,
+      "max_tokens": 4096
+    },
+    "relay-embed": {
+      "provider": "relay",
+      "model": "text-embedding-3-small",
+      "timeout": 30,
+      "params": {
+        "dimensions": 1024
+      }
+    }
+  },
+  "tiers": {
+    "fast": ["relay-chat-fast"],
+    "strong": ["relay-chat-strong", "relay-chat-fast"]
+  },
+  "embedding_tasks": {
+    "brain_embed": "relay-embed"
+  },
+  "task_chains": {
+    "brain_extract": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_link": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_answer": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_topic_page": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_review": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_diagnose": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_digest": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_weekly": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_organize": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_output": ["relay-chat-strong", "relay-chat-fast"]
+  }
+}

@@ -2,12 +2,15 @@
 import hashlib
 import json
 import struct
+import subprocess
 import uuid
+from pathlib import Path
 
+import httpx
 import pytest
 
 from app import db
-from app.brain import jobs, llm
+from app.brain import config, jobs, llm
 from app.brain.collectors import ego
 from app.brain.pipeline import chunk, media, stages
 from app.brain.schemas import Insight, LinkResult
@@ -75,6 +78,8 @@ def env(monkeypatch):
     db.init_db()
     uid = "u-" + uuid.uuid4().hex
     calls = []
+    for name in ("RECALL_STT_BASE_URL", "RECALL_STT_API_KEY", "RECALL_STT_MODEL", "RELAY_API_KEY"):
+        monkeypatch.delenv(name, raising=False)  # cloud STT off unless a test turns it on
 
     class Emb:
         def __init__(self, text):
@@ -115,7 +120,7 @@ def test_subtitled_video_skips_transcription_and_links(env, monkeypatch):
     monkeypatch.setattr(media, "download_subtitle", lambda fmt, cookies=None: [
         {"start": 0, "end": 5, "text": "RAG 检索 增强 生成 先 检索 再 生成 可以 减少 幻觉 " * 3}])
     transcribed = []
-    monkeypatch.setattr(media, "download_audio_wav", lambda *a, **k: transcribed.append(1))
+    monkeypatch.setattr(media, "download_audio_file", lambda *a, **k: transcribed.append(1))
 
     first = share("https://youtu.be/a", "旧的 RAG 视频")
     Worker(uid).drain()
@@ -229,18 +234,223 @@ def test_no_subtitle_goes_through_local_transcription(env, monkeypatch, tmp_path
     uid, _ = env
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
-    wav = tmp_path / "a.wav"
+    src, wav = tmp_path / "a.m4a", tmp_path / "a.wav"
 
     def download(url, cookies=None):
+        src.write_bytes(b"m4a")
+        return src
+
+    def convert(p):
+        p.unlink(missing_ok=True)
         wav.write_bytes(b"RIFF")
         return wav
-    monkeypatch.setattr(media, "download_audio_wav", download)
+    monkeypatch.setattr(media, "download_audio_file", download)
+    monkeypatch.setattr(media, "to_wav", convert)
     monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "长期主义 复利 时间 " * 5}], "zh"))
     item_id = share("https://youtu.be/c", "播客")
     Worker(uid).drain()
     assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
     assert brain.get_content(item_id)["transcript_source"] == "asr"
     assert not wav.exists()  # temporary audio is deleted
+
+
+def _stt_on(monkeypatch, *, base="https://relay.example.test/v1", key="stt-key"):
+    monkeypatch.setenv("RECALL_STT_BASE_URL", base)
+    monkeypatch.setenv("RECALL_STT_API_KEY", key)
+
+
+def _fake_audio(monkeypatch, tmp_path, name="a.m4a"):
+    src = tmp_path / name
+
+    def download(url, cookies=None):
+        src.write_bytes(b"m4a")
+        return src
+    monkeypatch.setattr(media, "download_audio_file", download)
+    return src
+
+
+def test_cloud_stt_transcribes_without_whisper(env, monkeypatch, tmp_path):
+    """Order since the rework: cloud STT first — whisper is not even called on success."""
+    from app.gateway import providers
+
+    uid, _ = env
+    _stt_on(monkeypatch)
+    captured = []
+
+    def handle(request):
+        captured.append(request)
+        return httpx.Response(200, json={"language": "zh", "segments": [
+            {"start": 0.0, "end": 2.5, "text": " 大家好欢迎收听今天的播客节目 "},
+            {"start": 2.5, "end": 5.0, "text": "我们今天聊一聊长期主义和复利"}]})
+    providers.set_transport_factory(lambda: httpx.MockTransport(handle))
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    src = _fake_audio(monkeypatch, tmp_path)
+    monkeypatch.setattr(media, "transcribe_wav", lambda path: (_ for _ in ()).throw(AssertionError("whisper")))
+    item_id = share("https://youtu.be/stt-ok", "播客")
+    try:
+        Worker(uid).drain()
+    finally:
+        providers.set_transport_factory(None)
+    assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
+    content = brain.get_content(item_id)
+    assert content["transcript_source"] == "asr"
+    assert [s["text"] for s in content["transcript"]] == ["大家好欢迎收听今天的播客节目", "我们今天聊一聊长期主义和复利"]
+    assert not src.exists()  # temporary audio is deleted
+    body = captured[0].content.decode("utf-8", "replace")
+    assert str(captured[0].url).endswith("/audio/transcriptions")
+    assert captured[0].headers["authorization"] == "Bearer stt-key"
+    assert "whisper-1" in body and "verbose_json" in body
+
+
+def test_cloud_stt_failure_falls_back_to_whisper(env, monkeypatch, tmp_path):
+    from app.gateway import providers
+
+    uid, _ = env
+    _stt_on(monkeypatch)
+    providers.set_transport_factory(lambda: httpx.MockTransport(lambda r: httpx.Response(500, text="boom")))
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    src = _fake_audio(monkeypatch, tmp_path)
+    wav = tmp_path / "a.wav"
+    converted = []
+
+    def convert(p):
+        converted.append(p)
+        wav.write_bytes(b"RIFF")
+        return wav
+    monkeypatch.setattr(media, "to_wav", convert)
+    monkeypatch.setattr(media, "transcribe_wav",
+                        lambda path: ([{"start": 0, "end": 3, "text": "这是本地转写兜底写出来的一段足够长的字幕"}], "zh"))
+    item_id = share("https://youtu.be/stt-fb", "播客")
+    try:
+        Worker(uid).drain()
+    finally:
+        providers.set_transport_factory(None)
+    assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
+    assert brain.get_content(item_id)["transcript"][0]["text"].startswith("这是本地转写兜底")
+    assert converted and not wav.exists()
+
+
+def test_cloud_stt_down_but_no_whisper_retries_normally(env, monkeypatch, tmp_path):
+    """Transient cloud failure without whisper: normal backoff retry, not a 30-minute
+    "missing tool" park and not the two-options config lecture (Gemini review 2026-12-24)."""
+    from app.gateway import providers
+
+    uid, _ = env
+    _stt_on(monkeypatch)
+    providers.set_transport_factory(lambda: httpx.MockTransport(lambda r: httpx.Response(503, text="down")))
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    _fake_audio(monkeypatch, tmp_path)
+
+    def no_whisper(path):
+        raise media.MediaError("本地转写没有安装", missing_tool=True)
+    monkeypatch.setattr(media, "to_wav", lambda p: p)
+    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
+    item_id = share("https://youtu.be/stt-both", "播客")
+    try:
+        with pytest.raises(media.MediaError) as exc:
+            stages.transcribe({"item_id": item_id, "lane": "realtime"})
+    finally:
+        providers.set_transport_factory(None)
+    assert not exc.value.missing_tool and not exc.value.permanent  # an ordinary retryable error
+    assert "云端转写暂时失败" in str(exc.value) and "稍后自动重试" in str(exc.value)
+    assert "二选一" not in str(exc.value)
+
+
+def test_empty_cloud_result_without_whisper_is_permanent(env, monkeypatch, tmp_path):
+    """The cloud already judged the audio speechless; no local second opinion is possible."""
+    from app.gateway import providers
+
+    uid, _ = env
+    _stt_on(monkeypatch)
+    providers.set_transport_factory(lambda: httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"language": "zh", "segments": [], "text": ""})))
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    _fake_audio(monkeypatch, tmp_path)
+
+    def no_whisper(path):
+        raise media.MediaError("本地转写没有安装", missing_tool=True)
+    monkeypatch.setattr(media, "to_wav", lambda p: p)
+    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
+    item_id = share("https://youtu.be/stt-empty", "播客")
+    try:
+        with pytest.raises(jobs.Permanent):
+            stages.transcribe({"item_id": item_id, "lane": "realtime"})
+    finally:
+        providers.set_transport_factory(None)
+
+
+def test_no_stt_and_no_whisper_names_the_two_ways_out(env, monkeypatch, tmp_path):
+    uid, _ = env
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
+                                                                   "formats": [{"format_id": "a", "acodec": "mp3"}]})
+    _fake_audio(monkeypatch, tmp_path)
+
+    def no_whisper(path):
+        raise media.MediaError("本地转写没有安装", missing_tool=True)
+    monkeypatch.setattr(media, "to_wav", lambda p: p)
+    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
+    item_id = share("https://youtu.be/stt-none", "播客")
+    Worker(uid).drain()
+    item = brain.get_item(item_id)
+    assert item["stage"] == "queued"
+    assert "云端转写没有配置" in item["error"] and "RECALL_STT_BASE_URL" in item["error"]
+    assert "scripts/recall_setup.sh --with-local-models" in item["error"] and "二选一" in item["error"]
+
+
+def test_stt_chunks_big_files_and_offsets_their_segments(monkeypatch, tmp_path):
+    """Over the upload limit: ffmpeg cuts the audio, each piece's times are shifted back."""
+    from app.brain.pipeline import stt
+
+    _stt_on(monkeypatch)
+    big = tmp_path / "big.m4a"
+    big.write_bytes(b"x" * (int(stt.DEFAULT_MAX_UPLOAD_MB) * 1024 * 1024 + 1))
+    monkeypatch.setattr(stt, "_duration", lambda p: 1300.0)  # 25 min -> chunks at 0, 600, 1200
+
+    def fake_ffmpeg(cmd, **kw):
+        Path(cmd[-1]).write_bytes(b"RIFF")
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(stt.subprocess, "run", fake_ffmpeg)
+    posted = []
+
+    def fake_post(path, *, retried=False):
+        posted.append(path.name)
+        return {"language": "zh", "segments": [{"start": 0.5, "end": 1.5, "text": f"第{len(posted)}块"}]}
+    monkeypatch.setattr(stt, "_post", fake_post)
+    segments, lang = stt.transcribe_file(big)
+    assert lang == "zh" and len(posted) == 3
+    assert [(s["start"], s["text"]) for s in segments] == [(0.5, "第1块"), (600.5, "第2块"), (1200.5, "第3块")]
+    assert not any(Path(config.tmp_dir()).glob("stt_*"))  # chunk files cleaned up
+
+
+def test_stt_duration_comes_from_ffmpeg_stderr_without_ffprobe(monkeypatch, tmp_path):
+    """Slim installs ship only ffmpeg (imageio-ffmpeg): duration must not need ffprobe."""
+    from app.brain.pipeline import stt
+
+    media_file = tmp_path / "clip.m4a"
+    media_file.write_bytes(b"x")
+
+    def fake_run(cmd, **kw):
+        assert cmd[0].endswith("ffmpeg") and "-i" in cmd  # ffmpeg itself, no ffprobe
+        return subprocess.CompletedProcess(cmd, 1, "", "  Duration: 00:21:40.50, start: 0.000000, bitrate: 64 kb/s")
+    monkeypatch.setattr(stt.subprocess, "run", fake_run)
+    monkeypatch.setattr(stt.config, "bin_path", lambda name: "/usr/local/bin/" + name)
+    assert stt._duration(media_file) == 1300.5
+
+    def no_duration(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, "", "no duration here")
+    monkeypatch.setattr(stt.subprocess, "run", no_duration)
+    assert stt._duration(media_file) is None
+
+
+def test_stt_accepts_a_text_only_answer_as_one_segment():
+    from app.brain.pipeline import stt
+
+    assert stt._segments({"text": "全文一段"}, 0.0) == [{"start": 0.0, "end": 0.0, "text": "全文一段"}]
+    assert stt._segments({"segments": [{"start": 1, "end": 2, "text": "  "}]}, 0.0) == []
 
 
 def test_login_required_fails_with_a_clear_message(env, monkeypatch):
@@ -266,11 +476,12 @@ def test_unconfigured_embedding_is_permanent(env, monkeypatch):
     monkeypatch.setattr(stages.embeddings, "embed_for_task", no_key)
     item_id = share("https://youtu.be/d", "t")
     Worker(uid).drain()
-    assert brain.get_item(item_id)["stage"] == "failed" and "Ollama" in brain.get_item(item_id)["error"]
+    assert brain.get_item(item_id)["stage"] == "failed" and "向量模型没有配置" in brain.get_item(item_id)["error"]
 
 
 def test_unreachable_embedding_waits_instead_of_failing(env, monkeypatch):
-    """Ollama not up yet (e.g. right after a restart): the item waits; attempts are not spent."""
+    """Embedding service not up yet (relay unreachable, Ollama after a restart): the item waits;
+    attempts are not spent."""
     from app.gateway.providers import ProviderError
     uid, _ = env
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "t", "description": "文字内容" * 30,
@@ -282,7 +493,7 @@ def test_unreachable_embedding_waits_instead_of_failing(env, monkeypatch):
     item_id = share("https://youtu.be/e", "t")
     Worker(uid).drain()
     item = brain.get_item(item_id)
-    assert item["stage"] == "queued" and "Ollama" in item["error"]
+    assert item["stage"] == "queued" and "向量服务暂时连不上" in item["error"]
     waiting = [j for j in brain.item_jobs(item_id) if j["status"] == "queued"]
     assert waiting and waiting[0]["attempts"] == 0
 
@@ -310,7 +521,7 @@ def test_silent_video_falls_back_to_its_text(env, monkeypatch, tmp_path):
 
     def silent(url, cookies=None):
         raise media.MediaError("这段视频没有声音", no_audio=True)
-    monkeypatch.setattr(media, "download_audio_wav", silent)
+    monkeypatch.setattr(media, "download_audio_file", silent)
     assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"
     assert brain.get_content(item["id"])["body_text"].startswith("一段没有声音")
     brain.save_content(item["id"], raw_meta={"description": "短"})
@@ -421,12 +632,18 @@ def test_missing_whisper_waits_instead_of_failing(env, monkeypatch, tmp_path):
     uid, _ = env
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
-    wav = tmp_path / "a.wav"
+    src, wav = tmp_path / "a.m4a", tmp_path / "a.wav"
 
     def download(url, cookies=None):
+        src.write_bytes(b"m4a")
+        return src
+
+    def convert(p):
+        p.unlink(missing_ok=True)
         wav.write_bytes(b"RIFF")
         return wav
-    monkeypatch.setattr(media, "download_audio_wav", download)
+    monkeypatch.setattr(media, "download_audio_file", download)
+    monkeypatch.setattr(media, "to_wav", convert)
     monkeypatch.setattr(media.config, "whisper_model", lambda: tmp_path / "no-model.bin")
     item_id = share("https://youtu.be/w", "播客")
     Worker(uid).drain()

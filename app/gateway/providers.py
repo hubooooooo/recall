@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 import httpx
 
-from app.gateway.config import PROTOCOL_ANTHROPIC, PROTOCOL_CLAUDE_CLI, ModelSpec, _loopback
+from app.gateway.config import PROTOCOL_AGENT_CLI, PROTOCOL_ANTHROPIC, PROTOCOL_CLAUDE_CLI, ModelSpec, _loopback
 
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -269,6 +269,14 @@ def call(spec: ModelSpec, **kwargs: Any) -> Completion:
         from app.gateway.claude_cli import call_claude_cli
 
         return call_claude_cli(spec, **kwargs)
+    if spec.protocol == PROTOCOL_AGENT_CLI:
+        from app.gateway.agent_cli import call_agent_cli
+        from app.gateway.agents import get as get_agent
+
+        agent = get_agent(spec.agent)
+        if agent is None:  # registered at config-parse time; this only guards a runtime race
+            raise ProviderError("no_key", f"agent {spec.agent!r} is not registered")
+        return call_agent_cli(agent, spec, **kwargs)
     kwargs.pop("json_schema", None)
     if spec.protocol == PROTOCOL_ANTHROPIC:
         return call_anthropic(spec, **kwargs)
