@@ -115,7 +115,7 @@ export function InsightsPage() {
           </ol>
         </Card>
 
-        <Card title="近 14 天的模型调用" note="每天上限：新分享 300 次，旧收藏 300 次">
+        <Card title="近 14 天的模型调用" note={`每天上限：新分享 ${data.quota.realtime} 次，旧收藏 ${data.quota.backlog} 次`}>
           <ResponsiveContainer width="100%" height={220}>
             <BarChart data={usage} margin={{ top: 8, right: 8, bottom: 0, left: -12 }}>
               <CartesianGrid vertical={false} stroke="#EEECE6" />

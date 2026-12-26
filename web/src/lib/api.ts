@@ -255,6 +255,7 @@ export type Insights = {
   categories: { code: string; name: string; items: number; deep: number; topics: number }[];
   relations: Record<string, number>;
   usage: { day: string; realtime: number; backlog: number }[];
+  quota: { realtime: number; backlog: number };
   platforms: Record<string, { deep: number; coarse: number; reading: number; failed: number }>;
   growing: { id: number; name: string; category: string; item_count: number; new_30d: number; new_7d: number }[];
 };

@@ -87,7 +87,9 @@ def test_an_overlong_quote_is_cut_instead_of_voiding_the_answer(owner, monkeypat
 
 
 def test_an_answer_must_state_its_citations():
-    assert "citations" in Answer.model_json_schema()["required"]  # the model is told
+    schema = Answer.model_json_schema()
+    assert "citations" in schema["required"]  # the model is told
+    assert list(schema["properties"])[-1] == "answer_zh"  # fields behind the long text get left out
     with pytest.raises(ValidationError):  # and a reply without them is retried, not shown sourceless
         Answer.model_validate_json('{"answer_zh": "先检索再生成 [1]。"}')
     assert Answer.model_validate_json('{"answer_zh": "没有讲到", "citations": []}').citations == []

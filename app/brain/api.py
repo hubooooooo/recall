@@ -237,6 +237,7 @@ def insights():
     growing = sorted((dict(t, category=c["name"]) for c in tree for t in c["topics"]),
                      key=lambda t: (-t["new_30d"], -t["item_count"]))[:10]
     return ok({**stats,
+               "quota": {lane: config.daily_quota(lane) for lane in ("realtime", "backlog")},
                "categories": [{"code": code, "name": names.get(code, code), "topics": topic_counts.get(code, 0), **v}
                               for code, v in sorted(stats["categories"].items(), key=lambda kv: -kv[1]["items"])],
                "platforms": brain_backlog.depth_counts(),
