@@ -337,3 +337,13 @@ def test_signing_out_other_devices(owner, monkeypatch):
         assert phone.get("/api/brain/me").status_code == 401
         phone.post("/api/session")  # trying to renew: it only gets an anonymous session
         assert phone.get("/api/brain/me").status_code == 403
+
+
+def test_insights_report_the_daily_quota_in_force(client, auth, owner, monkeypatch):
+    """The page once named fixed numbers (300 / 300) that did not match the limits applied."""
+    for name in ("RECALL_QUOTA_REALTIME", "RECALL_QUOTA_BACKLOG"):
+        monkeypatch.delenv(name, raising=False)
+    data = client.get("/api/brain/insights", headers=auth(owner)).json()["data"]
+    assert data["quota"] == {"realtime": 300, "backlog": 200}
+    monkeypatch.setenv("RECALL_QUOTA_BACKLOG", "50")
+    assert client.get("/api/brain/insights", headers=auth(owner)).json()["data"]["quota"]["backlog"] == 50
