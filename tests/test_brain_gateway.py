@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from app import db
 from app.data_access import brain, user_scope
-from app.gateway import claude_cli, config as gcfg, embeddings, providers
+from app.gateway import claude_cli, config as gcfg, core, embeddings, providers
 
 FAKE = r'''#!{python}
 import json, os, sys
@@ -266,6 +266,46 @@ def test_config_file_overrides_claude_cli_defaults(relay_config, monkeypatch):
 class Summary(BaseModel):
     summary_zh: str
     points: list[str]
+
+
+@pytest.mark.parametrize("protocol,wire", [("openai", "call_openai"), ("anthropic", "call_anthropic")])
+def test_api_models_are_told_the_json_schema(relay_config, monkeypatch, protocol, wire):
+    """The brain prompts never mention JSON: without the schema a relay model answers in prose
+    and every structured task fails validation (2026-12-26: no question could be answered)."""
+    doc = json.loads(relay_config.read_text(encoding="utf-8"))
+    for name in ("relay-strong", "relay-fast"):  # embeddings stay on the openai protocol
+        doc["models"][name]["protocol"] = protocol
+    relay_config.write_text(json.dumps(doc), encoding="utf-8")
+    monkeypatch.setenv("RELAY_API_KEY", "relay-test-key")
+    gcfg.reset_config_cache()
+    seen = []
+    replies = iter(["这是一段普通文字", '{"summary_zh": "好", "points": []}'])
+
+    def fake_wire(spec, *, system, user, **kw):
+        assert "json_schema" not in kw  # the wire functions do not take it
+        seen.append((spec.id, system, user))
+        return providers.Completion(content=next(replies))
+
+    monkeypatch.setattr(providers, wire, fake_wire)
+    res = core.complete("系统提示", "用户内容", tier="strong", task="brain_answer", kind="json", response_model=Summary)
+    assert res.ok and json.loads(res.content)["summary_zh"] == "好"
+    schema = json.dumps(Summary.model_json_schema(), ensure_ascii=False)
+    assert [s[0] for s in seen] == ["relay-strong", "relay-strong"]
+    for _, system, user in seen:  # the retry keeps the schema too
+        assert system.startswith("系统提示") and system.count(schema) == 1
+        assert "每个字段都要写出来" in system  # else citations, optional in the schema, get left out
+        assert user == "用户内容"  # untrusted sources live here; the format rule must not
+    assert "上次输出未通过格式校验" in seen[1][1]
+
+
+def test_plain_text_calls_get_no_schema(relay_config, monkeypatch):
+    monkeypatch.setenv("RELAY_API_KEY", "relay-test-key")
+    gcfg.reset_config_cache()
+    seen = []
+    monkeypatch.setattr(providers, "call_openai",
+                        lambda spec, *, system, **kw: seen.append(system) or providers.Completion(content="好的"))
+    assert core.complete("系统提示", "u", tier="strong", task="brain_answer").content == "好的"
+    assert seen == ["系统提示"]
 
 
 @pytest.fixture

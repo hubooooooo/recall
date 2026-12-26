@@ -47,14 +47,26 @@ class LinkResult(BaseModel):
     recall_note_zh: str = Field(default="", max_length=300)
 
 
+QUOTE_MAX_CHARS = 200
+
+
 class Citation(BaseModel):
     source: int = Field(ge=1, description="引用的资料编号")
-    quote: str = Field(default="", max_length=200)
+    quote: str = Field(default="", max_length=QUOTE_MAX_CHARS)
+
+    @field_validator("quote", mode="before")
+    @classmethod
+    def _cut_long_quote(cls, value):
+        # Models overrun the limit now and then; a long quote must not void the whole answer.
+        # A cut quote is still verbatim, so answer.validate can check it against its source.
+        return value[:QUOTE_MAX_CHARS].rstrip() if isinstance(value, str) else value
 
 
 class Answer(BaseModel):
     answer_zh: str = Field(max_length=4000)
-    citations: list[Citation] = Field(default_factory=list, max_length=12)
+    # Required (an empty list is fine): when it was optional, models sometimes left it out and the
+    # answer was shown without a single source. Missing now means a retry.
+    citations: list[Citation] = Field(max_length=12)
     insufficient: bool = False
 
 

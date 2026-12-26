@@ -7,6 +7,7 @@ TLS connections instead of opening a fresh client per call.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import threading
 from dataclasses import dataclass
@@ -264,6 +265,16 @@ def call_anthropic(
     )
 
 
+def with_json_schema(prompt: str, json_schema: dict[str, Any]) -> str:
+    """The prompt plus the required output format, for models with no schema argument of their own.
+
+    Fields with a default are optional in the schema, and models then leave some out: an answer
+    without its citations loses every source. So all fields are asked for."""
+    return (prompt + "\n\n输出必须是符合下面 JSON Schema 的单个 JSON 对象，除 JSON 外不要输出任何其他文字。"
+            "Schema 里的每个字段都要写出来，没有内容时写默认值或空列表：\n"
+            + json.dumps(json_schema, ensure_ascii=False))
+
+
 def call(spec: ModelSpec, **kwargs: Any) -> Completion:
     if spec.protocol == PROTOCOL_CLAUDE_CLI:
         from app.gateway.claude_cli import call_claude_cli
@@ -277,7 +288,11 @@ def call(spec: ModelSpec, **kwargs: Any) -> Completion:
         if agent is None:  # registered at config-parse time; this only guards a runtime race
             raise ProviderError("no_key", f"agent {spec.agent!r} is not registered")
         return call_agent_cli(agent, spec, **kwargs)
-    kwargs.pop("json_schema", None)
+    # Relays differ in which response_format they accept, so the schema goes into the system prompt
+    # (not the user part, which carries untrusted sources); app.gateway.core validates the reply.
+    json_schema = kwargs.pop("json_schema", None)
+    if json_schema is not None:
+        kwargs["system"] = with_json_schema(kwargs["system"], json_schema)
     if spec.protocol == PROTOCOL_ANTHROPIC:
         return call_anthropic(spec, **kwargs)
     return call_openai(spec, **kwargs)

@@ -24,6 +24,7 @@ task ──▶ 有序模型链 [m1, m2, ...]
 推荐用**中转站模式**：一个 OpenAI 兼容的中转站配齐聊天和向量。把 [`llm_models.relay.example.json`](llm_models.relay.example.json) 复制一份、按中转站的模型目录改 `model` 名，然后 `.env` 里设 `LLM_CONFIG_FILE` 指向它、填 `RELAY_API_KEY`。
 配置文件里 `task_chains` 的 `brain_*` 任务直接指向中转站聊天模型（先 strong 后 fast 兜底），`embedding_tasks.brain_embed` 指向 1024 维向量模型（如 `bge-m3`）。
 不设 `RECALL_LLM_CLAUDE_CLI` 也能跑通全部大脑任务；配置文件的声明覆盖 `RECALL_*` 开关的默认值。
+需要结构化输出的任务，网关把 JSON Schema 附在系统提示词末尾（各中转站对 `response_format` 的支持不一，所以不依赖它），返回后本地校验，不合格重试一次再换链里的下一个模型。
 
 可选的本机通道（旧路径，保留作兜底）：
 

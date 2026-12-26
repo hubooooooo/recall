@@ -68,11 +68,6 @@ def build_command(agent: AgentConfig, spec: ModelSpec, *, system: str,
     return cmd
 
 
-def _with_prompt_schema(user: str, json_schema: dict[str, Any]) -> str:
-    return (user + "\n\n输出必须是符合下面 JSON Schema 的单个 JSON 对象，除 JSON 外不要输出任何其他文字：\n"
-            + json.dumps(json_schema, ensure_ascii=False))
-
-
 def _env(agent: AgentConfig) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in agent.strip_env}
     env.update(agent.extra_env)
@@ -122,7 +117,7 @@ def _classify_failure(agent: AgentConfig, message: str, proc: subprocess.Complet
 
 def call_agent_cli(agent: AgentConfig, spec: ModelSpec, *, system: str, user: str, timeout: float,
                    json_schema: Optional[dict[str, Any]] = None, **_: Any):
-    from app.gateway.providers import Completion, ProviderError
+    from app.gateway.providers import Completion, ProviderError, with_json_schema
 
     if agent.needs_help_check:
         # An unverified template must never silently drive a real workload: its flags are
@@ -136,7 +131,7 @@ def call_agent_cli(agent: AgentConfig, spec: ModelSpec, *, system: str, user: st
         raise ProviderError("no_key", f"{agent.name} CLI not found")
     prompt = user
     if json_schema is not None and not agent.native_json_schema:
-        prompt = _with_prompt_schema(user, json_schema)
+        prompt = with_json_schema(user, json_schema)
     if not agent.system_via_arg:  # no separate system flag: fold it into the prompt
         prompt = f"{system}\n\n{prompt}"
         system = ""
