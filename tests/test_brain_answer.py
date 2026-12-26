@@ -3,10 +3,11 @@ import json
 import uuid
 
 import pytest
+from pydantic import ValidationError
 
 from app import db
 from app.brain import answer, llm, retrieval
-from app.brain.schemas import Answer
+from app.brain.schemas import QUOTE_MAX_CHARS, Answer
 from app.data_access import brain, brain_search, user_scope
 from tests.test_brain_pipeline import fake_vector
 
@@ -71,6 +72,25 @@ def test_citations_are_validated_and_bad_markers_removed(owner, stub):
     assert "[9]" not in result["answer_zh"] and "[1]" in result["answer_zh"]
     assert result["citations"][1]["url"].endswith("&t=0s") and result["citations"][1]["clock"] == "0:00"
     assert "<source>" in stub[0] and "<request>RAG 先检索 再生成</request>" in stub[0]
+
+
+def test_an_overlong_quote_is_cut_instead_of_voiding_the_answer(owner, monkeypatch):
+    passage = "RAG 先检索 再生成 " + "可以减少幻觉并给出出处" * 40
+    add_item("RAG 入门", "RAG 先检索 再生成", [passage])
+    raw = json.dumps({"answer_zh": "先检索再生成 [2]。", "citations": [{"source": 2, "quote": passage}]}, ensure_ascii=False)
+    value = Answer.model_validate_json(raw)  # what the gateway and llm.run check
+    assert value.citations[0].quote == passage[:QUOTE_MAX_CHARS].rstrip()
+    monkeypatch.setattr(answer.llm, "run", lambda *a, **k: llm.LLMResult(value=value, model="m", tokens=1))
+    result = answer.ask("RAG 先检索 再生成", user_id=owner)
+    quote = result["citations"][0]["quote"]
+    assert quote and quote in passage  # still verbatim, so it survives the source check
+
+
+def test_an_answer_must_state_its_citations():
+    assert "citations" in Answer.model_json_schema()["required"]  # the model is told
+    with pytest.raises(ValidationError):  # and a reply without them is retried, not shown sourceless
+        Answer.model_validate_json('{"answer_zh": "先检索再生成 [1]。"}')
+    assert Answer.model_validate_json('{"answer_zh": "没有讲到", "citations": []}').citations == []
 
 
 def test_no_sources_means_no_model_call(owner, stub):
