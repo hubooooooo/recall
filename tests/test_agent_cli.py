@@ -269,3 +269,24 @@ def test_claude_template_keeps_the_pinned_invocation(fake_bin, agent_env, monkey
     assert json.loads(schema_cmd[schema_cmd.index("--json-schema") + 1]) == {"type": "object"}
     assert CLAUDE.native_json_schema and CLAUDE.schema_args == ("--json-schema", "{schema}")
     assert "ANTHROPIC_API_KEY" in CLAUDE.strip_env
+
+
+def test_agy_template_uses_verified_flags_and_json_envelope(fake_bin, agent_env, monkeypatch):
+    """The built-in agy config is verified against `agy 1.6.3`: native schema + JSON envelope."""
+    path, calls = fake_bin
+    monkeypatch.setenv("RECALL_AGY_BIN", str(path))
+    agy = get("agy")
+    assert agy is not None and not agy.needs_help_check
+    spec = ModelSpec(id="agent-cli-agy", model="sonnet", protocol="agent_cli", base_url="cli://agy", agent="agy")
+    comp = agent_cli.call_agent_cli(agy, spec, system="SYS", user="USR", timeout=30,
+                                    json_schema={"type": "object", "properties": {"summary_zh": {"type": "string"}}})
+    assert json.loads(comp.content) == {"summary_zh": "摘要", "points": ["一"]}
+    assert comp.prompt_tokens == 10 and comp.completion_tokens == 7
+    args = calls()[0]["args"]
+    assert "--output-format" in args and "json" in args
+    assert "--disable-slash-commands" in args and "--no-server" in args
+    assert "--json-schema" in args
+    assert "SYS\n\nUSR" in args
+    assert "OPENAI_API_KEY" in agy.strip_env and "RELAY_API_KEY" in agy.strip_env
+
+

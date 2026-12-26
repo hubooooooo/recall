@@ -71,4 +71,4 @@ def _load_builtins() -> None:
     if _loaded:
         return
     _loaded = True
-    from app.gateway.agents import claude, gemini, kimi, mimo  # noqa: F401 - register on import
+    from app.gateway.agents import agy, claude, gemini, kimi, mimo  # noqa: F401 - register on import
