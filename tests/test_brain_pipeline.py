@@ -4,8 +4,10 @@ import json
 import re
 import struct
 import subprocess
+import sys
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -53,6 +55,50 @@ def test_subtitle_choice_prefers_manual_and_original_language():
     info["subtitles"]["zh-CN"] = [{"ext": "srt", "url": "zh"}]
     assert media.pick_subtitle(info)[1]["url"] == "zh"
     assert media.pick_subtitle({"subtitles": {"danmaku": [{"ext": "xml", "url": "d"}]}}) is None
+
+
+def use_ydl(monkeypatch, youtube_dl):
+    """A stand-in yt_dlp module: CI runs these tests without yt-dlp installed."""
+    monkeypatch.setitem(sys.modules, "yt_dlp", SimpleNamespace(YoutubeDL=youtube_dl))
+
+
+BILI_SRT = "1\n00:00:00,500 --> 00:00:02,500\n今天讲 Transformer\n\n2\n00:00:02,500 --> 00:00:04,000\n先看注意力\n"
+
+
+def test_bilibili_ai_subtitles_come_with_the_metadata(monkeypatch):
+    """yt-dlp gives Bilibili subtitles as text (data), not as an address, and AI ones as ai-zh."""
+    ai = {"ext": "srt", "data": BILI_SRT}
+    info = {"subtitles": {"danmaku": [{"ext": "xml", "url": "d"}], "ai-ar": [{"ext": "srt", "data": "x"}],
+                          "ai-en": [{"ext": "srt", "data": "y"}], "ai-zh": [ai]}}
+    assert media.pick_subtitle(info) == ("zh", ai, "platform_auto_subtitle")
+    use_ydl(monkeypatch, lambda opts: pytest.fail("the text is already here"))
+    assert [s["text"] for s in media.download_subtitle(ai)] == ["今天讲 Transformer", "先看注意力"]
+
+    del info["subtitles"]["ai-zh"]
+    assert media.pick_subtitle(info)[0] == "en"  # not the first one of the alphabet
+    made_by_hand = {"ext": "srt", "data": BILI_SRT}
+    info["subtitles"].update({"ai-zh": [ai], "zh-Hans": [made_by_hand]})
+    lang, fmt, source = media.pick_subtitle(info)
+    assert (lang, source) == ("zh-Hans", "platform_subtitle") and fmt is made_by_hand
+
+
+def test_probe_asks_for_subtitles_and_downloads_nothing(monkeypatch):
+    """Without writesubtitles yt-dlp returns no Bilibili subtitles at all."""
+    class FakeYDL:
+        def __init__(self, opts):
+            assert opts["writesubtitles"] and opts["skip_download"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=True):
+            assert download is False
+            return {"id": "BV1"}
+    use_ydl(monkeypatch, FakeYDL)
+    assert media.probe("https://www.bilibili.com/video/BV1") == {"id": "BV1"}
 
 
 def test_chunking_keeps_time_and_language_sizes():
@@ -229,6 +275,22 @@ def test_newer_update_flags_older_time_sensitive_item(env, monkeypatch):
     assert brain.get_insight(new["id"])["recall_note_zh"].startswith("这条讲 GPT 价格")
     stages.link({"item_id": old["id"], "lane": "realtime"})  # the older one never flags the newer one
     assert brain.get_item(new["id"])["outdated_status"] == ""
+
+
+def test_bilibili_video_with_ai_subtitles_is_not_transcribed(env, monkeypatch):
+    uid, _ = env
+    srt = "\n\n".join(f"{n}\n00:00:{n:02d},000 --> 00:00:{n + 1:02d},000\n第 {n} 句讲 RAG 检索增强生成" for n in range(1, 9))
+    monkeypatch.setattr(media, "probe", lambda url, cookies=None: {
+        "title": "RAG 入门", "duration": 10, "formats": [{"format_id": "a", "acodec": "mp4a"}],
+        "subtitles": {"danmaku": [{"ext": "xml", "url": "d"}], "ai-zh": [{"ext": "srt", "data": srt}]}})
+    monkeypatch.setattr(stages, "_page_audio", lambda item: pytest.fail("transcribed"))
+    item, _ = brain.upsert_item(platform="bilibili", external_id=uuid.uuid4().hex,
+                                canonical_url="https://www.bilibili.com/video/BV1")
+    brain.enqueue_job("fetch", item_id=item["id"])
+    Worker(uid).drain()
+    item, content = brain.get_item(item["id"]), brain.get_content(item["id"])
+    assert (item["stage"], item["lang"]) == ("done", "zh")
+    assert content["transcript_source"] == "platform_auto_subtitle" and len(content["transcript"]) == 8
 
 
 def test_no_subtitle_goes_through_local_transcription(env, monkeypatch, tmp_path):

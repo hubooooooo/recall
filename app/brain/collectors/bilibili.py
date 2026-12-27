@@ -196,8 +196,10 @@ class BilibiliFavorites:
         if not mid:
             raise CollectorError("auth_expired", "采集浏览器里没有登录 B 站")
         page = context.new_page()
+        # "commit": the page only has to be there for the requests below. Waiting for its scripts made
+        # every sync fail while Bilibili's static file server did not answer (2026-12-27).
         try:
-            page.goto(f"https://space.bilibili.com/{mid}/favlist", wait_until="domcontentloaded", timeout=30000)
+            page.goto(f"https://space.bilibili.com/{mid}/favlist", wait_until="commit", timeout=30000)
         except Exception as exc:  # noqa: BLE001 - Playwright timeouts and connection errors
             raise CollectorError("network", f"打不开收藏夹页面：{type(exc).__name__}") from None
 
