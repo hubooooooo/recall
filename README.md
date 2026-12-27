@@ -99,7 +99,8 @@ flowchart TB
     DB --> P["iPhone 推送<br/>日报 · 周报 · 提醒"]
 ```
 
-运行在一台常开的 Mac 上：网页服务 + 后台工作进程，由 launchd 托管，崩溃自动重启。
+平时只在自己的 Mac 上用：双击 Recall 应用就开始，点「抓取一下」读新收藏，退出就停，电脑不用一直开着。
+需要手机访问或全天自动同步时，再改用常开方式（由 launchd 托管，崩溃自动重启）。
 
 - **AI**：聊天、向量、语音转写默认走一个中转站（OpenAI 兼容，配 `LLM_CONFIG_FILE` 和 `RELAY_API_KEY` 即可）；每天上限新内容 300 次、旧收藏 200 次（可在 `.env` 调）
 - **可选本地通道**：Claude Code 订阅（理解、问答）、Ollama bge-m3（向量）、whisper.cpp（转写），装不装都不影响默认路径
@@ -144,7 +145,7 @@ Agent 本身的只读和确认原则不变。
 
 ## 安装
 
-需要一台常开的 Apple 芯片 Mac。全程不需要 Homebrew 和管理员密码。
+需要一台 Apple 芯片的 Mac。全程不需要 Homebrew 和管理员密码。
 
 ```bash
 bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地模型可选加 --with-local-models
@@ -152,10 +153,10 @@ cp .env.example .env                         # 然后编辑 .env：配中转站�
 python scripts/recall_pair.py --init         # 生成主人身份，打印配对链接
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音
 python scripts/recall_doctor.py              # 自检
-python scripts/recall_launchd.py install     # 注册为后台服务
+python scripts/recall_app.py install         # 生成 Recall 应用，双击打开，退出即停止
 ```
 
-手机从外面访问走腾讯云中转（[docs/腾讯云中转.md](docs/腾讯云中转.md)），老的 Tailscale 方式仍可用：`tailscale serve --bg 8787`。
+以后想用手机访问，可以走腾讯云中转（[docs/腾讯云中转.md](docs/腾讯云中转.md)），老的 Tailscale 方式仍可用：`tailscale serve --bg 8787`。
 
 配置项、日常运维、备份恢复见 [安装与运维](docs/recall-安装.md)；iPhone 上的「存到 Recall」见 [快捷指令](docs/iphone-快捷指令.md)。
 

@@ -1,6 +1,6 @@
 # Recall 安装与运维
 
-在一台常开的 Mac（Apple 芯片）上运行。全部安装都不需要 Homebrew 和管理员密码。设计细节见 [技术设计](第二大脑-技术设计.md)，验证数据见 [验证报告](第二大脑-验证报告.md)。
+在一台 Apple 芯片的 Mac 上运行。全部安装都不需要 Homebrew 和管理员密码。设计细节见 [技术设计](第二大脑-技术设计.md)，验证数据见 [验证报告](第二大脑-验证报告.md)。
 
 ## 第一次安装
 
@@ -10,8 +10,12 @@ cp .env.example .env                         # 然后编辑 .env：配中转站�
 python scripts/recall_pair.py --init         # 生成主人身份，打印本机的配对链接
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音（YouTube 可选）
 python scripts/recall_doctor.py              # 自检，按提示补齐
-python scripts/recall_launchd.py install     # 注册为登录后自动运行、崩溃自动重启的后台服务
+python scripts/recall_app.py install         # 生成「应用程序」里的 Recall，双击打开，退出即停止
 ```
+
+第一次打开 Recall 应用时，macOS 会问能不能访问代码所在的文件夹，选「允许」。没处理完的内容留在队列里，下次打开接着做；错过的备份、日报也会补上。
+
+想全天自动同步或用手机访问，就不用应用，改成常开的后台服务：`python scripts/recall_launchd.py install`（登录后自动运行、崩溃自动重启）。两种方式选一种。
 
 默认安装不再下载 whisper.cpp 和 Ollama：聊天、向量、语音转写都走中转站 API。
 想要本地转写或本地向量时加 `bash scripts/recall_setup.sh --with-local-models`（会编译 whisper.cpp 并下载模型，约 1.8 GB）。

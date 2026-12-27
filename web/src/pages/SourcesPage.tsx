@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router";
 import { toast } from "sonner";
 import { Page, PageHeader } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -25,7 +24,7 @@ export function SourcesPage() {
   const notes = useQuery({ queryKey: ["notifications"], queryFn: () => api<Notice[]>("/notifications?limit=15") });
   return (
     <Page>
-      <PageHeader title="采集状态" subtitle={<>照常在平台上收藏，每 1–2 小时自动同步 · <Link to="/app/settings" className="text-accent-ink">通知设置</Link></>} />
+      <PageHeader title="采集状态" subtitle="照常在平台上收藏，想看的时候点「抓取一下」。开了自动抓取的平台，Recall 开着时每 1–2 小时读一次。" />
       <div className="mt-6 space-y-3">
         {sources.isLoading && <Skeleton className="h-32 w-full" />}
         {sources.data?.sources.map((s) => <SourceCard key={s.id} src={s} />)}
@@ -37,7 +36,6 @@ export function SourcesPage() {
           <li key={n.id} className="p-4">
             <div className="flex items-baseline justify-between gap-3"><strong className="text-[14.5px] font-medium">{n.title}</strong><span className="shrink-0 text-[12.5px] text-faint">{at(n.created_at)}</span></div>
             {n.body && <p className="mt-1 text-[13.5px] leading-relaxed text-ink-2">{n.body}</p>}
-            <p className="mt-1 text-[12.5px] text-faint">{n.delivered ? `已送达 ${n.delivered} 台设备` : `没有送达${n.error ? `：${n.error}` : "（还没有开启通知的设备）"}`}</p>
           </li>
         ))}
       </ul>
@@ -49,7 +47,7 @@ function SourceCard({ src }: { src: Source }) {
   const client = useQueryClient();
   const reload = () => client.invalidateQueries({ queryKey: ["sources"] });
   const patch = useMutation({ mutationFn: (body: unknown) => api(`/sources/${src.id}`, { method: "PATCH", body }), onSuccess: reload });
-  const sync = useMutation({ mutationFn: () => api(`/sources/${src.id}/sync`, { method: "POST" }), onSuccess: () => { toast("已开始同步，稍后自动刷新"); setTimeout(reload, 8000); } });
+  const sync = useMutation({ mutationFn: () => api(`/sources/${src.id}/sync`, { method: "POST" }), onSuccess: () => { toast("已开始抓取，稍后自动刷新"); setTimeout(reload, 8000); } });
   const importAct = useMutation({ mutationFn: (action: "start" | "pause") => api(`/sources/${src.id}/import`, { method: "POST", body: { action } }),
     onSuccess: reload, onError: (e) => toast((e as Error).message) });
   const status = STATUS[src.status] || { text: src.status, tone: "muted" as const };
@@ -68,11 +66,12 @@ function SourceCard({ src }: { src: Source }) {
     <section className="rounded-[var(--radius-card)] border border-line bg-panel p-5">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="text-[16px] font-semibold">{src.name}</h2>
-        {src.enabled ? <Badge tone={status.tone}>{status.text}</Badge> : <Badge>已暂停</Badge>}
+        <Badge tone={status.tone}>{status.text}</Badge>
+        {!!src.enabled && <Badge>自动抓取</Badge>}
       </div>
       <p className="mt-1.5 flex flex-wrap gap-x-4 text-[13px] text-muted">
         <span>上次成功：{at(src.last_ok_at)}</span>
-        {!!src.enabled && <span>下次同步：{src.next_run_at ? at(src.next_run_at) : "马上"}</span>}
+        {!!src.enabled && <span>下次自动抓取：{src.next_run_at ? at(src.next_run_at) : "马上"}</span>}
         {!!last?.ok && <span>上次看了 {last.found} 条，新增 {last.new} 条</span>}
       </p>
       {src.status === "needs_login" && (
@@ -129,8 +128,8 @@ function SourceCard({ src }: { src: Source }) {
         </div>
       )}
       <div className="mt-3 flex gap-2">
-        {!!src.enabled && <Button size="sm" disabled={sync.isPending} onClick={() => sync.mutate()}>立即同步</Button>}
-        <Button size="sm" variant="outline" onClick={() => patch.mutate({ enabled: !src.enabled })}>{src.enabled ? "暂停" : "启用"}</Button>
+        <Button size="sm" disabled={sync.isPending} onClick={() => sync.mutate()}>抓取</Button>
+        <Button size="sm" variant="outline" onClick={() => patch.mutate({ enabled: !src.enabled })}>{src.enabled ? "关闭自动抓取" : "开启自动抓取"}</Button>
       </div>
     </section>
   );

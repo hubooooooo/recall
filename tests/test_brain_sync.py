@@ -227,3 +227,17 @@ def test_notifications_are_recorded_even_when_not_delivered(env, monkeypatch):
     sent = notify.send("test", "标题", "正文")
     assert sent["delivered"] == 0 and "RECALL_PUBLIC_URL" in sent["error"]
     assert brain_sync.list_notifications()[0]["title"] == "标题"
+
+
+def test_a_grab_by_hand_works_with_the_automatic_sync_off(env):
+    fake, src, _ = env
+    brain_sync.update_source(src["id"], enabled=0)
+    fake.result = base.FetchResult(items=[raw("BVhand")], cursor={"folders": {"1": 5}}, found=1)
+    assert sync.queue_due(NOW + timedelta(days=30)) == 0
+    brain.enqueue_job("sync", payload={"source_id": src["id"]})  # an automatic one queued before it was turned off
+    run()
+    assert fake.calls == []
+    brain.enqueue_job("sync", payload={"source_id": src["id"], "manual": True})
+    run()
+    assert len(fake.calls) == 1 and source()["status"] == "ok" and source()["enabled"] == 0
+    assert sync.queue_due(NOW + timedelta(days=30)) == 0  # still off
