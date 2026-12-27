@@ -72,6 +72,34 @@ def test_bilibili_folder_with_more_than_one_run_of_news_is_read_to_the_end():
     assert second.cursor == {"folders": {"11": fresh[0]["fav_time"], "22": ts(30)}}
 
 
+def test_bilibili_reads_favourites_while_the_pages_scripts_do_not_load(monkeypatch):
+    """Only the page itself has to arrive: its scripts come from another server, which was down."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    answers = {"/x/web-interface/nav": {"isLogin": True},
+               "/x/v3/fav/folder/created/list-all": {"list": [{"id": 11, "title": "默认收藏夹", "media_count": 1}]},
+               "/x/v3/fav/resource/list": {"medias": [media("BV1", 1)], "has_more": False}}
+
+    class Page:
+        def goto(self, url, *, wait_until, timeout):
+            assert url == "https://space.bilibili.com/42/favlist"
+            if wait_until != "commit":
+                raise TimeoutError("the scripts never load")
+
+        def evaluate(self, script, url):
+            path = url.removeprefix(bilibili.API).split("?")[0]
+            return {"status": 200, "text": json.dumps({"code": 0, "data": answers[path]})}
+
+    @contextmanager
+    def session():
+        yield SimpleNamespace(new_page=Page, cookies=lambda: [
+            {"name": "DedeUserID", "value": "42", "domain": ".bilibili.com"}])
+    monkeypatch.setattr(bilibili.browser, "session", session)
+    result = bilibili.BilibiliFavorites().fetch({}, since=NOW - timedelta(days=7))
+    assert [i.external_id for i in result.items] == ["BV1"]
+
+
 def test_bilibili_error_codes():
     assert bilibili.check(200, json.dumps({"code": 0, "data": {"x": 1}})) == {"x": 1}
     kinds = {code: None for code in (-101, -412, -352, -404)}
