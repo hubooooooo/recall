@@ -4,8 +4,10 @@ import json
 import re
 import struct
 import subprocess
+import sys
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -55,18 +57,21 @@ def test_subtitle_choice_prefers_manual_and_original_language():
     assert media.pick_subtitle({"subtitles": {"danmaku": [{"ext": "xml", "url": "d"}]}}) is None
 
 
+def use_ydl(monkeypatch, youtube_dl):
+    """A stand-in yt_dlp module: CI runs these tests without yt-dlp installed."""
+    monkeypatch.setitem(sys.modules, "yt_dlp", SimpleNamespace(YoutubeDL=youtube_dl))
+
+
 BILI_SRT = "1\n00:00:00,500 --> 00:00:02,500\n今天讲 Transformer\n\n2\n00:00:02,500 --> 00:00:04,000\n先看注意力\n"
 
 
 def test_bilibili_ai_subtitles_come_with_the_metadata(monkeypatch):
     """yt-dlp gives Bilibili subtitles as text (data), not as an address, and AI ones as ai-zh."""
-    import yt_dlp
-
     ai = {"ext": "srt", "data": BILI_SRT}
     info = {"subtitles": {"danmaku": [{"ext": "xml", "url": "d"}], "ai-ar": [{"ext": "srt", "data": "x"}],
                           "ai-en": [{"ext": "srt", "data": "y"}], "ai-zh": [ai]}}
     assert media.pick_subtitle(info) == ("zh", ai, "platform_auto_subtitle")
-    monkeypatch.setattr(yt_dlp, "YoutubeDL", lambda opts: pytest.fail("the text is already here"))
+    use_ydl(monkeypatch, lambda opts: pytest.fail("the text is already here"))
     assert [s["text"] for s in media.download_subtitle(ai)] == ["今天讲 Transformer", "先看注意力"]
 
     del info["subtitles"]["ai-zh"]
@@ -79,8 +84,6 @@ def test_bilibili_ai_subtitles_come_with_the_metadata(monkeypatch):
 
 def test_probe_asks_for_subtitles_and_downloads_nothing(monkeypatch):
     """Without writesubtitles yt-dlp returns no Bilibili subtitles at all."""
-    import yt_dlp
-
     class FakeYDL:
         def __init__(self, opts):
             assert opts["writesubtitles"] and opts["skip_download"]
@@ -94,7 +97,7 @@ def test_probe_asks_for_subtitles_and_downloads_nothing(monkeypatch):
         def extract_info(self, url, download=True):
             assert download is False
             return {"id": "BV1"}
-    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    use_ydl(monkeypatch, FakeYDL)
     assert media.probe("https://www.bilibili.com/video/BV1") == {"id": "BV1"}
 
 

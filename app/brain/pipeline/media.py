@@ -161,10 +161,10 @@ def parse_subtitle(text: str, ext: str) -> list[dict]:
 
 
 def download_subtitle(fmt: dict[str, Any], *, cookies: Optional[str] = None) -> list[dict]:
-    import yt_dlp
-
     if fmt.get("data"):  # came with the metadata (Bilibili)
         return parse_subtitle(fmt["data"], fmt.get("ext", "vtt"))
+    import yt_dlp
+
     with yt_dlp.YoutubeDL(_ydl_opts(cookies)) as ydl:
         raw = ydl.urlopen(fmt["url"]).read().decode("utf-8", errors="replace")
     return parse_subtitle(raw, fmt.get("ext", "vtt"))
