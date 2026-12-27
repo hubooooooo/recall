@@ -138,5 +138,5 @@ def queue_deep_reads(now: datetime | None = None) -> int:
     left = config.deep_reads_per_day() - brain_backlog.deep_reads_started_since(local_midnight(now))
     if left <= 0:
         return 0
-    picked = brain_backlog.pick_for_deep_reading(left, now=now)
+    picked = brain_backlog.pick_for_deep_reading(left, question_distance=config.deep_question_distance(), now=now)
     return sum(promote(item_id, lane="backlog") for item_id in picked)

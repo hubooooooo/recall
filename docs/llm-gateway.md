@@ -35,6 +35,25 @@ task ──▶ 有序模型链 [m1, m2, ...]
 `RECALL_EMBED_OLLAMA=1` 时，`brain_embed` 用本机 Ollama 的 `bge-m3`（`http://127.0.0.1:11434/v1`，不走系统代理，不需要 key）。
 不启用时 `brain_embed` 走配置文件里的向量模型（`embedding_tasks`），没有配置文件则回退到 `memory_embed` 的配置（默认 SiliconFlow `BAAI/bge-m3`，读 `SILICONFLOW_API_KEY`）。
 
+### 换向量模型时要一起换的距离
+
+「够不够相近」靠余弦距离判断，而每个向量模型的距离分布不同。默认值按 bge-m3 校准；用 `text-embedding-3-small` 时，同样的内容距离大约大 0.1–0.2，沿用默认值会漏掉大部分该连上的内容。在 `.env` 里设：
+
+| 变量 | 用在哪里 | 默认（bge-m3） | `text-embedding-3-small` |
+|---|---|---|---|
+| `RECALL_LINK_MAX_DISTANCE` | 找关联候选，之后由模型逐条判断 | 0.50 | 0.60 |
+| `RECALL_TOPIC_MERGE_DISTANCE` | 新主题并入同大类的已有主题 | 0.22 | 0.38 |
+| `RECALL_CONCEPT_MERGE_DISTANCE` | 新概念并入已有概念 | 0.15 | 0（不按距离合并） |
+| `RECALL_TOPIC_MATCH_DISTANCE` | 问题命中主题 | 0.40 | 0.55 |
+| `RECALL_DEEP_QUESTION_DISTANCE` | 和最近提问相关的旧收藏先精读 | 0.45 | 0.65 |
+| `RECALL_TRAIL_NEAR` | 没精读的收藏挂到脉络：离一条精读内容这么近就挂 | 0.30 | 0.42 |
+| `RECALL_TRAIL_PAIR_NEAR` / `RECALL_TRAIL_PAIR_SECOND` | 同上：离一条、同时离另一条这么近也挂 | 0.35 / 0.40 | 0.47 / 0.52 |
+
+- 右边一列 2026-12-27 用 36 条模型写的测试收藏、56 个问题、68 对名称测得，数量少，有了几百条真实收藏后应该再测一次，尤其是脉络那三项。
+- 概念不按距离合并，是因为 GPT-4 / GPT-5、公域流量 / 私域流量这类不同概念，比很多真正的同义词还近。同名和别名仍然会合并。
+- 问答去掉无关片段的距离（`retrieval.FAR`，0.75）用 `text-embedding-3-small` 测过也合适，没有做成设置。
+- 换模型后，库里旧的向量和新的不能混着比较，要重新计算。
+
 STRONG 档沿用 env：`LLM_STRONG_BASE_URL` / `LLM_STRONG_API_KEY` / `LLM_STRONG_MODEL`，`LLM_STRONG_FALLBACK_MODEL` 作为链里的第二个模型；
 附加请求字段用 `LLM_STRONG_PARAMS`（JSON 对象）。没有 key 的模型在链中自动跳过。
 

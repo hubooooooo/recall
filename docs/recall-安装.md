@@ -44,6 +44,7 @@ python scripts/recall_launchd.py install     # 注册为登录后自动运行、
 | `RECALL_BACKUP_KEEP_DAYS` | 每晚 2 点的数据库备份保留天数，默认 14；备份在 `~/RecallData/backups/profiles-nightly-*.db` |
 | `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |
 | `RECALL_LINK_MAX_DISTANCE` | 关联召回的最大余弦距离，默认 0.5，越小越严格 |
+| `RECALL_TOPIC_MERGE_DISTANCE` 等 7 项 | 主题合并、概念合并、问题命中主题、提问带动精读、脉络挂靠的距离。默认值适合 bge-m3，用别的向量模型时要换，见 [模型网关](llm-gateway.md#换向量模型时要一起换的距离) |
 | `RECALL_DATA_ROOT` | 大文件目录，默认 `~/RecallData` |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | 这台 Mac 访问境外网站（X、YouTube、苹果推送）要走本地代理时填上，例如 `http://127.0.0.1:1082`；`NO_PROXY` 写 `localhost,127.0.0.1,::1`。后台服务不会继承终端里的代理设置 |
 | `DATA_DIR` | 内容库目录，默认 `./data`；建议设为 `~/RecallData/data`（写绝对路径），让数据不放在代码目录里 |

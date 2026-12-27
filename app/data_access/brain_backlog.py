@@ -13,7 +13,6 @@ from app.data_access.session import memory_session, write_session
 
 RECENT_DAYS = 90       # tier 1: saved in the last 90 days
 QUESTION_DAYS = 30     # tier 2: close to a question asked in the last 30 days
-QUESTION_DISTANCE = 0.45
 IN_PROGRESS = ("queued", "fetching", "transcribing", "understanding", "embedding", "linking")
 
 
@@ -38,9 +37,9 @@ def _waiting():
     return (BrainItem.depth == "coarse") & (BrainItem.stage == "coarse")
 
 
-def pick_for_deep_reading(limit: int, *, now: datetime | None = None) -> list[int]:
+def pick_for_deep_reading(limit: int, *, question_distance: float, now: datetime | None = None) -> list[int]:
     """Today's deep reads, in the requirement's order: recent saves → related to recent
-    questions → the rest, newest first."""
+    questions (within ``question_distance`` of one) → the rest, newest first."""
     _owner()
     if limit <= 0:
         return []
@@ -56,7 +55,7 @@ def pick_for_deep_reading(limit: int, *, now: datetime | None = None) -> list[in
             scores: dict[int, float] = {}
             for blob in questions:
                 for row, distance in _knn(session, BrainItemVector, blob, 40, (BrainItemVector.item_id.in_(waiting),)):
-                    if distance <= QUESTION_DISTANCE and row.item_id not in picked:
+                    if distance <= question_distance and row.item_id not in picked:
                         scores[row.item_id] = min(scores.get(row.item_id, 1.0), float(distance))
             picked += [i for i, _ in sorted(scores.items(), key=lambda p: (p[1], -p[0]))][: limit - len(picked)]
         if len(picked) < limit:

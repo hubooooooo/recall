@@ -119,7 +119,7 @@ def test_daily_deep_reads_follow_the_priority_order(owner, monkeypatch):
         brain.set_item_vector(item["id"], vector_blob(fake_vector(text)))
         ids[ext] = item["id"]
     brain_backlog.record_question("量子 计算 入门", vector_blob(fake_vector("量子 计算 入门")))
-    assert brain_backlog.pick_for_deep_reading(3, now=NOW) == [ids["recent"], ids["asked"], ids["old_b"]]
+    assert brain_backlog.pick_for_deep_reading(3, question_distance=0.45, now=NOW) == [ids["recent"], ids["asked"], ids["old_b"]]
     assert backlog.queue_deep_reads(now=NOW) == 3
     assert backlog.queue_deep_reads(now=NOW) == 0  # today's number is used up
     assert {j["kind"] for j in brain.item_jobs(ids["recent"])} == {"fetch"}

@@ -81,6 +81,29 @@ def concept_merge_distance() -> float:
     return _float("RECALL_CONCEPT_MERGE_DISTANCE", 0.15)
 
 
+# The distances below, like the two above and pipeline.stages.link_threshold, are calibrated for
+# bge-m3. Another embedding model spreads its distances differently and needs its own values:
+# docs/llm-gateway.md lists the ones measured for text-embedding-3-small.
+
+def topic_match_distance() -> float:
+    """A question this close to a topic vector pulls in that topic's items.
+
+    Calibrated 2026-11-30: questions about a topic measure 0.30–0.37, unrelated topics 0.42 and more."""
+    return _float("RECALL_TOPIC_MATCH_DISTANCE", 0.40)
+
+
+def deep_question_distance() -> float:
+    """Old favourites this close to a recent question are deep-read before the others."""
+    return _float("RECALL_DEEP_QUESTION_DISTANCE", 0.45)
+
+
+def trail_distances() -> tuple[float, float, float]:
+    """(near, pair_near, pair_second): how close an item that was not deep-read must be to a
+    topic's deep-read items to hang on its trail (see trails.hangs_on)."""
+    return (_float("RECALL_TRAIL_NEAR", 0.30), _float("RECALL_TRAIL_PAIR_NEAR", 0.35),
+            _float("RECALL_TRAIL_PAIR_SECOND", 0.40))
+
+
 def deep_reads_per_day() -> int:
     """Old favourites deep-read per day (design §13.5; agreed 60 on 2026-11-30)."""
     return _int("RECALL_DEEP_PER_DAY", 60)
