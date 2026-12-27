@@ -19,7 +19,7 @@ from typing import Any, Optional
 from app.brain import config
 
 SUB_EXT_ORDER = ("json3", "srv3", "vtt", "srt", "json")
-PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "ai-zh", "en", "en-US", "en-GB", "ja")
+PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "ai-zh", "en", "en-US", "en-GB", "ai-en", "ja")
 
 
 class MediaError(RuntimeError):
@@ -56,8 +56,10 @@ def _classify(exc: Exception) -> MediaError:
 def probe(url: str, *, cookies: Optional[str] = None) -> dict[str, Any]:
     import yt_dlp
 
+    # writesubtitles: without it yt-dlp leaves Bilibili's subtitles out of the answer altogether and
+    # every video went to transcription. Nothing is written: this call only reads the metadata.
     try:
-        with yt_dlp.YoutubeDL({**_ydl_opts(cookies), "skip_download": True}) as ydl:
+        with yt_dlp.YoutubeDL({**_ydl_opts(cookies), "skip_download": True, "writesubtitles": True}) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:  # yt-dlp raises DownloadError/ExtractorError with readable text
         raise _classify(exc) from None
@@ -86,7 +88,10 @@ def metadata(info: dict[str, Any]) -> dict[str, Any]:
 
 
 def pick_subtitle(info: dict[str, Any]) -> Optional[tuple[str, dict[str, Any], str]]:
-    """Best subtitle track: (lang, format, source) or None. Manual tracks beat automatic ones."""
+    """Best subtitle track: (lang, format, source) or None. Manual tracks beat automatic ones.
+
+    A format names its address (url) or carries the text itself (data, as yt-dlp does for Bilibili).
+    Bilibili lists its AI subtitles (ai-zh, ai-en …) among the manual ones."""
     original = (info.get("language") or "").split("-")[0]
 
     def choose(tracks: dict[str, list], automatic: bool):
@@ -97,13 +102,15 @@ def pick_subtitle(info: dict[str, Any]) -> Optional[tuple[str, dict[str, Any], s
         for lang in order:
             formats = sorted(tracks[lang], key=lambda f: SUB_EXT_ORDER.index(f.get("ext"))
                              if f.get("ext") in SUB_EXT_ORDER else 99)
-            if formats and formats[0].get("ext") in SUB_EXT_ORDER and formats[0].get("url"):
+            if formats and formats[0].get("ext") in SUB_EXT_ORDER and (formats[0].get("url") or formats[0].get("data")):
                 return lang.replace("-orig", ""), formats[0]
         return None
 
     manual = choose(info.get("subtitles"), automatic=False)
     if manual:
-        return manual[0], manual[1], "platform_subtitle"
+        lang, fmt = manual
+        source = "platform_auto_subtitle" if lang.startswith("ai-") else "platform_subtitle"
+        return lang.removeprefix("ai-"), fmt, source
     auto = choose(info.get("automatic_captions"), automatic=True)
     if auto:
         return auto[0], auto[1], "platform_auto_subtitle"
@@ -156,6 +163,8 @@ def parse_subtitle(text: str, ext: str) -> list[dict]:
 def download_subtitle(fmt: dict[str, Any], *, cookies: Optional[str] = None) -> list[dict]:
     import yt_dlp
 
+    if fmt.get("data"):  # came with the metadata (Bilibili)
+        return parse_subtitle(fmt["data"], fmt.get("ext", "vtt"))
     with yt_dlp.YoutubeDL(_ydl_opts(cookies)) as ydl:
         raw = ydl.urlopen(fmt["url"]).read().decode("utf-8", errors="replace")
     return parse_subtitle(raw, fmt.get("ext", "vtt"))
