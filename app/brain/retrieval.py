@@ -11,13 +11,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable
 
+from app.brain import config
 from app.data_access import brain, brain_knowledge, brain_search
 from app.gateway import embeddings, providers
 
 RRF_K = 60
-# A question this close to a topic vector pulls in that topic's items. Calibrated 2026-11-30:
-# questions about a topic measure 0.30–0.37, unrelated topics 0.42 and more.
-TOPIC_MATCH_DISTANCE = 0.40
 # "我对 X 知道些什么", "我收藏过哪些讲 X 的", "我了解多少" … (design §13.3-8)
 RECALL_QUESTION = re.compile(r"我.{0,8}(知道|了解|收藏|看过|学过|记得|积累)")
 # A follow-up question (design §13.8): what the conversation was already about counts at half
@@ -60,7 +58,7 @@ def _topic_boost(blob: bytes, scores: dict[int, float]) -> list[dict]:
     """Items of the topics the question is about join the ranking (newest first)."""
     matched = []
     for hit in brain_search.knn_topics(blob, k=2):
-        if hit["distance"] > TOPIC_MATCH_DISTANCE:
+        if hit["distance"] > config.topic_match_distance():
             continue
         topic = brain_knowledge.get_topic(hit["topic_id"])
         if topic is None:
