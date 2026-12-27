@@ -45,7 +45,7 @@ export function DigestsPage() {
   const busy = make.isPending || waitingSince !== null;
   return (
     <Page>
-      <PageHeader title="日报和周报" subtitle={<>每天挑最值得看的新关联，每周总结收获和观点变化 · <Link to="/app/settings" className="text-accent-ink">推送时间</Link></>}
+      <PageHeader title="日报和周报" subtitle={<>每天挑最值得看的新关联，每周总结收获和观点变化 · <Link to="/app/settings" className="text-accent-ink">整理时间</Link></>}
         actions={<>
           <Button size="sm" variant="outline" disabled={busy} onClick={() => make.mutate("daily")}><Sparkles /> 生成今天的日报</Button>
           <Button size="sm" variant="outline" disabled={busy} onClick={() => make.mutate("weekly")}><CalendarDays /> 生成本周总结</Button>

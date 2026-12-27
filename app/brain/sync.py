@@ -79,9 +79,10 @@ def describe(source: dict) -> str:
 
 @handler("sync")
 def sync(job: dict):
-    source = brain_sync.get_source(int((job.get("payload") or {}).get("source_id") or 0))
-    if source is None or not source.get("enabled"):
-        return None
+    payload = job.get("payload") or {}
+    source = brain_sync.get_source(int(payload.get("source_id") or 0))
+    if source is None or not (source.get("enabled") or payload.get("manual")):
+        return None  # "manual": the owner pressed 抓取, which works with the automatic sync off
     collector = base.collectors().get((source["platform"], source["kind"]))
     if collector is None:
         return None

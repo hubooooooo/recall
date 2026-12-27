@@ -613,7 +613,7 @@ def sync_now(source_id: int):
     source = brain_sync.get_source(source_id)
     if source is None:
         raise HTTPException(404, "没有这个采集位置")
-    brain.enqueue_job("sync", payload={"source_id": source_id})
+    brain.enqueue_job("sync", payload={"source_id": source_id, "manual": True})
     return ok({"queued": True})
 
 

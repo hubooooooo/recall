@@ -54,7 +54,7 @@ function Gate({ children }: { children: React.ReactNode }) {
       const pair = location.hash.match(/^#pair=([\w.-]+)$/);
       if (pair) {
         history.replaceState(null, "", location.pathname + location.search);
-        try { await api("/pair", { method: "POST", body: { code: pair[1] } }); toast("配对成功"); }
+        try { await api("/pair", { method: "POST", body: { code: pair[1] } }); }
         catch (err) { toast((err as Error).message); }
       } else {
         await fetch("/api/session", { method: "POST", credentials: "same-origin" }).catch(() => {});
@@ -69,10 +69,9 @@ function Gate({ children }: { children: React.ReactNode }) {
       <div className="grid h-full place-items-center px-6">
         <div className="max-w-sm text-center">
           <Logo pixel={1.5} className="mx-auto size-12 rounded-2xl" />
-          <h1 className="mt-5 text-xl font-semibold">这台设备还没有配对</h1>
+          <h1 className="mt-5 text-xl font-semibold">请从 Recall 应用打开</h1>
           <p className="mt-3 text-[14px] leading-relaxed text-muted">
-            在运行 Recall 的电脑上执行 <code className="rounded bg-black/[0.05] px-1">python scripts/recall_pair.py</code>，
-            用生成的链接打开；或在已配对的设备上「设置 → 配对其他设备」生成链接。
+            这个浏览器还没有登录。双击 Recall 应用（已经开着就点一下它的程序坞图标），会自动登录并打开这个页面。
           </p>
         </div>
       </div>

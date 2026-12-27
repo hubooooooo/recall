@@ -1,8 +1,8 @@
 import { Suspense, useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Ellipsis, Plus, Search, Trash2 } from "lucide-react";
+import { Ellipsis, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { AddLinkDialog } from "@/components/AddLink";
 import { CommandMenu } from "@/components/CommandMenu";
 import { PageError } from "@/components/PageError";
@@ -10,6 +10,7 @@ import { ItemDrawer } from "@/components/ItemDrawer";
 import { Logo } from "@/components/Logo";
 import { Tooltip } from "@/components/ui/tooltip";
 import { chatsKey, moveLocalChats, newChatId, removeChat, useChatList } from "@/lib/chats";
+import { grabAll } from "@/lib/grab";
 import { MORE_PAGES, NAV, SYSTEM, TABS, WORK } from "@/lib/nav";
 import { cn } from "@/lib/utils";
 
@@ -51,6 +52,7 @@ export function AppShell() {
               className="grid size-9 shrink-0 place-items-center rounded-[10px] border border-line bg-panel text-muted hover:border-line-strong hover:text-ink"><Plus className="size-4" /></button>
           </Tooltip>
         </div>
+        <GrabButton />
         <nav className="mt-3 space-y-0.5 px-3">
           {NAV.map(({ to, label, icon: Icon }) => <NavLink key={to} to={to} className={navItem}><Icon className="size-4" /> {label}</NavLink>)}
         </nav>
@@ -77,6 +79,28 @@ export function AppShell() {
       <CommandMenu open={searchOpen} onOpenChange={setSearchOpen} onAddLink={() => setAddOpen(true)} />
       <AddLinkDialog open={addOpen} onOpenChange={setAddOpen} />
       <ItemDrawer />
+    </div>
+  );
+}
+
+/** 抓取一下: new favourites from every platform, without leaving the page. */
+function GrabButton() {
+  const navigate = useNavigate();
+  const client = useQueryClient();
+  const grab = useMutation({
+    mutationFn: grabAll,
+    onSuccess: () => {
+      toast("开始抓取，读到的新收藏会陆续出现", { action: { label: "看进度", onClick: () => navigate("/app/sources") } });
+      setTimeout(() => client.invalidateQueries({ queryKey: ["sources"] }), 8000);
+    },
+    onError: (e) => toast((e as Error).message),
+  });
+  return (
+    <div className="px-3 pt-1.5">
+      <button type="button" disabled={grab.isPending} onClick={() => grab.mutate()}
+        className="flex h-9 w-full items-center justify-center gap-2 rounded-[10px] bg-ink text-sm text-white hover:opacity-90 disabled:opacity-60">
+        <RefreshCw className={cn("size-4", grab.isPending && "animate-spin")} /> 抓取一下
+      </button>
     </div>
   );
 }
