@@ -6,11 +6,12 @@ Transcription order since the lightweight rework: platform subtitles → cloud S
 that serves chat and embeddings can serve it: ``RECALL_STT_BASE_URL`` plus
 ``RECALL_STT_API_KEY`` (falls back to ``RELAY_API_KEY``).
 
-The original container is uploaded as-is; ffmpeg only steps in when the file
-exceeds the upload limit (chunked, with time offsets) or the API rejects the
-format (converted once and retried). Failures are classified MediaError and are
-never permanent: auth, rate limit, timeout and outage all just retry or fall
-back to local whisper.
+Short audio is uploaded in its original container. Audio longer than one chunk
+(``RECALL_STT_CHUNK_SECONDS``), or over the upload limit, is cut by ffmpeg into small
+compressed pieces whose times are shifted back; a piece that fails is retried on its
+own first. A piece the API rejects is converted to wav once and retried. Failures are
+classified MediaError and are never permanent: auth, rate limit, timeout and outage
+all just retry or fall back to local whisper.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import math
 import os
 import re
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -29,7 +31,15 @@ from app.brain.pipeline.media import MediaError
 log = logging.getLogger("app.brain.stt")
 
 DEFAULT_MAX_UPLOAD_MB = 24.0  # OpenAI-compatible endpoints commonly reject larger uploads
-CHUNK_SECONDS = 600  # 10 minutes of 16 kHz mono wav ≈ 19 MB, under the default limit
+# A relay drops a request that stays unanswered for too long. Measured 2026-12-27 (whisper-1):
+# 300 s of audio came back in 23 s, 600 s was cut off after 42 s.
+DEFAULT_CHUNK_SECONDS = 300
+MIN_TAIL_SECONDS = 15  # a shorter rest stays with the piece before it (APIs reject near-empty audio)
+RETRY_WAITS = (3.0, 10.0)  # seconds before a failed piece is sent again
+
+
+class _Retryable(MediaError):
+    """The endpoint may well answer the same upload a moment later."""
 
 
 def _base() -> str:
@@ -58,6 +68,14 @@ def _max_upload_mb() -> float:
         return DEFAULT_MAX_UPLOAD_MB
 
 
+def _chunk_seconds() -> int:
+    try:
+        value = int((os.getenv("RECALL_STT_CHUNK_SECONDS") or "").strip() or DEFAULT_CHUNK_SECONDS)
+    except ValueError:
+        return DEFAULT_CHUNK_SECONDS
+    return value if value > 0 else DEFAULT_CHUNK_SECONDS
+
+
 def configured() -> bool:
     """Cloud STT is worth trying whenever an endpoint and a key are set."""
     return bool(_base() and _api_key())
@@ -73,12 +91,13 @@ def transcribe_file(path: Path) -> tuple[list[dict], str]:
 
     Raises MediaError on every failure; nothing here is permanent.
     """
-    parts = _split_if_big(path)
+    parts = _split_if_long(path)
     segments: list[dict] = []
     language = ""
     try:
         for part, offset in parts:
-            data = _post(part)
+            # One upload has nothing paid before it: the job's own retry (or whisper) handles it.
+            data = _post_piece(part) if len(parts) > 1 else _post(part)
             language = language or str(data.get("language") or "")
             segments.extend(_segments(data, offset))
     finally:
@@ -104,6 +123,17 @@ def _segments(data: dict[str, Any], offset: float) -> list[dict]:
     return out
 
 
+def _post_piece(path: Path) -> dict[str, Any]:
+    """One piece of a longer audio: retried here, so the pieces before it are not paid for again."""
+    for wait in RETRY_WAITS:
+        try:
+            return _post(path)
+        except _Retryable as exc:
+            log.warning("cloud STT piece %s failed, retrying in %.0f s: %s", path.name, wait, exc)
+            time.sleep(wait)
+    return _post(path)
+
+
 def _post(path: Path, *, retried: bool = False) -> dict[str, Any]:
     import httpx
 
@@ -122,17 +152,17 @@ def _post(path: Path, *, retried: bool = False) -> dict[str, Any]:
                 timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
             )
     except httpx.TimeoutException as exc:
-        raise MediaError(f"云端转写超时（{timeout:.0f} 秒）：稍后自动重试") from exc
+        raise _Retryable(f"云端转写超时（{timeout:.0f} 秒）：稍后自动重试") from exc
     except httpx.TransportError as exc:
-        raise MediaError(f"云端转写连不上：{type(exc).__name__}") from exc
+        raise _Retryable(f"云端转写连不上：{type(exc).__name__}") from exc
     status = resp.status_code
     body = (resp.text or "")[:200]
     if status in (401, 403):
         raise MediaError("云端转写鉴权失败：检查 RECALL_STT_API_KEY（或 RELAY_API_KEY）是否正确")
     if status == 429:
-        raise MediaError("云端转写被限流：稍后自动重试")
+        raise _Retryable("云端转写被限流：稍后自动重试")
     if status >= 500 or status in (408, 529):
-        raise MediaError("云端转写服务暂时不可用：稍后自动重试")
+        raise _Retryable("云端转写服务暂时不可用：稍后自动重试")
     if status >= 400:
         if not retried:  # e.g. "format not supported": convert once and try again
             converted = _to_upload_wav(path)
@@ -144,7 +174,7 @@ def _post(path: Path, *, retried: bool = False) -> dict[str, Any]:
     try:
         data = resp.json()
     except ValueError as exc:
-        raise MediaError("云端转写返回了无法解析的内容") from exc
+        raise _Retryable("云端转写返回了无法解析的内容") from exc
     return data if isinstance(data, dict) else {}
 
 
@@ -164,7 +194,7 @@ def _duration(path: Path) -> Optional[float]:
     """Media duration read from ffmpeg's own stderr ("Duration: HH:MM:SS.xx").
 
     imageio-ffmpeg ships only the ffmpeg binary, so ffprobe cannot be assumed on a
-    slim install; without a duration the big-file chunking would silently give up.
+    slim install; without a duration the chunking would silently give up.
     """
     try:
         proc = subprocess.run([config.bin_path("ffmpeg"), "-hide_banner", "-i", str(path)],
@@ -178,29 +208,35 @@ def _duration(path: Path) -> Optional[float]:
     return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
 
-def _split_if_big(path: Path) -> list[tuple[Path, float]]:
-    """Small files upload as one; big ones are cut into CHUNK_SECONDS wav pieces with offsets."""
-    limit = _max_upload_mb() * 1024 * 1024
-    if path.stat().st_size <= limit:
-        return [(path, 0.0)]
+def _split_if_long(path: Path) -> list[tuple[Path, float]]:
+    """[(file, time offset)]: the file itself when it fits one upload, else pieces of one chunk each."""
+    small = path.stat().st_size <= _max_upload_mb() * 1024 * 1024
     duration = _duration(path)
     if not duration:
         return [(path, 0.0)]  # unknown timeline: try the one upload and let the API decide
-    count = max(1, math.ceil(duration / CHUNK_SECONDS))
+    step = _chunk_seconds()
+    count = max(1, math.ceil((duration - MIN_TAIL_SECONDS) / step))
+    if small and count == 1:
+        return [(path, 0.0)]
     parts: list[tuple[Path, float]] = []
     try:
         for i in range(count):
-            start = i * CHUNK_SECONDS
-            out = config.tmp_dir() / f"stt_{uuid.uuid4().hex}_{i}.wav"
+            start = i * step
+            out = config.tmp_dir() / f"stt_{uuid.uuid4().hex}_{i}.m4a"
+            length = ["-t", str(step)] if i < count - 1 else []  # the last piece runs to the end
             try:
-                subprocess.run([config.bin_path("ffmpeg"), "-y", "-loglevel", "error", "-i", str(path),
-                                "-ss", str(start), "-t", str(CHUNK_SECONDS), "-ar", "16000", "-ac", "1", str(out)],
+                # 16 kHz mono is what whisper listens to; 48 kbit/s keeps 5 minutes under 2 MB.
+                subprocess.run([config.bin_path("ffmpeg"), "-y", "-loglevel", "error", "-ss", str(start),
+                                "-i", str(path), *length, "-vn", "-ar", "16000", "-ac", "1",
+                                "-c:a", "aac", "-b:a", "48k", str(out)],
                                check=True, capture_output=True, timeout=1800)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
                 out.unlink(missing_ok=True)
                 raise MediaError(f"云端转写切块失败：{type(exc).__name__}") from exc
-            if out.exists() and out.stat().st_size > 0:
+            if (_duration(out) or 0.0) >= 0.5:
                 parts.append((out, float(start)))
+            else:  # no sound in it: the picture of a video can run on after its sound has ended
+                out.unlink(missing_ok=True)
     except Exception:
         for part, _ in parts:
             part.unlink(missing_ok=True)

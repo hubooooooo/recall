@@ -1,6 +1,7 @@
 """Pipeline stages end to end with stubbed media, embeddings and model calls."""
 import hashlib
 import json
+import re
 import struct
 import subprocess
 import uuid
@@ -406,6 +407,7 @@ def test_stt_chunks_big_files_and_offsets_their_segments(monkeypatch, tmp_path):
     from app.brain.pipeline import stt
 
     _stt_on(monkeypatch)
+    monkeypatch.setenv("RECALL_STT_CHUNK_SECONDS", "600")
     big = tmp_path / "big.m4a"
     big.write_bytes(b"x" * (int(stt.DEFAULT_MAX_UPLOAD_MB) * 1024 * 1024 + 1))
     monkeypatch.setattr(stt, "_duration", lambda p: 1300.0)  # 25 min -> chunks at 0, 600, 1200
@@ -424,6 +426,143 @@ def test_stt_chunks_big_files_and_offsets_their_segments(monkeypatch, tmp_path):
     assert lang == "zh" and len(posted) == 3
     assert [(s["start"], s["text"]) for s in segments] == [(0.5, "第1块"), (600.5, "第2块"), (1200.5, "第3块")]
     assert not any(Path(config.tmp_dir()).glob("stt_*"))  # chunk files cleaned up
+
+
+def _long_audio(monkeypatch, tmp_path, duration, piece_seconds=lambda start: 300.0):
+    """A small file that lasts `duration` seconds, with ffmpeg stubbed out.
+
+    Returns (module, file, ffmpeg commands, waits between retries)."""
+    from app.brain.pipeline import stt
+
+    _stt_on(monkeypatch)
+    monkeypatch.delenv("RECALL_STT_CHUNK_SECONDS", raising=False)
+    src = tmp_path / "long.m4a"
+    src.write_bytes(b"m4a")
+    commands, waits, lengths = [], [], {src: duration}
+
+    def fake_ffmpeg(cmd, **kw):
+        commands.append(cmd)
+        out = Path(cmd[-1])
+        out.write_bytes(b"audio")
+        if "-ss" in cmd:
+            lengths[out] = piece_seconds(int(cmd[cmd.index("-ss") + 1]))
+        return subprocess.CompletedProcess(cmd, 0)
+    monkeypatch.setattr(stt.subprocess, "run", fake_ffmpeg)
+    monkeypatch.setattr(stt, "_duration", lambda p: lengths.get(p))
+    monkeypatch.setattr(stt.time, "sleep", waits.append)
+    return stt, src, commands, waits
+
+
+@pytest.fixture
+def stt_answers():
+    """Serve /audio/transcriptions from answer(file name, how often it was sent); returns the names sent."""
+    from app.gateway import providers
+
+    def serve(answer):
+        sent = []
+
+        def handle(request):
+            name = re.search(rb'filename="([^"]+)"', request.content).group(1).decode()
+            sent.append(name)
+            return answer(name, sent.count(name))
+        providers.set_transport_factory(lambda: httpx.MockTransport(handle))
+        return sent
+    yield serve
+    providers.set_transport_factory(None)
+
+
+def _heard(name):
+    return httpx.Response(200, json={"language": "zh", "segments": [{"start": 1.0, "end": 2.0, "text": name[-5:]}]})
+
+
+def _piece_numbers(names):
+    return [int(re.search(r"_(\d+)\.m4a$", n).group(1)) for n in names]
+
+
+def test_stt_cuts_long_audio_even_when_the_file_is_small(monkeypatch, tmp_path, stt_answers):
+    """30 minutes of m4a is under 15 MB, but one upload takes longer than a relay waits (2026-12-27)."""
+    stt, src, commands, _ = _long_audio(monkeypatch, tmp_path, 1777.0)
+    sent = stt_answers(lambda name, nth: _heard(name))
+    segments, lang = stt.transcribe_file(src)
+    assert lang == "zh" and _piece_numbers(sent) == [0, 1, 2, 3, 4, 5]
+    assert [(s["start"], s["end"]) for s in segments] == [(i * 300 + 1.0, i * 300 + 2.0) for i in range(6)]
+    assert [c[c.index("-ss") + 1] for c in commands] == ["0", "300", "600", "900", "1200", "1500"]
+    assert all(c[c.index("-t") + 1] == "300" for c in commands[:-1])
+    assert "-t" not in commands[-1]  # the last piece runs to the end, whatever the header said
+    assert src.exists() and not any(Path(config.tmp_dir()).glob("stt_*"))
+
+
+@pytest.mark.parametrize("duration, setting, pieces", [
+    (300.0, None, 0), (310.0, None, 0),  # one upload, the original file
+    (320.0, None, 2), (905.0, None, 3), (920.0, None, 4),  # a short rest stays with the piece before it
+    (900.0, "240", 4), (900.0, "abc", 3), (900.0, "0", 3),  # an unusable setting means the default
+    (None, None, 0),  # unknown duration: the one upload, as before
+])
+def test_stt_piece_count_follows_the_duration(monkeypatch, tmp_path, stt_answers, duration, setting, pieces):
+    stt, src, commands, _ = _long_audio(monkeypatch, tmp_path, duration)
+    if setting is not None:
+        monkeypatch.setenv("RECALL_STT_CHUNK_SECONDS", setting)
+    sent = stt_answers(lambda name, nth: _heard(name))
+    stt.transcribe_file(src)
+    assert len(commands) == pieces
+    assert _piece_numbers(sent) == list(range(pieces)) if pieces else sent == ["long.m4a"]
+
+
+def test_stt_resends_only_the_piece_that_failed(monkeypatch, tmp_path, stt_answers):
+    stt, src, _, waits = _long_audio(monkeypatch, tmp_path, 900.0)
+
+    def answer(name, nth):
+        if name.endswith("_1.m4a") and nth == 1:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        if name.endswith("_1.m4a") and nth == 2:
+            return httpx.Response(503, text="busy")
+        return _heard(name)
+    sent = stt_answers(answer)
+    segments, _ = stt.transcribe_file(src)
+    assert _piece_numbers(sent) == [0, 1, 1, 1, 2]
+    assert [s["start"] for s in segments] == [1.0, 301.0, 601.0]
+    assert waits == list(stt.RETRY_WAITS)
+    assert not any(Path(config.tmp_dir()).glob("stt_*"))
+
+
+@pytest.mark.parametrize("status, tries", [(503, 3), (401, 1)])  # a wrong key is not worth a second try
+def test_stt_gives_up_on_a_piece_and_cleans_up(monkeypatch, tmp_path, stt_answers, status, tries):
+    stt, src, _, _ = _long_audio(monkeypatch, tmp_path, 900.0)
+    sent = stt_answers(lambda name, nth: httpx.Response(status, text="no")
+                       if name.endswith("_1.m4a") else _heard(name))
+    with pytest.raises(media.MediaError) as exc:
+        stt.transcribe_file(src)
+    assert not exc.value.permanent
+    assert _piece_numbers(sent) == [0] + [1] * tries  # nothing after the failed piece is sent
+    assert src.exists() and not any(Path(config.tmp_dir()).glob("stt_*"))
+
+
+def test_stt_leaves_retrying_a_single_upload_to_the_job(monkeypatch, tmp_path, stt_answers):
+    stt, src, _, waits = _long_audio(monkeypatch, tmp_path, 60.0)
+    sent = stt_answers(lambda name, nth: httpx.Response(503, text="down"))
+    with pytest.raises(media.MediaError):
+        stt.transcribe_file(src)
+    assert sent == ["long.m4a"] and not waits
+
+
+def test_stt_sends_a_rejected_piece_again_as_wav(monkeypatch, tmp_path, stt_answers):
+    stt, src, _, waits = _long_audio(monkeypatch, tmp_path, 600.0)
+    sent = stt_answers(lambda name, nth: _heard(name) if name.endswith(".wav")
+                       else httpx.Response(400, text="format not supported"))
+    segments, _ = stt.transcribe_file(src)
+    assert [Path(n).suffix for n in sent] == [".m4a", ".wav", ".m4a", ".wav"] and not waits
+    assert [s["start"] for s in segments] == [1.0, 301.0]
+    assert not any(Path(config.tmp_dir()).glob("stt_*"))
+
+
+def test_stt_skips_pieces_after_the_sound_has_ended(monkeypatch, tmp_path, stt_answers):
+    """A video whose picture runs on after its sound: ffmpeg writes files with nothing in them."""
+    stt, src, commands, _ = _long_audio(monkeypatch, tmp_path, 900.0,
+                                        piece_seconds=lambda start: 300.0 if start == 0 else None)
+    sent = stt_answers(lambda name, nth: _heard(name))
+    segments, _ = stt.transcribe_file(src)
+    assert len(commands) == 3 and _piece_numbers(sent) == [0] and len(segments) == 1
+    assert not any(Path(config.tmp_dir()).glob("stt_*"))
 
 
 def test_stt_duration_comes_from_ffmpeg_stderr_without_ffprobe(monkeypatch, tmp_path):
