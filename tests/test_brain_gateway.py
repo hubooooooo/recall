@@ -4,6 +4,7 @@ import os
 import stat
 import sys
 import uuid
+from pathlib import Path
 
 import httpx
 import pytest
@@ -261,6 +262,23 @@ def test_config_file_overrides_claude_cli_defaults(relay_config, monkeypatch):
     monkeypatch.setenv("RECALL_LLM_CLAUDE_CLI", "0")
     gcfg.reset_config_cache()
     assert "claude-cli-sonnet" not in gcfg.get_config().models
+
+
+def test_aihubmix_config_reads_favourites_cheaply_and_answers_on_the_strong_model(monkeypatch):
+    """Reading and linking run once or more per favourite; answers and pages run when the owner looks."""
+    monkeypatch.delenv("LLM_CONFIG_JSON", raising=False)
+    monkeypatch.delenv("RECALL_LLM_CLAUDE_CLI", raising=False)
+    monkeypatch.setenv("LLM_CONFIG_FILE", str(Path(__file__).parents[1] / "config" / "llm_models.aihubmix.json"))
+    gcfg.reset_config_cache()
+    try:
+        cfg = gcfg.get_config()
+        first = {task: [m.model for m in cfg.task_chain(task, "strong")] for task in gcfg.BRAIN_TASKS}
+    finally:
+        gcfg.reset_config_cache()
+    cheap = {task for task, chain in first.items() if chain[0] == "claude-haiku-5-5"}
+    assert cheap == {"brain_extract", "brain_link"}
+    assert {chain[0] for task, chain in first.items() if task not in cheap} == {"claude-sonnet-4-6"}
+    assert all(len(chain) > 1 for chain in first.values())  # each has a fallback
 
 
 class Summary(BaseModel):
