@@ -976,6 +976,62 @@ def test_entries_beyond_the_limit_are_dropped_not_the_whole_answer():
     assert (limits["points"]["maxItems"], limits["actions"]["maxItems"]) == (8, 3)  # the model is still told
 
 
+@pytest.fixture
+def fake_whisper(monkeypatch, tmp_path):
+    """whisper-cli as a function: run(lines, language its sample is heard as, seconds of audio,
+    lines without context) -> (result, commands)."""
+    import wave
+
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
+
+    def run(lines, heard="zh", seconds=60, retried=()):
+        wav, commands = tmp_path / "a.wav", []
+        with wave.open(str(wav), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(bytes(2 * 16000 * seconds))
+
+        def cli(cmd, **kwargs):
+            commands.append(cmd)
+            if "-dl" in cmd:
+                with wave.open(cmd[cmd.index("-f") + 1]) as sample:
+                    assert sample.getnframes() == 30 * 16000
+                return subprocess.CompletedProcess(cmd, 0, "", f"auto-detected language: {heard} (p = 0.99)" if heard else "?")
+            Path(cmd[cmd.index("-of") + 1]).with_suffix(".json").write_text(json.dumps({
+                "result": {"language": cmd[cmd.index("-l") + 1]},
+                "transcription": [{"offsets": {"from": i * 1000, "to": i * 1000 + 900}, "text": t}
+                                  for i, t in enumerate(retried if "-mc" in cmd else lines)]}))
+            return subprocess.CompletedProcess(cmd, 0)
+        monkeypatch.setattr(media.subprocess, "run", cli)
+        result = media.transcribe_wav(wav)
+        assert [p.name for p in tmp_path.iterdir() if p.suffix in (".wav", ".json")] == ["a.wav"]  # nothing left behind
+        return result, commands
+    return run
+
+
+@pytest.mark.parametrize("heard, seconds, language, runs", [
+    ("zh", 60, "zh", 2),     # three places decide, not an opening in another language
+    ("", 60, "auto", 2),     # no answer: whisper decides as before
+    ("zh", 20, "auto", 1)])  # too short to sample
+def test_whisper_is_told_the_language_heard_across_the_recording(fake_whisper, heard, seconds, language, runs):
+    (segments, lang), commands = fake_whisper(["大家好"], heard, seconds)
+    assert (len(commands), commands[-1][commands[-1].index("-l") + 1]) == (runs, language)
+    assert (segments, lang) == ([{"start": 0.0, "end": 0.9, "text": "大家好"}], language)
+
+
+def test_a_transcript_stuck_on_one_line_is_done_again_without_context(fake_whisper):
+    stuck = ["开头"] + ["我给你吃了"] * 10
+    (segments, _), commands = fake_whisper(["对"] * 9 + ["好"])
+    assert len(segments) == 10 and len(commands) == 2  # people do say 对对对
+    (segments, lang), commands = fake_whisper(stuck, retried=["开头", "听清楚了"])
+    assert [s["text"] for s in segments] == ["开头", "听清楚了"] and lang == "zh"
+    assert "-mc" not in commands[-2] and commands[-1][commands[-1].index("-mc") + 1] == "0"
+    with pytest.raises(media.MediaError, match="陷入重复") as exc:
+        fake_whisper(stuck, retried=stuck)
+    assert not exc.value.permanent
+
+
 def test_missing_whisper_waits_instead_of_failing(env, monkeypatch, tmp_path):
     uid, _ = env
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,

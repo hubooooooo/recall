@@ -73,3 +73,29 @@ def test_bilibili_transcription_uses_the_collection_browser(monkeypatch, tmp_pat
         monkeypatch.setattr(page_media, "bilibili_audio", needs_login)
         with pytest.raises(jobs.Permanent, match="登录"):
             stages.transcribe({"item_id": item["id"]})
+
+
+def test_a_video_page_that_moves_on_to_another_page_still_gives_its_audio(monkeypatch, tmp_path):
+    """A documentary's video page opens its bangumi page after about two seconds (2026-12-28)."""
+    import contextlib
+
+    errors = pytest.importorskip("playwright.sync_api")
+    answers = [None, errors.Error("Page.evaluate: Execution context was destroyed, most likely because of a navigation"),
+               None, {"result": {"video_info": {"dash": {"audio": [{"id": 1, "baseUrl": "https://cdn/a.m4s"}]}}}}]
+
+    class Page:
+        on = goto = wait_for_timeout = lambda self, *args, **kwargs: None
+
+        def evaluate(self, script):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    class Context:
+        new_page = staticmethod(Page)
+    monkeypatch.setattr(page_media.browser, "available", lambda: True)
+    monkeypatch.setattr(page_media.browser, "session", lambda: contextlib.nullcontext(Context()))
+    monkeypatch.setattr(page_media.config, "tmp_dir", lambda: tmp_path)
+    monkeypatch.setattr(page_media, "_download_in_page", lambda page, urls, dest: dest.write_text(urls[0]))
+    assert page_media.bilibili_audio("https://www.bilibili.com/video/BV1").read_text() == "https://cdn/a.m4s"
