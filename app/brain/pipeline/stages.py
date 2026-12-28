@@ -13,7 +13,7 @@ from typing import Optional
 from app.brain import actions, knowledge, llm
 from app.brain.collectors import browser, ego
 from app.brain.jobs import Deferred, Permanent, handler
-from app.brain.pipeline import chunk, media, stt
+from app.brain.pipeline import chunk, correct, media, stt
 from app.brain.schemas import Insight, LinkResult, PartNotes
 from app.data_access import brain, brain_knowledge, brain_search
 from app.gateway import embeddings  # noqa: F401 - tests patch stages.embeddings
@@ -255,12 +255,13 @@ def transcribe(job: dict):
         else:
             with browser.cookies_file(item["platform"]) as cookies:
                 src = media.download_audio_file(item["canonical_url"], cookies=cookies)
-        segments, lang = [], ""
+        segments, lang, source = [], "", "asr"
         if media.whisper_installed():
             wav = media.to_wav(src)
             src = None
             try:
                 segments, lang = media.transcribe_wav(wav)  # nothing heard: not worth paying for a second opinion
+                source = correct.LOCAL
             except media.MediaError as exc:
                 if not stt.configured() or job.get("lane") == "backlog":
                     raise  # the daily batch never turns to the paid cloud by itself
@@ -299,7 +300,7 @@ def transcribe(job: dict):
             wav.unlink(missing_ok=True)
     if not segments:
         raise Permanent("转写结果为空（可能是纯音乐或没有人声）")
-    brain.save_content(item["id"], transcript=segments, transcript_source="asr")
+    brain.save_content(item["id"], transcript=segments, transcript_source=source)
     fields = {"lang": lang} if lang else {}
     if not (brain.get_item(item["id"]) or {}).get("duration_s"):  # re-read: the audio step may have set it
         fields["duration_s"] = segments[-1]["end"]
@@ -379,6 +380,7 @@ def _understood(job: dict, system: str, head: str, text: str) -> tuple[Insight, 
 @handler("understand")
 def understand(job: dict):
     item = _item(job)
+    correct.run(job, item)
     text = source_text(item["id"])
     if len(text.strip()) < 20:
         raise Permanent("没有可理解的内容")

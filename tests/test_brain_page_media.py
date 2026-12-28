@@ -66,7 +66,7 @@ def test_bilibili_transcription_uses_the_collection_browser(monkeypatch, tmp_pat
     with user_scope("u-" + uuid.uuid4().hex):
         item, _ = brain.upsert_item(platform="bilibili", external_id="BV1", canonical_url="https://www.bilibili.com/video/BV1")
         assert stages.transcribe({"item_id": item["id"]}) == "understand"
-        assert brain.get_content(item["id"])["transcript_source"] == "asr" and not src.exists()
+        assert brain.get_content(item["id"])["transcript_source"] == "asr_local" and not src.exists()
 
         def needs_login(url):
             raise page_media.PageMediaError("采集浏览器还没有登录 B 站", needs_login=True)

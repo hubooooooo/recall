@@ -15,8 +15,8 @@ import pytest
 from app import db
 from app.brain import config, jobs, llm
 from app.brain.collectors import ego
-from app.brain.pipeline import chunk, media, stages
-from app.brain.schemas import Insight, LinkResult, PartNotes
+from app.brain.pipeline import chunk, correct, media, stages
+from app.brain.schemas import Insight, LinkResult, PartNotes, TranscriptFixes
 from app.brain.worker import Worker
 from app.data_access import brain, brain_knowledge, brain_search, user_scope
 
@@ -164,7 +164,9 @@ def env(monkeypatch):
 
     def fake_llm(task, system, user, model, *, lane="realtime", timeout=None):
         calls.append({"task": task, "system": system, "user": user, "lane": lane})
-        if model is Insight:
+        if model is TranscriptFixes:
+            value = TranscriptFixes()
+        elif model is Insight:
             rag = "RAG" in user
             value = Insight(summary_zh="讲 RAG 检索增强生成" if rag else "讲复利", points=["RAG 先检索再生成" if rag else "复利"],
                             concepts=["RAG"] if rag else ["复利"], category="ai" if rag else "life",
@@ -428,7 +430,8 @@ def test_local_whisper_goes_first_and_nothing_is_paid(env, whisper_and_cloud):
     whisper(lambda path: ([{"start": 0, "end": 3, "text": "这是本地转写直接写出来的一段足够长的字幕内容"}], "zh"))
     Worker(env[0]).drain()
     assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
-    assert brain.get_content(item_id)["transcript"][0]["text"].startswith("这是本地转写")
+    content = brain.get_content(item_id)
+    assert content["transcript"][0]["text"].startswith("这是本地转写") and content["transcript_source"] == "asr"
     assert not requests and not wav.exists()
 
 
@@ -851,7 +854,7 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
     monkeypatch.setattr(media, "whisper_installed", lambda: True)
     monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "大家好今天讲剪辑"}], "zh"))
     assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"
-    assert brain.get_content(item["id"])["transcript_source"] == "asr"
+    assert brain.get_content(item["id"])["transcript_source"] == "asr_local"
     assert (brain.get_item(item["id"])["title"], brain.get_item(item["id"])["duration_s"]) == ("AI 剪辑经验", 61.0)
 
     monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": True, "saved": None, "desc": ""})
@@ -974,6 +977,104 @@ def test_entries_beyond_the_limit_are_dropped_not_the_whole_answer():
             Insight.model_validate({**many, **broken})
     limits = Insight.model_json_schema()["properties"]
     assert (limits["points"]["maxItems"], limits["actions"]["maxItems"]) == (8, 3)  # the model is still told
+
+
+# ------------------------------------------------------------------ correcting a local transcript
+
+HEARD = ["今天讲 Cloud 3.5 的产言", "他说的是产言", "没有听错的一行"]
+
+
+@pytest.fixture
+def heard(env, monkeypatch):
+    """An item just transcribed locally: (item id, answer(replies), the pieces the model was sent).
+    A reply is a list of (line, wrong, right), or an exception."""
+    item_id = share("https://youtu.be/heard", "产研访谈")
+    brain.update_item(item_id, lang="zh")
+    brain.save_content(item_id, transcript=[{"start": i, "end": i + 1, "text": t} for i, t in enumerate(HEARD)],
+                       transcript_source=correct.LOCAL, raw_meta={"note": "备注"})
+    sent, replies = [], []
+
+    def run(task, system, user, model, *, lane="realtime", timeout=None):
+        sent.append({"task": task, "user": user, "lane": lane})
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return llm.LLMResult(TranscriptFixes(fixes=[{"n": n, "wrong": w, "right": r} for n, w, r in reply]), "m", 1)
+    monkeypatch.setattr(llm, "run", run)
+    return item_id, replies, sent
+
+
+def _correct(item_id, job=None):
+    correct.run(job or {"item_id": item_id, "lane": "backlog"}, brain.get_item(item_id))
+    content = brain.get_content(item_id)
+    return [s["text"] for s in content["transcript"]], content
+
+
+def test_misheard_words_are_corrected_once_and_the_original_is_kept(heard):
+    item_id, replies, sent = heard
+    replies.append([(0, "Cloud 3.5", "Claude 3.5"), (0, "产言", "产研"), (1, "产言", "产研")])
+    texts, content = _correct(item_id)
+    assert texts == ["今天讲 Claude 3.5 的产研", "他说的是产研", "没有听错的一行"]
+    assert [(s["start"], s["end"]) for s in content["transcript"]] == [(0, 1), (1, 2), (2, 3)]
+    assert content["raw_meta"] == {"note": "备注", "asr_original": {"0": HEARD[0], "1": HEARD[1]}}
+    assert content["transcript_source"] == "asr"
+    [call] = sent
+    assert (call["task"], call["lane"]) == ("brain_correct", "backlog")
+    assert "标题：产研访谈" in call["user"] and "1|他说的是产言" in call["user"]
+    assert _correct(item_id)[0] == texts and len(sent) == 1  # read again: not corrected (or paid) again
+
+
+@pytest.mark.parametrize("fix", [
+    (0, "不在这行", "随便"), (9, "产言", "产研"), (-1, "没有听错", "听错"), (1, "言", "研"), (1, "产言", ""), (1, "", "产研"),
+    (1, "产言", "产研，另外他还补充了很多原文里并没有说过的内容")])
+def test_a_correction_that_does_not_fit_its_line_is_dropped(heard, fix):
+    item_id, replies, _ = heard
+    replies.append([fix])
+    texts, content = _correct(item_id)
+    assert texts == HEARD and content["raw_meta"]["asr_original"] == {}
+
+
+def test_only_local_chinese_transcripts_are_corrected(heard):
+    item_id, _, sent = heard
+    brain.update_item(item_id, lang="en")
+    assert _correct(item_id)[0] == HEARD
+    brain.update_item(item_id, lang="zh")
+    for source in ("asr", "platform_subtitle", "platform_auto_subtitle"):
+        brain.save_content(item_id, transcript_source=source)
+        assert _correct(item_id)[0] == HEARD
+    assert not sent
+
+
+@pytest.mark.parametrize("kind", ["failed", "schema"])
+def test_a_piece_that_cannot_be_corrected_keeps_its_words(heard, monkeypatch, kind):
+    item_id, replies, sent = heard
+    monkeypatch.setattr(correct, "PIECE_CHARS", 1)  # a piece per line
+    replies += [llm.BrainLLMError(kind), [(1, "产言", "产研"), (0, "产言", "产研")], []]  # line 0 is not in piece 1
+    texts, content = _correct(item_id)
+    assert texts == [HEARD[0], "他说的是产研", HEARD[2]] and content["transcript_source"] == "asr"
+    assert len(sent) == 3
+
+
+def test_a_correction_cut_short_by_the_quota_goes_on_where_it_stopped(heard, monkeypatch):
+    item_id, replies, sent = heard
+    monkeypatch.setattr(correct, "PIECE_CHARS", 1)
+    brain.enqueue_job("understand", item_id=item_id, lane="backlog")
+    job = next(j for j in brain.item_jobs(item_id) if j["kind"] == "understand")
+    replies += [[(0, "产言", "产研")], llm.BrainLLMError("quota")]
+    with pytest.raises(llm.BrainLLMError):
+        _correct(item_id, {**job, "item_id": item_id, "lane": "backlog"})
+    assert brain.get_content(item_id)["transcript_source"] == correct.LOCAL  # not half corrected
+    again = next(j for j in brain.claim_jobs(["understand"], limit=9, lease_s=60) if j["id"] == job["id"])
+    replies += [[(1, "产言", "产研")], []]
+    assert _correct(item_id, again)[0] == ["今天讲 Cloud 3.5 的产研", "他说的是产研", HEARD[2]]
+    assert len(sent) == 4  # three pieces, and the one the quota stopped
+
+
+def test_pieces_cover_every_line_once():
+    texts = ["字" * n for n in (1, 500, 300, 3, 2000, 7)]
+    pieces = correct._pieces(texts)
+    assert [n for p in pieces for n in p] == list(range(6)) and pieces == [range(0, 3), range(3, 5), range(5, 6)]
+    assert correct._pieces([]) == []
 
 
 @pytest.fixture
