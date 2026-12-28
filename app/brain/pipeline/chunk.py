@@ -34,6 +34,25 @@ def from_segments(segments: list[dict]) -> list[dict]:
     return [{**c, "seq": i} for i, c in enumerate(chunks)]
 
 
+def split_evenly(text: str, target: int) -> list[str]:
+    """Cut a long text into equal parts of about ``target`` characters at most, each ending with a
+    sentence, or at least a word, when one ends shortly after the cut."""
+    count = max(1, -(-len(text) // target))
+    size = -(-len(text) // count)
+    parts, start = [], 0
+    while start < len(text):
+        end = start + size
+        if end < len(text):
+            for boundary in (r"[。！？\n]|[.!?]\s", r"\s"):
+                found = re.compile(boundary).search(text, end, end + 300)
+                if found:
+                    end = found.end()
+                    break
+        parts.append(text[start:end])
+        start = end
+    return parts
+
+
 def from_text(text: str) -> list[dict]:
     target = _target(text)
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n|\n", text) if p.strip()]

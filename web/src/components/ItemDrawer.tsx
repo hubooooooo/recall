@@ -142,7 +142,9 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
                 {insight.actions?.length > 0 && <Section title="可以做的事"><ul className="md">{insight.actions.map((a, i) => <li key={i}>{a}</li>)}</ul></Section>}
               </>
             ) : (
-              <p className="text-[14px] text-muted">{item.depth === "coarse" ? "这条还没精读，目前只有标题和简介。点「现在精读」，几分钟后会有摘要和要点。" : "还在处理，稍后会有摘要。"}</p>
+              <p className="text-[14px] text-muted">{item.depth !== "coarse" ? "还在处理，稍后会有摘要。"
+                : item.stage === "coarse" && item.needs_transcript ? "这条没有字幕，要先把声音转成文字才能精读，每天的批量精读先跳过了它，目前只有标题和简介。点「现在精读」，会先转写再给出摘要和要点，内容越长花的时间和费用越多。"
+                : "这条还没精读，目前只有标题和简介。点「现在精读」，几分钟后会有摘要和要点。"}</p>
             )}
             {(data.topics.length > 0 || data.concepts.length > 0) && (
               <Section title="主题和概念">

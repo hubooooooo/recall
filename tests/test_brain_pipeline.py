@@ -16,7 +16,7 @@ from app import db
 from app.brain import config, jobs, llm
 from app.brain.collectors import ego
 from app.brain.pipeline import chunk, media, stages
-from app.brain.schemas import Insight, LinkResult
+from app.brain.schemas import Insight, LinkResult, PartNotes
 from app.brain.worker import Worker
 from app.data_access import brain, brain_knowledge, brain_search, user_scope
 
@@ -101,6 +101,25 @@ def test_probe_asks_for_subtitles_and_downloads_nothing(monkeypatch):
     assert media.probe("https://www.bilibili.com/video/BV1") == {"id": "BV1"}
 
 
+def test_probe_tells_a_missing_login_from_a_video_without_subtitles(monkeypatch):
+    class FakeYDL:
+        def __init__(self, opts):
+            self.log = opts["logger"]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download=True):
+            self.log.debug("[BiliBili] Extracting")
+            self.log.warning("[BiliBili] BV1: Subtitles are only available when logged in. Use --cookies")
+            return {"id": "BV1"}
+    use_ydl(monkeypatch, FakeYDL)
+    assert media.probe("https://www.bilibili.com/video/BV1") == {"id": "BV1", "subtitles_need_login": True}
+
+
 def test_chunking_keeps_time_and_language_sizes():
     zh = [{"start": i, "end": i + 1, "text": "这是一句中文内容" * 5} for i in range(30)]
     chunks = chunk.from_segments(zh)
@@ -109,6 +128,16 @@ def test_chunking_keeps_time_and_language_sizes():
     en = [{"start": i, "end": i + 1, "text": "this is an english sentence."} for i in range(100)]
     assert len(chunk.from_segments(en)[0]["text"]) >= 1400
     assert len(chunk.from_text("第一段。\n\n" + "长" * 1000)) >= 2
+
+
+@pytest.mark.parametrize("text", ["This is one sentence. " * 5000, "一句话说完了。" * 12_000, "没有标点的转写稿" * 9000, "短"])
+def test_long_text_splits_into_even_parts_without_losing_any(text):
+    parts = chunk.split_evenly(text, 40_000)
+    assert "".join(parts) == text
+    assert len(parts) == -(-len(text) // 40_000)
+    assert max(map(len, parts)) <= 40_300 and len(parts[-1]) > len(parts[0]) * 0.9  # no tiny last part
+    if "。" in text:
+        assert all(p.endswith("。") for p in parts)
 
 
 def fake_vector(text: str) -> list[float]:
@@ -827,6 +856,80 @@ def test_an_understand_retry_reuses_the_model_answer(env, monkeypatch):
     assert stages.understand(job) == "embed"
     assert [c["task"] for c in calls].count("brain_extract") == 1
     assert brain.get_insight(item["id"])["summary_zh"].startswith("讲 RAG")
+
+
+def long_item(chars=100_000):
+    item, _ = brain.upsert_item(platform="youtube", external_id=uuid.uuid4().hex)
+    brain.update_item(item["id"], title="三小时的访谈")
+    line = "RAG 先检索再生成。"
+    count = chars // len(line)
+    brain.save_content(item["id"], transcript_source="platform_subtitle", transcript=[
+        {"start": i, "end": i + 1, "text": "结尾说了最重要的话。" if i == count - 1 else line} for i in range(count)])
+    brain.enqueue_job("understand", item_id=item["id"], lane="backlog")
+    return item["id"]
+
+
+def reads_parts(monkeypatch, *, fail_on=None):
+    """A model that takes notes on parts; it can break once on one part."""
+    asked, broken = [], {"left": 1}
+
+    def run(task, system, user, model, *, lane="realtime", timeout=None):
+        asked.append((model, user, lane))
+        if model is PartNotes:
+            n = int(re.search(r"第 (\d+) 部分，共", user)[1])
+            if n == fail_on and broken["left"]:
+                broken["left"] -= 1
+                raise llm.BrainLLMError("quota", "")
+            return llm.LLMResult(value=PartNotes(summary_zh=f"笔记{n}", points=[f"观点{n}"], quotes=[f"quote {n}"], lang="en",
+                                                 injection_seen=n == 2), model="haiku", tokens=1)
+        return llm.LLMResult(value=Insight(summary_zh="整条的摘要", points=["RAG"], topics=[{"name": "检索增强生成"}],
+                                           category="ai", lang="zh"), model="haiku", tokens=1)
+    monkeypatch.setattr(stages.llm, "run", run)
+    return asked
+
+
+def test_long_content_is_read_to_its_end_in_parts(env, monkeypatch):
+    asked = reads_parts(monkeypatch)
+    item_id = long_item()
+    [job] = brain.item_jobs(item_id)
+    assert stages.understand(job) == "embed"
+    assert [model for model, _, _ in asked] == [PartNotes] * 3 + [Insight] and {lane for *_, lane in asked} == {"backlog"}
+    assert "结尾说了最重要的话" in asked[2][1] and "结尾说了最重要的话" not in asked[0][1]
+    final = asked[-1][1]
+    assert all(f"笔记{n}" in final and f"原话：quote {n}" in final for n in (1, 2, 3))
+    assert "没有读" not in final and final.index("请综合所有部分") < final.index("<source>")  # our own words stay outside
+    insight = brain.get_insight(item_id)
+    assert insight["summary_zh"] == "整条的摘要" and insight["injection_seen"] == 1  # seen in one part
+    assert brain.get_item(item_id)["lang"] == "en"  # the original's language, not that of the notes
+
+
+def test_a_long_read_continues_after_the_part_it_stopped_at(env, monkeypatch):
+    """Today's quota ends between two parts: tomorrow's run pays only for the parts still missing."""
+    asked = reads_parts(monkeypatch, fail_on=3)
+    item_id = long_item()
+    [job] = brain.item_jobs(item_id)
+    with pytest.raises(llm.BrainLLMError):
+        stages.understand(job)
+    [job] = brain.item_jobs(item_id)
+    assert stages.understand(job) == "embed"
+    parts = [re.search(r"第 (\d+) 部分，共", user)[1] for model, user, _ in asked if model is PartNotes]
+    assert parts == ["1", "2", "3", "3"]
+    assert "笔记1" in asked[-1][1] and "笔记3" in asked[-1][1]
+
+
+def test_only_an_extremely_long_content_is_still_cut_and_says_so(env, monkeypatch):
+    monkeypatch.setattr(stages, "MAX_PARTS", 2)
+    asked = reads_parts(monkeypatch)
+    [job] = brain.item_jobs(long_item())
+    stages.understand(job)
+    assert [model for model, _, _ in asked] == [PartNotes] * 2 + [Insight] and "最后还有一段没有读" in asked[-1][1]
+
+
+def test_content_that_fits_is_read_in_one_go(env, monkeypatch):
+    asked = reads_parts(monkeypatch)
+    [job] = brain.item_jobs(long_item(50_000))
+    stages.understand(job)
+    assert [model for model, _, _ in asked] == [Insight] and "结尾说了最重要的话" in asked[0][1]
 
 
 def test_missing_whisper_waits_instead_of_failing(env, monkeypatch, tmp_path):

@@ -35,6 +35,17 @@ class Insight(BaseModel):
         return [{"name": v} if isinstance(v, str) else v for v in value or []]
 
 
+class PartNotes(BaseModel):
+    """Notes on one part of a content too long to read in one go; the Insight is written from all of them.
+    Only the Insight's prompt reads them, so the limits are looser than what the prompt asks for: one
+    point too many is no reason to pay for the part again."""
+    summary_zh: str = Field(max_length=1200)
+    points: list[str] = Field(max_length=16)
+    quotes: list[str] = Field(default_factory=list, max_length=6)
+    lang: str = Field(default="", max_length=8)
+    injection_seen: bool = False
+
+
 class LinkJudgement(BaseModel):
     candidate: int = Field(ge=1, description="旧内容编号")
     relation: Literal["same_concept", "supports", "contradicts", "extends", "updates"]

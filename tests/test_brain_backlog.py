@@ -8,6 +8,7 @@ import pytest
 from app import db
 from app.brain import backlog, config, knowledge, llm, notify, retrieval
 from app.brain.collectors import base, bilibili, ego, x, youtube
+from app.brain.pipeline import stages
 from app.brain.worker import Worker
 from app.data_access import brain, brain_backlog, brain_search, brain_sync, current_user, user_scope
 from app.gateway.embeddings import vector_blob
@@ -56,7 +57,7 @@ def test_import_batches_store_coarse_items_that_are_searchable(owner, monkeypatc
     assert brain_search.search_text("量化 投资")[0]["item_id"] == items["BV1"]["id"]
     assert len(brain.item_chunks(items["BV1"]["id"])) == 1 and brain.get_item_vector(items["BV1"]["id"])
     assert brain.job_counts().get("fetch") is None  # coarse only: no download, no model call
-    assert brain_backlog.depth_counts()["bilibili"] == {"deep": 0, "coarse": 2, "reading": 0, "failed": 0}
+    assert brain_backlog.depth_counts()["bilibili"] == {"deep": 0, "coarse": 2, "to_transcribe": 0, "reading": 0, "failed": 0}
 
 
 def test_pausing_stops_the_import(owner, monkeypatch):
@@ -155,6 +156,91 @@ def test_finishing_the_pipeline_makes_an_item_deep(owner, monkeypatch):
     monkeypatch.setitem(jobs._HANDLERS, "fetch", lambda job: None)
     Worker(current_user(), kinds=("fetch",)).drain()
     assert (brain.get_item(item["id"])["stage"], brain.get_item(item["id"])["depth"]) == ("done", "deep")
+
+
+@pytest.fixture
+def old_videos(owner, monkeypatch):
+    """Two old favourites: one with subtitles, one that only a transcription can turn into words."""
+    ids = {}
+    for days, ext in enumerate(("silent", "subtitled"), 1):
+        item, _ = brain.upsert_item(platform="bilibili", external_id=ext, canonical_url=f"u/{ext}", depth="coarse",
+                                    via="import", collected_at=NOW - timedelta(days=days), title=ext)
+        brain.update_item(item["id"], stage="coarse")
+        ids[ext] = item["id"]
+    monkeypatch.setattr(stages.browser, "available", lambda: False)  # no cookies to read
+    heard = [{"start": 0, "end": 5, "text": "这一句字幕写得足够长，" * 8}]
+    monkeypatch.setattr(stages.media, "probe", lambda url, cookies=None: {
+        "title": url, "formats": [{"format_id": "a", "acodec": "mp4a"}],
+        "subtitles": {"ai-zh": [{"ext": "srt", "data": "x"}]} if url == "u/subtitled" else {}})
+    monkeypatch.setattr(stages.media, "download_subtitle", lambda fmt, cookies=None: heard)
+    yield ids
+
+
+def test_the_daily_batch_leaves_transcriptions_for_later(old_videos, monkeypatch):
+    monkeypatch.setattr(config, "deep_reads_per_day", lambda: 1)
+    silent, subtitled = old_videos["silent"], old_videos["subtitled"]
+    assert backlog.queue_deep_reads(now=NOW) == 1  # the newest one, which has no subtitles
+    run(("fetch",))
+    item = brain.get_item(silent)
+    assert (item["stage"], item["depth"], item["needs_transcript"], item["error"]) == ("coarse", "coarse", 1, "")
+    assert brain.job_counts().get("transcribe") is None  # nothing sent, nothing paid
+    assert backlog.queue_deep_reads(now=NOW) == 1  # it was not read, so another one takes its place
+    run(("fetch",))
+    assert brain.get_item(subtitled)["needs_transcript"] == 0
+    assert [j["kind"] for j in brain.item_jobs(subtitled) if j["status"] == "queued"] == ["understand"]
+    assert backlog.queue_deep_reads(now=NOW) == 0  # today's one is being read, and the marked one is not picked again
+    monkeypatch.setattr(config, "deep_reads_per_day", lambda: 9)
+    assert backlog.queue_deep_reads(now=NOW) == 0
+    assert brain_backlog.depth_counts()["bilibili"] == {"deep": 0, "coarse": 0, "to_transcribe": 1, "reading": 1, "failed": 0}
+    assert [i["id"] for i in brain.list_items(stage="to_transcribe")] == [silent] and brain.list_items(stage="coarse") == []
+
+
+def test_a_marked_video_is_transcribed_when_it_is_asked_for(old_videos):
+    silent = old_videos["silent"]
+    backlog.promote(silent, lane="backlog")
+    run(("fetch",))
+    assert brain.get_item(silent)["needs_transcript"] == 1
+    assert backlog.promote(silent, lane="realtime")  # an answer cites it, or the owner presses 现在精读
+    run(("fetch",))
+    [job] = [j for j in brain.item_jobs(silent) if j["status"] == "queued"]
+    assert (job["kind"], job["lane"]) == ("transcribe", "realtime")
+    assert brain.get_item(silent)["needs_transcript"] == 0
+
+
+def test_transcriptions_can_be_switched_on_for_the_daily_batch(old_videos, monkeypatch):
+    silent = old_videos["silent"]
+    backlog.promote(silent, lane="backlog")
+    run(("fetch",))
+    monkeypatch.setenv("RECALL_DEEP_TRANSCRIBE", "1")
+    assert backlog.queue_deep_reads(now=NOW) == 2  # the marked one is picked again
+    run(("fetch",))
+    [job] = [j for j in brain.item_jobs(silent) if j["status"] == "queued"]
+    assert (job["kind"], job["lane"]) == ("transcribe", "backlog")
+
+
+def test_a_lost_login_or_a_failed_download_is_not_taken_for_no_subtitles(old_videos, monkeypatch):
+    silent, subtitled = old_videos["silent"], old_videos["subtitled"]
+    without = stages.media.probe
+    monkeypatch.setattr(stages.media, "probe", lambda url, cookies=None: {
+        **without(url), **({"subtitles_need_login": True} if url == "u/silent" else {})})
+
+    def broken(fmt, cookies=None):
+        raise OSError("connection reset")
+    monkeypatch.setattr(stages.media, "download_subtitle", broken)
+    for item_id in (silent, subtitled):
+        backlog.promote(item_id, lane="backlog")
+    run(("fetch",))
+    waiting, failing = brain.get_item(silent), brain.get_item(subtitled)
+    assert (waiting["stage"], waiting["needs_transcript"]) == ("queued", 0) and "重新登录" in waiting["error"]
+    assert failing["needs_transcript"] == 0 and brain.job_counts().get("transcribe") is None
+    assert "connection reset" in brain.item_jobs(subtitled)[-1]["last_error"]
+
+
+def test_new_saves_are_transcribed_as_before(old_videos):
+    item, _ = brain.upsert_item(platform="bilibili", external_id="new", canonical_url="u/new", via="share")
+    brain.enqueue_job("fetch", item_id=item["id"], lane="backlog")
+    run(("fetch",))
+    assert "transcribe" in [j["kind"] for j in brain.item_jobs(item["id"])]
 
 
 def test_answers_mark_coarse_sources_and_read_them_at_once(owner, monkeypatch):

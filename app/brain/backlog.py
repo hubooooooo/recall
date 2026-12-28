@@ -7,7 +7,10 @@
 * deep    — every day up to RECALL_DEEP_PER_DAY coarse items (recent saves → related
             to recent questions → the rest) go through the full pipeline in the
             backlog lane; an item a question cites is deep-read at once in the
-            realtime lane, outside the daily count.
+            realtime lane, outside the daily count. A video or podcast without
+            subtitles needs a transcription, by far the dearest step: the daily
+            batch marks it (needs_transcript) and leaves it coarse, unless
+            RECALL_DEEP_TRANSCRIBE=1. Read at once, it is always transcribed.
 """
 from __future__ import annotations
 
@@ -123,7 +126,7 @@ def promote(item_id: int, *, lane: str, priority: int = 0) -> bool:
     item = brain.get_item(item_id)
     if item is None or item.get("depth") != "coarse" or item.get("stage") != "coarse":
         return False
-    brain.update_item(item_id, stage="queued", error="")
+    brain.update_item(item_id, stage="queued", needs_transcript=0, error="")
     brain.enqueue_job("fetch", item_id=item_id, lane=lane, priority=priority)
     return True
 
@@ -138,5 +141,6 @@ def queue_deep_reads(now: datetime | None = None) -> int:
     left = config.deep_reads_per_day() - brain_backlog.deep_reads_started_since(local_midnight(now))
     if left <= 0:
         return 0
-    picked = brain_backlog.pick_for_deep_reading(left, question_distance=config.deep_question_distance(), now=now)
+    picked = brain_backlog.pick_for_deep_reading(left, question_distance=config.deep_question_distance(), now=now,
+                                                 transcribe=config.deep_reads_transcribe())
     return sum(promote(item_id, lane="backlog") for item_id in picked)
