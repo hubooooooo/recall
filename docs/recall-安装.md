@@ -5,7 +5,7 @@
 ## 第一次安装
 
 ```bash
-bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地模型可选：--with-local-models
+bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地转写可选：--with-local-whisper
 cp .env.example .env                         # 然后编辑 .env：配中转站的地址和 key，见下文「配置」
 python scripts/recall_pair.py --init         # 生成主人身份，打印本机的配对链接
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音（YouTube 可选）
@@ -18,7 +18,8 @@ python scripts/recall_app.py install         # 生成「应用程序」里的 Re
 想全天自动同步或用手机访问，就不用应用，改成常开的后台服务：`python scripts/recall_launchd.py install`（登录后自动运行、崩溃自动重启）。两种方式选一种。
 
 默认安装不再下载 whisper.cpp 和 Ollama：聊天、向量、语音转写都走中转站 API。
-想要本地转写或本地向量时加 `bash scripts/recall_setup.sh --with-local-models`（会编译 whisper.cpp 并下载模型，约 1.8 GB）。
+没有字幕的视频多时，建议装本地转写：`bash scripts/recall_setup.sh --with-local-whisper`（编译 whisper.cpp，下载约 600 MB 的模型，要有 Xcode 命令行工具）。装好后重开 Recall，就先在本机转写，不花 API 费用；本机失败时才用云端转写（批量精读除外，它只在本机重试，不会自动花钱）。删掉数据文件夹里的 `bin/whisper-cli` 就回到云端转写。
+连本地向量也要时改用 `--with-local-models`（再装 Ollama 和 bge-m3，共约 1.8 GB）。
 
 手机从外面访问走腾讯云中转（域名 + 隧道，手机不装软件），配置见 [腾讯云中转](腾讯云中转.md)；老的 Tailscale 方式仍可用：`tailscale serve --bg 8787`（官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`）。
 
@@ -42,10 +43,11 @@ python scripts/recall_app.py install         # 生成「应用程序」里的 Re
 | `RELAY_API_KEY` | 推荐：中转站的 key，配合上面的配置文件用 |
 | `RECALL_LLM_CLAUDE_CLI=1` | 可选：AI 理解、串联、问答走本机 Claude Code（订阅额度），不用中转站时启用 |
 | `RECALL_EMBED_OLLAMA=1` | 可选：向量走本机 Ollama 的 bge-m3，中转站已配向量时不需要 |
-| `RECALL_STT_BASE_URL` / `RECALL_STT_API_KEY` | 无字幕视频的云端转写接口（OpenAI 兼容的 `/audio/transcriptions`）。中转站模式下填同一地址，key 不填则用 `RELAY_API_KEY`；两者都不装 whisper 时必须配它 |
+| `RECALL_STT_BASE_URL` / `RECALL_STT_API_KEY` | 无字幕视频的云端转写接口（OpenAI 兼容的 `/audio/transcriptions`）。装了本地 whisper 时只在本机转写失败时用。中转站模式下填同一地址，key 不填则用 `RELAY_API_KEY`；没装 whisper 时必须配它 |
 | `RECALL_STT_MODEL` | 云端转写模型名，默认 `whisper-1` |
 | `RECALL_STT_CHUNK_SECONDS` | 云端转写每段的秒数，默认 300（5 分钟）。更长的音频切成小段依次上传，因为中转站会断开等太久的请求；仍然断开就调小 |
 | `RECALL_DEEP_PER_DAY` / `RECALL_DEEP_TRANSCRIBE` | 每天精读多少条旧收藏（默认 60）；批量精读时是否也转写没有字幕的（默认 0：标成「待转写」先跳过） |
+| `RECALL_DEEP_TRANSCRIBE_MAX_MINUTES` | 批量精读最长转写多少分钟的内容，默认 60，更长的继续标成「待转写」；0 为不限。点「现在精读」不受限制 |
 | `RECALL_QUOTA_REALTIME` / `RECALL_QUOTA_BACKLOG` | 每天模型调用上限：新分享 300、旧收藏 200（默认） |
 | `RECALL_BACKUP_KEEP_DAYS` | 每晚 2 点的数据库备份保留天数，默认 14；备份在 `~/RecallData/backups/profiles-nightly-*.db` |
 | `RECALL_BACKUP_COPY_DIR` | 每份夜间备份再存一份到这个文件夹，保留天数相同；默认不存。和数据在同一块磁盘时不多占空间 |

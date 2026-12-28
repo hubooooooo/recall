@@ -10,7 +10,9 @@
             realtime lane, outside the daily count. A video or podcast without
             subtitles needs a transcription, by far the dearest step: the daily
             batch marks it (needs_transcript) and leaves it coarse, unless
-            RECALL_DEEP_TRANSCRIBE=1. Read at once, it is always transcribed.
+            RECALL_DEEP_TRANSCRIBE=1, and even then one longer than
+            RECALL_DEEP_TRANSCRIBE_MAX_MINUTES keeps waiting. Read at once, it is
+            always transcribed.
 """
 from __future__ import annotations
 
@@ -142,5 +144,6 @@ def queue_deep_reads(now: datetime | None = None) -> int:
     if left <= 0:
         return 0
     picked = brain_backlog.pick_for_deep_reading(left, question_distance=config.deep_question_distance(), now=now,
-                                                 transcribe=config.deep_reads_transcribe())
+                                                 transcribe=config.deep_reads_transcribe(),
+                                                 transcribe_max_s=config.deep_transcribe_max_s())
     return sum(promote(item_id, lane="backlog") for item_id in picked)

@@ -239,11 +239,17 @@ def to_wav(src: Path) -> Path:
     return wav
 
 
+def whisper_installed() -> bool:
+    """whisper.cpp and its model are on this Mac (scripts/recall_setup.sh --with-local-whisper)."""
+    cli = config.bin_path("whisper-cli")
+    return config.whisper_model().exists() and bool(shutil.which(cli) or Path(cli).exists())
+
+
 def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
     """whisper.cpp large-v3-turbo (Metal). Returns (segments, detected language)."""
     model = config.whisper_model()
     cli = config.bin_path("whisper-cli")
-    if not model.exists() or not (shutil.which(cli) or Path(cli).exists()):
+    if not whisper_installed():
         raise MediaError("本地转写没有安装：需要 ~/RecallData/bin/whisper-cli 和 whisper 模型", missing_tool=True)
     out_base = wav.with_suffix("")
     try:

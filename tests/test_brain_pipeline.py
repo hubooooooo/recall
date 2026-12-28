@@ -338,6 +338,7 @@ def test_no_subtitle_goes_through_local_transcription(env, monkeypatch, tmp_path
         return wav
     monkeypatch.setattr(media, "download_audio_file", download)
     monkeypatch.setattr(media, "to_wav", convert)
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
     monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "长期主义 复利 时间 " * 5}], "zh"))
     item_id = share("https://youtu.be/c", "播客")
     Worker(uid).drain()
@@ -362,7 +363,7 @@ def _fake_audio(monkeypatch, tmp_path, name="a.m4a"):
 
 
 def test_cloud_stt_transcribes_without_whisper(env, monkeypatch, tmp_path):
-    """Order since the rework: cloud STT first — whisper is not even called on success."""
+    """Without whisper on this Mac, the cloud does it."""
     from app.gateway import providers
 
     uid, _ = env
@@ -378,7 +379,6 @@ def test_cloud_stt_transcribes_without_whisper(env, monkeypatch, tmp_path):
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     src = _fake_audio(monkeypatch, tmp_path)
-    monkeypatch.setattr(media, "transcribe_wav", lambda path: (_ for _ in ()).throw(AssertionError("whisper")))
     item_id = share("https://youtu.be/stt-ok", "播客")
     try:
         Worker(uid).drain()
@@ -395,33 +395,72 @@ def test_cloud_stt_transcribes_without_whisper(env, monkeypatch, tmp_path):
     assert "whisper-1" in body and "verbose_json" in body
 
 
-def test_cloud_stt_failure_falls_back_to_whisper(env, monkeypatch, tmp_path):
+@pytest.fixture
+def whisper_and_cloud(env, monkeypatch, tmp_path):
+    """Whisper installed and cloud STT configured: (item id, wav, what whisper does, the cloud's requests)."""
     from app.gateway import providers
 
-    uid, _ = env
     _stt_on(monkeypatch)
-    providers.set_transport_factory(lambda: httpx.MockTransport(lambda r: httpx.Response(500, text="boom")))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"language": "zh", "segments": [
+            {"start": 0, "end": 3, "text": "这是云端兜底转写出来的一段足够长的字幕内容"}]})
+    providers.set_transport_factory(lambda: httpx.MockTransport(handle))
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
-    src = _fake_audio(monkeypatch, tmp_path)
+    _fake_audio(monkeypatch, tmp_path)
     wav = tmp_path / "a.wav"
-    converted = []
 
     def convert(p):
-        converted.append(p)
+        p.unlink()  # like the real one
         wav.write_bytes(b"RIFF")
         return wav
     monkeypatch.setattr(media, "to_wav", convert)
-    monkeypatch.setattr(media, "transcribe_wav",
-                        lambda path: ([{"start": 0, "end": 3, "text": "这是本地转写兜底写出来的一段足够长的字幕"}], "zh"))
-    item_id = share("https://youtu.be/stt-fb", "播客")
-    try:
-        Worker(uid).drain()
-    finally:
-        providers.set_transport_factory(None)
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
+    yield share("https://youtu.be/both", "播客"), wav, lambda run: monkeypatch.setattr(media, "transcribe_wav", run), requests
+    providers.set_transport_factory(None)
+
+
+def test_local_whisper_goes_first_and_nothing_is_paid(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+    whisper(lambda path: ([{"start": 0, "end": 3, "text": "这是本地转写直接写出来的一段足够长的字幕内容"}], "zh"))
+    Worker(env[0]).drain()
     assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
-    assert brain.get_content(item_id)["transcript"][0]["text"].startswith("这是本地转写兜底")
-    assert converted and not wav.exists()
+    assert brain.get_content(item_id)["transcript"][0]["text"].startswith("这是本地转写")
+    assert not requests and not wav.exists()
+
+
+def test_the_cloud_catches_a_failed_local_transcription(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+
+    def crash(path):
+        raise media.MediaError("转写失败：CalledProcessError")
+    whisper(crash)
+    Worker(env[0]).drain()
+    assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
+    assert brain.get_content(item_id)["transcript"][0]["text"].startswith("这是云端兜底")
+    assert len(requests) == 1 and not wav.exists()
+
+
+def test_a_failed_batch_transcription_is_not_sent_to_the_cloud(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+
+    def crash(path):
+        raise media.MediaError("转写失败：CalledProcessError")
+    whisper(crash)
+    with pytest.raises(media.MediaError, match="转写失败"):
+        stages.transcribe({"item_id": item_id, "lane": "backlog"})
+    assert not requests and not wav.exists()
+
+
+def test_nothing_heard_locally_is_not_sent_to_the_cloud(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+    whisper(lambda path: ([], "zh"))
+    with pytest.raises(jobs.Permanent, match="没有人声"):
+        stages.transcribe({"item_id": item_id, "lane": "realtime"})
+    assert not requests and not wav.exists()
 
 
 def test_cloud_stt_down_but_no_whisper_retries_normally(env, monkeypatch, tmp_path):
@@ -435,11 +474,7 @@ def test_cloud_stt_down_but_no_whisper_retries_normally(env, monkeypatch, tmp_pa
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     _fake_audio(monkeypatch, tmp_path)
-
-    def no_whisper(path):
-        raise media.MediaError("本地转写没有安装", missing_tool=True)
     monkeypatch.setattr(media, "to_wav", lambda p: p)
-    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
     item_id = share("https://youtu.be/stt-both", "播客")
     try:
         with pytest.raises(media.MediaError) as exc:
@@ -462,11 +497,7 @@ def test_empty_cloud_result_without_whisper_is_permanent(env, monkeypatch, tmp_p
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     _fake_audio(monkeypatch, tmp_path)
-
-    def no_whisper(path):
-        raise media.MediaError("本地转写没有安装", missing_tool=True)
     monkeypatch.setattr(media, "to_wav", lambda p: p)
-    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
     item_id = share("https://youtu.be/stt-empty", "播客")
     try:
         with pytest.raises(jobs.Permanent):
@@ -480,17 +511,13 @@ def test_no_stt_and_no_whisper_names_the_two_ways_out(env, monkeypatch, tmp_path
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     _fake_audio(monkeypatch, tmp_path)
-
-    def no_whisper(path):
-        raise media.MediaError("本地转写没有安装", missing_tool=True)
     monkeypatch.setattr(media, "to_wav", lambda p: p)
-    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
     item_id = share("https://youtu.be/stt-none", "播客")
     Worker(uid).drain()
     item = brain.get_item(item_id)
     assert item["stage"] == "queued"
     assert "云端转写没有配置" in item["error"] and "RECALL_STT_BASE_URL" in item["error"]
-    assert "scripts/recall_setup.sh --with-local-models" in item["error"] and "二选一" in item["error"]
+    assert "scripts/recall_setup.sh --with-local-whisper" in item["error"] and "二选一" in item["error"]
 
 
 def test_stt_chunks_big_files_and_offsets_their_segments(monkeypatch, tmp_path):
@@ -821,6 +848,7 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
     wav = tmp_path / "a.wav"
     wav.write_bytes(b"wav")
     monkeypatch.setattr(media, "to_wav", lambda src: wav)
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
     monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "大家好今天讲剪辑"}], "zh"))
     assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"
     assert brain.get_content(item["id"])["transcript_source"] == "asr"

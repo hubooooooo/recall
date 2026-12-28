@@ -48,21 +48,19 @@ def check_tools() -> None:
 
 
 def check_transcribe() -> None:
-    """Cloud STT or local whisper — either one is enough; show which is in use."""
-    from app.brain import config
-    from app.brain.pipeline import stt
+    """Local whisper or cloud STT — either one is enough; show which is in use."""
+    from app.brain.pipeline import media, stt
 
-    model, cli = config.whisper_model(), config.bin_path("whisper-cli")
-    local = model.exists() and bool(Path(cli).exists() or shutil.which(cli))
+    local = media.whisper_installed()
     if stt.configured() and local:
-        report("✓", "转写", f"云端 STT（{stt.describe()}），本地 whisper 兜底")
+        report("✓", "转写", f"本地 whisper，云端兜底（{stt.describe()}）")
     elif stt.configured():
         report("✓", "转写", f"云端 STT（{stt.describe()}）")
     elif local:
         report("✓", "转写", "本地 whisper")
     else:
         report("✗", "转写", "云端转写和本地 whisper 都没配：设置 RECALL_STT_BASE_URL 和 RECALL_STT_API_KEY"
-                          "（中转站模式下填同一地址和 RELAY_API_KEY），或运行 scripts/recall_setup.sh --with-local-models 安装本地 whisper")
+                          "（中转站模式下填同一地址和 RELAY_API_KEY），或运行 scripts/recall_setup.sh --with-local-whisper 安装本地 whisper")
 
 
 def check_ollama() -> None:

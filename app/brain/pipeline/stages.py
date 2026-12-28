@@ -235,13 +235,13 @@ def _transcribe_unavailable():
     """Neither cloud STT nor local whisper is set up: spell out both ways out."""
     return media.MediaError(
         "转写不可用：云端转写没有配置（RECALL_STT_BASE_URL 和 RECALL_STT_API_KEY，中转站模式下填同一地址和 RELAY_API_KEY）。"
-        "二选一：配置云端转写，或运行 scripts/recall_setup.sh --with-local-models 安装本地 whisper",
+        "二选一：配置云端转写，或运行 scripts/recall_setup.sh --with-local-whisper 安装本地 whisper",
         missing_tool=True)
 
 
 @handler("transcribe")
 def transcribe(job: dict):
-    """Platform subtitles already skipped this; now cloud STT first, local whisper as fallback."""
+    """Platform subtitles already skipped this; now local whisper first (free), cloud STT as fallback."""
     item = _item(job)
     src = wav = None
     stt_error: Optional[Exception] = None
@@ -256,30 +256,34 @@ def transcribe(job: dict):
             with browser.cookies_file(item["platform"]) as cookies:
                 src = media.download_audio_file(item["canonical_url"], cookies=cookies)
         segments, lang = [], ""
-        stt_ran = stt.configured()
-        if stt_ran:
-            try:
-                segments, lang = stt.transcribe_file(src)
-            except media.MediaError as exc:  # fall back to local whisper below
-                stt_error = exc
-                log.warning("cloud STT failed for item %s: %s", item["id"], exc)
-        if not segments:
-            # No cloud result (unset, failed or empty): local whisper. Converting to wav here
-            # also keeps the silent-track detection that feeds the text fallback below.
+        if media.whisper_installed():
             wav = media.to_wav(src)
             src = None
             try:
-                segments, lang = media.transcribe_wav(wav)
+                segments, lang = media.transcribe_wav(wav)  # nothing heard: not worth paying for a second opinion
             except media.MediaError as exc:
-                if not exc.missing_tool:
-                    raise
+                if not stt.configured() or job.get("lane") == "backlog":
+                    raise  # the daily batch never turns to the paid cloud by itself
+                log.warning("local whisper failed for item %s, trying the cloud: %s", item["id"], exc)
+                segments, lang = stt.transcribe_file(wav)
+        else:
+            stt_ran = stt.configured()
+            if stt_ran:
+                try:
+                    segments, lang = stt.transcribe_file(src)
+                except media.MediaError as exc:
+                    stt_error = exc
+                    log.warning("cloud STT failed for item %s: %s", item["id"], exc)
+            if not segments:
+                # Converting to wav finds a silent track, which feeds the text fallback below.
+                wav = media.to_wav(src)
+                src = None
                 if stt_error is not None:
                     # Cloud STT is configured and only failed transiently (429/503/timeout):
                     # retry with the normal backoff, not the half-hour "missing tool" wait.
-                    raise media.MediaError(f"云端转写暂时失败（{stt_error}），本地 whisper 也未安装：稍后自动重试") from None
-                if stt_ran:  # the cloud already judged the audio speechless; no second opinion
-                    raise Permanent("转写结果为空（可能是纯音乐或没有人声）") from None
-                raise _transcribe_unavailable() from None
+                    raise media.MediaError(f"云端转写暂时失败（{stt_error}），本地 whisper 也未安装：稍后自动重试")
+                if not stt_ran:
+                    raise _transcribe_unavailable()
     except media.MediaError as exc:
         if exc.no_audio:  # a silent video: understand the post text or description instead
             text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""

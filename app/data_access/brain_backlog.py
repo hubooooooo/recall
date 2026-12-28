@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from app.data_access.brain import BrainItem, BrainItemVector, BrainJob, BrainQuestion, _now, _owner
 from app.data_access.brain_search import _knn
@@ -32,14 +32,19 @@ def recent_question_vectors(*, days: int = QUESTION_DAYS, limit: int = 30, now: 
         return [r for r in rows if r]
 
 
-def _waiting(transcribe: bool):
-    """Coarse items not yet picked for deep reading; those that need a transcription only when asked for."""
+def _waiting(transcribe: bool, max_s: int | None = None):
+    """Coarse items not yet picked for deep reading; those that need a transcription only when asked
+    for, and then only up to ``max_s`` long (unknown lengths included)."""
     waiting = (BrainItem.depth == "coarse") & (BrainItem.stage == "coarse")
-    return waiting if transcribe else waiting & (BrainItem.needs_transcript == 0)
+    if not transcribe:
+        return waiting & (BrainItem.needs_transcript == 0)
+    if max_s is None:
+        return waiting
+    return waiting & or_(BrainItem.needs_transcript == 0, func.coalesce(BrainItem.duration_s, 0) <= max_s)
 
 
 def pick_for_deep_reading(limit: int, *, question_distance: float, now: datetime | None = None,
-                          transcribe: bool = False) -> list[int]:
+                          transcribe: bool = False, transcribe_max_s: int | None = None) -> list[int]:
     """Today's deep reads, in the requirement's order: recent saves → related to recent
     questions (within ``question_distance`` of one) → the rest, newest first."""
     _owner()
@@ -47,13 +52,14 @@ def pick_for_deep_reading(limit: int, *, question_distance: float, now: datetime
         return []
     now = now or _now()
     questions = recent_question_vectors(now=now)
+    is_waiting = _waiting(transcribe, transcribe_max_s)
     picked: list[int] = []
     with memory_session() as session:
-        recent = session.scalars(select(BrainItem.id).where(_waiting(transcribe), BrainItem.collected_at >= now - timedelta(days=RECENT_DAYS))
+        recent = session.scalars(select(BrainItem.id).where(is_waiting, BrainItem.collected_at >= now - timedelta(days=RECENT_DAYS))
                                  .order_by(BrainItem.collected_at.desc(), BrainItem.id.desc()).limit(limit)).all()
         picked += list(recent)
         if len(picked) < limit:
-            waiting = select(BrainItem.id).where(_waiting(transcribe))
+            waiting = select(BrainItem.id).where(is_waiting)
             scores: dict[int, float] = {}
             for blob in questions:
                 for row, distance in _knn(session, BrainItemVector, blob, 40, (BrainItemVector.item_id.in_(waiting),)):
@@ -61,7 +67,7 @@ def pick_for_deep_reading(limit: int, *, question_distance: float, now: datetime
                         scores[row.item_id] = min(scores.get(row.item_id, 1.0), float(distance))
             picked += [i for i, _ in sorted(scores.items(), key=lambda p: (p[1], -p[0]))][: limit - len(picked)]
         if len(picked) < limit:
-            rest = session.scalars(select(BrainItem.id).where(_waiting(transcribe), BrainItem.id.not_in(picked or [0]))
+            rest = session.scalars(select(BrainItem.id).where(is_waiting, BrainItem.id.not_in(picked or [0]))
                                    .order_by(BrainItem.collected_at.desc(), BrainItem.id.desc())
                                    .limit(limit - len(picked))).all()
             picked += list(rest)

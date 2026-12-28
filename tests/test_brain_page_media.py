@@ -60,6 +60,7 @@ def test_bilibili_transcription_uses_the_collection_browser(monkeypatch, tmp_pat
     src = tmp_path / "page.m4a"
     monkeypatch.setattr(page_media, "bilibili_audio", lambda url: (src.write_bytes(b"x"), src)[1])
     monkeypatch.setattr(media, "to_wav", lambda path: (path.unlink(), tmp_path / "a.wav")[1])
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
     monkeypatch.setattr(media, "transcribe_wav", lambda wav: ([{"start": 0, "end": 2, "text": "大家好，今天讲大模型"}], "zh"))
     monkeypatch.setattr(media, "download_audio_wav", lambda *a, **k: pytest.fail("yt-dlp must not be used for Bilibili audio"))
     with user_scope("u-" + uuid.uuid4().hex):

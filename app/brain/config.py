@@ -121,6 +121,19 @@ def deep_reads_transcribe() -> bool:
     return _int("RECALL_DEEP_TRANSCRIBE", 0) == 1
 
 
+def deep_transcribe_max_s() -> int | None:
+    """The longest recording the daily batch transcribes; longer ones wait until they are asked for.
+    A few long ones hold most of the hours (2026-12-28: 66 of 302 waiting items, 180 of 255 h)."""
+    minutes = _int("RECALL_DEEP_TRANSCRIBE_MAX_MINUTES", 60)
+    return minutes * 60 if minutes > 0 else None
+
+
+def batch_transcribes(duration_s: int | None) -> bool:
+    """Whether the daily batch transcribes a recording of this length (unknown: yes)."""
+    limit = deep_transcribe_max_s()
+    return deep_reads_transcribe() and (limit is None or (duration_s or 0) <= limit)
+
+
 def topic_pages_per_night() -> int:
     return _int("RECALL_TOPIC_PAGES_PER_NIGHT", 40)
 

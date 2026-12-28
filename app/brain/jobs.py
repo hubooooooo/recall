@@ -132,7 +132,7 @@ def run_job(job: dict) -> str:
         return "gone"
     if item_id is not None:
         if (next_kind == "transcribe" and job["lane"] == "backlog" and item["depth"] == "coarse"
-                and not config.deep_reads_transcribe()):
+                and not config.batch_transcribes((brain.get_item(item_id) or {}).get("duration_s"))):
             # The daily batch leaves transcriptions for later: still searchable, and still readable on request.
             brain.update_item(item_id, stage="coarse", needs_transcript=1, error="")
         elif next_kind:

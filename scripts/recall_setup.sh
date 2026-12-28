@@ -4,16 +4,18 @@
 # (docs/第二大脑-验证报告.md).
 #
 #   bash scripts/recall_setup.sh                       # default: API-first setup, no local models
+#   bash scripts/recall_setup.sh --with-local-whisper  # + whisper.cpp: free local transcription
 #   bash scripts/recall_setup.sh --with-local-models   # + whisper.cpp and Ollama (optional channels)
 #
 # Default installs into ~/RecallData (override with RECALL_DATA_ROOT, in the environment or .env):
 #   bin/ffmpeg        PyPI imageio-ffmpeg prebuilt arm64 binary
 # and into the project .venv: requirements.txt + requirements-brain.txt + Playwright Chromium.
 #
-# --with-local-models (or RECALL_WITH_LOCAL_MODELS=1) additionally installs:
+# --with-local-whisper additionally installs:
 #   bin/whisper-cli   whisper.cpp built from source with Metal (needs Xcode command line tools)
-#   bin/ollama        official GitHub release; models in ollama-models/
-#   models/           ggml-large-v3-turbo-q5_0.bin (574 MB), bge-m3 via Ollama (1.2 GB)
+#   models/           ggml-large-v3-turbo-q5_0.bin (574 MB)
+# --with-local-models (or RECALL_WITH_LOCAL_MODELS=1) installs that and:
+#   bin/ollama        official GitHub release; bge-m3 (1.2 GB) in ollama-models/
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -25,14 +27,17 @@ UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
 mkdir -p "$BIN" "$DATA/opt" "$DATA/models" "$DATA/tmp"
 step() { printf '\n== %s\n' "$*"; }
 
+LOCAL_WHISPER=0
 LOCAL_MODELS=0
 [ "${RECALL_WITH_LOCAL_MODELS:-}" = "1" ] && LOCAL_MODELS=1
 for arg in "$@"; do
   case "$arg" in
+    --with-local-whisper) LOCAL_WHISPER=1 ;;
     --with-local-models) LOCAL_MODELS=1 ;;
-    *) echo "未知参数：$arg（可用：--with-local-models）" >&2; exit 2 ;;
+    *) echo "未知参数：$arg（可用：--with-local-whisper、--with-local-models）" >&2; exit 2 ;;
   esac
 done
+[ "$LOCAL_MODELS" = 1 ] && LOCAL_WHISPER=1
 
 step "Python 环境（.venv）"
 if [ ! -x "$ROOT/.venv/bin/python" ]; then "$UV" venv "$ROOT/.venv" -p 3.12; fi
@@ -47,7 +52,7 @@ if [ ! -x "$BIN/ffmpeg" ]; then
 fi
 "$BIN/ffmpeg" -version | head -1
 
-if [ "$LOCAL_MODELS" = 1 ]; then
+if [ "$LOCAL_WHISPER" = 1 ]; then
   step "whisper.cpp（Metal，可选的本地转写）"
   if [ ! -x "$BIN/whisper-cli" ]; then
     [ -x "$BIN/cmake" ] || {
@@ -66,7 +71,9 @@ if [ "$LOCAL_MODELS" = 1 ]; then
     mv "$MODEL.part" "$MODEL"
   fi
   ls -la "$MODEL" | awk '{print "模型", $5, "bytes"}'
+fi
 
+if [ "$LOCAL_MODELS" = 1 ]; then
   step "Ollama + bge-m3（可选的本地向量）"
   if [ ! -x "$BIN/ollama" ]; then
     curl -fL --retry 3 -o "$DATA/opt/ollama-darwin.tgz" https://github.com/ollama/ollama/releases/latest/download/ollama-darwin.tgz
@@ -87,5 +94,6 @@ if [ "$LOCAL_MODELS" = 1 ]; then
 else
   echo "下一步：编辑 .env，配置中转站的地址和 key（LLM_CONFIG_FILE、RELAY_API_KEY，语音转写填 RECALL_STT_*），"
   echo "然后 python scripts/recall_pair.py --init、python scripts/recall_login.py、python scripts/recall_doctor.py"
-  echo "本地转写和本地向量是可选的：bash scripts/recall_setup.sh --with-local-models"
+  [ "$LOCAL_WHISPER" = 1 ] && echo "本地转写已就绪：没有字幕的视频先在本机转写，云端转写兜底。" \
+    || echo "本地转写是可选的（不花 API 费用）：bash scripts/recall_setup.sh --with-local-whisper；要连本地向量一起装用 --with-local-models"
 fi
