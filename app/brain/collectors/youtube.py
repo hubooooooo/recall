@@ -98,7 +98,8 @@ def from_ego(data: dict) -> dict:
 
 
 def backfill_items(data: dict, *, now: datetime) -> FetchResult:
-    """The whole likes list as one import batch (the list carries no like times)."""
+    """The whole likes list as one import batch (the list carries no like times). A list that was
+    not read to its end is stored too, and read again by the next batch."""
     info = from_ego(data)
     items = []
     for e in info["entries"]:
@@ -112,7 +113,8 @@ def backfill_items(data: dict, *, now: datetime) -> FetchResult:
     # are read first by the daily deep reading (requirements §4.5).
     for rank, item in enumerate(items):
         item.collected_at = now - timedelta(minutes=rank)
-    return FetchResult(items=items, cursor={"complete": bool(data.get("complete"))}, found=len(items), done=True)
+    complete = bool(data.get("complete"))
+    return FetchResult(items=items, cursor={"complete": complete}, found=len(items), done=complete)
 
 
 class YouTubeLikes:

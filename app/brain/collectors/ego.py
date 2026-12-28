@@ -188,15 +188,16 @@ try {
   if (!first.entries) { await save({ signedIn: first.signedIn, error: "no_list" }); }
   else {
     let entries = first.entries;
-    const more = () => entries.some((i) => i.continuationItemRenderer || i.continuationItemViewModel);
+    // The list ends when a part arrives without the "more" marker, never because nothing arrived.
+    const marksMore = (part) => part.some((i) => i.continuationItemRenderer || i.continuationItemViewModel);
+    let more = marksMore(entries), lost = false;
     const pending = new Map();
     let idle = 0;
-    for (let round = 0; round < __ROUNDS__ && more() && idle < 3; round++) {
-      entries = entries.filter((i) => !(i.continuationItemRenderer || i.continuationItemViewModel));
-      const before = entries.length;
-      await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+    for (let round = 0; round < __ROUNDS__ && more && idle < 3; round++) {
       let gotMore = false;
       for (let wait = 0; wait < 8 && !gotMore; wait++) {
+        // Every time: a scroll made before the page is ready for it loads nothing.
+        await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
         await page.waitForTimeout(1000 + Math.floor(Math.random() * 1000));
         for (const e of await page.events()) {
           if (e.method === "Network.responseReceived" && e.params.response.url.includes("/youtubei/v1/browse")) pending.set(e.params.requestId, 0);
@@ -207,15 +208,15 @@ try {
             pending.delete(id);
             for (const action of body.onResponseReceivedActions || []) {
               const items = action.appendContinuationItemsAction?.continuationItems || [];
-              if (items.length) { entries = entries.concat(items); gotMore = true; }
+              if (items.length) { entries = entries.concat(items); more = marksMore(items); gotMore = true; }
             }
-          } catch (err) { if (tries >= 8) pending.delete(id); else pending.set(id, tries + 1); }
+          } catch (err) { if (tries >= 8) { pending.delete(id); lost = true; } else pending.set(id, tries + 1); }
         }
       }
-      idle = entries.length === before ? idle + 1 : 0;
+      idle = gotMore ? 0 : idle + 1;
     }
     const videos = entries.filter((i) => i.lockupViewModel || i.playlistVideoRenderer);
-    await save({ signedIn: first.signedIn, items: videos.map(ytItem).filter(Boolean), complete: !more() });
+    await save({ signedIn: first.signedIn, items: videos.map(ytItem).filter(Boolean), complete: !more && !lost });
   }
 } finally {
   await task.finish({ keep: [] });
