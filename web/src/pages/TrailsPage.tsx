@@ -369,7 +369,7 @@ function TrailNode({ item, titles, newestFirst, lit, open, onOpen, onJump }: {
                 <PlatformMark platform={item.platform} />
                 {item.author && <span className="max-w-40 truncate">{item.author}</span>}
                 {isFresh(item) && <Badge tone="accent">新收录</Badge>}
-                {item.depth === "coarse" && item.stage === "coarse" && <Badge tone="outline">未精读</Badge>}
+                {item.depth === "coarse" && item.stage === "coarse" && <Badge tone="outline">{item.needs_transcript ? "待转写" : "未精读"}</Badge>}
                 {item.outdated_status && <Badge tone="warn">可能过时</Badge>}
               </span>
               {item.summary_zh && <span className="mt-1.5 line-clamp-2 text-[13.5px] leading-relaxed text-ink-2">{item.summary_zh}</span>}

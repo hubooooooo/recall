@@ -15,6 +15,7 @@ import random
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
+from app.brain import config
 from app.data_access import brain
 
 log = logging.getLogger("app.brain.jobs")
@@ -130,7 +131,11 @@ def run_job(job: dict) -> str:
         brain.purge_orphan_rows(item_id)
         return "gone"
     if item_id is not None:
-        if next_kind:
+        if (next_kind == "transcribe" and job["lane"] == "backlog" and item["depth"] == "coarse"
+                and not config.deep_reads_transcribe()):
+            # The daily batch leaves transcriptions for later: still searchable, and still readable on request.
+            brain.update_item(item_id, stage="coarse", needs_transcript=1, error="")
+        elif next_kind:
             brain.enqueue_job(next_kind, item_id=item_id, lane=job["lane"], priority=job["priority"])
             brain.update_item(item_id, stage="queued", error="")
         elif kind == "coarse":  # an old favourite: searchable by its metadata, waiting for deep reading

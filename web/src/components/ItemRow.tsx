@@ -28,7 +28,7 @@ export function ItemRow({ item, onOpen, active }: { item: Item; onOpen: (id: num
           {item.author && <span className="max-w-40 truncate">{item.author}</span>}
           {item.collected_at && <span>{when(item.collected_at)}收藏</span>}
           {item.duration_s ? <span>{duration(item.duration_s)}</span> : null}
-          {item.depth === "coarse" && item.stage === "coarse" && <Badge tone="outline">未精读</Badge>}
+          {item.depth === "coarse" && item.stage === "coarse" && <Badge tone="outline">{item.needs_transcript ? "待转写" : "未精读"}</Badge>}
           {status && <Badge tone={status.tone}>{status.text}</Badge>}
           {item.outdated_status && <Badge tone="warn">可能过时</Badge>}
         </div>

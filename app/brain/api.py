@@ -373,7 +373,7 @@ def item_cover(item_id: int):
 def status():
     owner_mod.require_owner()
     depth = brain_backlog.depth_counts()
-    totals = {k: sum(v.get(k, 0) for v in depth.values()) for k in ("deep", "coarse", "reading", "failed")}
+    totals = {k: sum(v.get(k, 0) for v in depth.values()) for k in ("deep", "coarse", "to_transcribe", "reading", "failed")}
     return ok({"stages": brain.stage_counts(), "jobs": brain.job_counts(), "usage_today": brain.usage_for_day(),
                "depth": totals})
 

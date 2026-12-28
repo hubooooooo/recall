@@ -14,15 +14,18 @@ from app.brain import actions, knowledge, llm
 from app.brain.collectors import browser, ego
 from app.brain.jobs import Deferred, Permanent, handler
 from app.brain.pipeline import chunk, media, stt
-from app.brain.schemas import Insight, LinkResult
+from app.brain.schemas import Insight, LinkResult, PartNotes
 from app.data_access import brain, brain_knowledge, brain_search
 from app.gateway import embeddings  # noqa: F401 - tests patch stages.embeddings
 from app.prompts import load_prompt
 from app.tools.prompt_data import UNTRUSTED_DATA_RULE
 
 log = logging.getLogger("app.brain.stages")
-MAX_UNDERSTAND_CHARS = 60_000
+MAX_UNDERSTAND_CHARS = 60_000  # read in one go; anything longer is read in parts
+PART_CHARS = 40_000
+MAX_PARTS = 12  # about 8 hours of English talk, more than a day of Chinese
 EXTRACT_PROMPT = ("brain.extract", "v2")
+PART_PROMPT = ("brain.extract_part", "v1")
 LINK_PROMPT = ("brain.link", "v2")
 
 
@@ -51,6 +54,7 @@ def _ego_error(exc) -> Exception:
 
 TOOL_MISSING_WAIT_S = 1800
 EGO_UNAVAILABLE_WAIT_S = 600
+LOGIN_WAIT_S = 3600
 
 
 def _merge_meta(item_id: int, extra: dict) -> None:
@@ -153,6 +157,8 @@ def fetch(job: dict):
                 try:
                     segments = media.download_subtitle(fmt, cookies=cookies)
                 except Exception as exc:  # noqa: BLE001 - fall back to transcription
+                    if job["lane"] == "backlog":  # nobody is waiting: try again before calling it unsubtitled
+                        raise
                     log.info("subtitle download failed for item %s: %s", item["id"], type(exc).__name__)
                     segments = []
                 if sum(len(s["text"]) for s in segments) >= 50:
@@ -166,6 +172,8 @@ def fetch(job: dict):
             brain.save_content(item["id"], body_text=meta["description"], transcript_source="none")
             return "understand"
         raise Permanent("这条内容没有音频，也没有可用的文字")
+    if info.get("subtitles_need_login") and job["lane"] == "backlog":
+        raise Deferred(LOGIN_WAIT_S, "这个视频有字幕，但登录后才能读：请重新登录该平台，之后会自动继续")
     return "transcribe"
 
 
@@ -307,7 +315,44 @@ def source_text(item_id: int) -> str:
     return content.get("body_text") or ((content.get("raw_meta") or {}).get("description") or "")
 
 
-def _understood(job: dict, system: str, user: str) -> tuple[Insight, str]:
+def _read_in_parts(job: dict, head: str, text: str) -> tuple[list[PartNotes], bool]:
+    """Notes on every part of a long text, in order, and whether its end was still left out.
+    Finished notes are kept on the job, so a retry only pays for the parts it still lacks."""
+    parts = chunk.split_evenly(text[:PART_CHARS * MAX_PARTS], PART_CHARS)
+    stamp = {"prompt": "/".join(PART_PROMPT), "chars": len(text), "of": len(parts)}
+    kept = (job.get("payload") or {}).get("parts") or {}
+    notes: list[PartNotes] = []
+    if {k: kept.get(k) for k in stamp} == stamp:
+        try:
+            notes = [PartNotes.model_validate(n) for n in kept.get("notes") or []]
+        except ValueError:
+            pass  # stored notes that no longer fit the schema: read again
+    system = load_prompt(*PART_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE)
+    for n in range(len(notes), len(parts)):
+        user = f"<source>\n{head}第 {n + 1} 部分，共 {len(parts)} 部分：\n{parts[n]}\n</source>"
+        notes.append(llm.run("brain_extract", system, user, PartNotes, lane=job["lane"]).value)
+        if job.get("id") is not None:
+            brain.update_job_payload(job["id"], parts={**stamp, "notes": [p.model_dump(mode="json") for p in notes]})
+    return notes, len(text) > PART_CHARS * MAX_PARTS
+
+
+def _material(job: dict, head: str, text: str) -> tuple[str, dict]:
+    """What the model reads to understand an item, and the fields that only the original text can tell."""
+    if len(text) <= MAX_UNDERSTAND_CHARS:
+        return f"<source>\n{head}内容：\n{text}\n</source>", {}
+    notes, cut = _read_in_parts(job, head, text)
+    guide = (f"这条内容很长，下面给出的是从头到尾分 {len(notes)} 部分读出来的笔记{'（最后还有一段没有读）' if cut else ''}。"
+             "请综合所有部分来整理，前后各部分同样重要；quotes 只能从笔记里的「原话」中挑选。")
+    lines = []
+    for n, part in enumerate(notes, 1):
+        lines += [f"【第 {n} 部分】{part.summary_zh}", *(f"- {p}" for p in part.points), *(f"原话：{q}" for q in part.quotes), ""]
+    known = {"lang": notes[0].lang} if notes[0].lang else {}  # the notes are Chinese whatever the original is
+    if any(part.injection_seen for part in notes):
+        known["injection_seen"] = True
+    return f"{guide}\n<source>\n{head}" + "\n".join(lines) + "</source>", known
+
+
+def _understood(job: dict, system: str, head: str, text: str) -> tuple[Insight, str]:
     """The model's reading of the item. It is kept on the job first: when a later step of this
     stage fails (e.g. Ollama is down while topics are matched), the job's retry reuses it instead
     of paying for the same model call again. A new understand job (a retry from the page) asks anew."""
@@ -318,11 +363,13 @@ def _understood(job: dict, system: str, user: str) -> tuple[Insight, str]:
             return Insight.model_validate(kept["value"]), str(kept.get("model") or "")
         except ValueError:
             pass  # a stored answer that no longer fits the schema: ask again
+    user, known = _material(job, head, text)
     result = llm.run("brain_extract", system, user, Insight, lane=job["lane"])
+    insight = result.value.model_copy(update=known)
     if job.get("id") is not None:
         brain.update_job_payload(job["id"], understood={"prompt": prompt, "model": result.model,
-                                                        "value": result.value.model_dump(mode="json")})
-    return result.value, result.model
+                                                        "value": insight.model_dump(mode="json")})
+    return insight, result.model
 
 
 @handler("understand")
@@ -331,7 +378,6 @@ def understand(job: dict):
     text = source_text(item["id"])
     if len(text.strip()) < 20:
         raise Permanent("没有可理解的内容")
-    truncated = len(text) > MAX_UNDERSTAND_CHARS
     meta = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
     categories = brain.list_categories()
     names = {c["code"]: c["name"] for c in categories}
@@ -342,12 +388,10 @@ def understand(job: dict):
     system = load_prompt(*EXTRACT_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE,
                          categories="、".join(f"{c['code']}（{c['name']}）" for c in categories),
                          existing_topics=existing or "（暂无）")
-    user = ("<source>\n"
-            f"平台：{item['platform']}\n标题：{item['title']}\n作者：{item['author']}\n"
+    head = (f"平台：{item['platform']}\n标题：{item['title']}\n作者：{item['author']}\n"
             + (f"用户备注：{meta['note']}\n" if meta.get("note") else "")
-            + (f"简介：{meta['description'][:1000]}\n" if meta.get("description") else "")
-            + f"内容{'（过长，只给出前一部分）' if truncated else ''}：\n{text[:MAX_UNDERSTAND_CHARS]}\n</source>")
-    insight, model = _understood(job, system, user)
+            + (f"简介：{meta['description'][:1000]}\n" if meta.get("description") else ""))
+    insight, model = _understood(job, system, head, text)
     data = insight.model_dump()
     data["topics"] = [t["name"] for t in data["topics"]]
     data["concepts"] = [c["name"] for c in data["concepts"]]

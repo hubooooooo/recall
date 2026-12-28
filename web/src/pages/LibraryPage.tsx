@@ -19,6 +19,7 @@ const STATUS_FILTERS: { value: string; label: string; params: Record<string, str
   { value: "", label: "全部", params: {} },
   { value: "deep", label: "已精读", params: { depth: "deep" } },
   { value: "coarse", label: "未精读", params: { stage: "coarse" } },
+  { value: "to_transcribe", label: "待转写", params: { stage: "to_transcribe" } },
   { value: "processing", label: "处理中", params: { stage: "processing" } },
   { value: "failed", label: "失败", params: { stage: "failed" } },
 ];
@@ -104,6 +105,7 @@ export function LibraryPage() {
             {totals && (
               <p className="mt-1 text-[13.5px] text-muted">
                 共 {total?.toLocaleString()} 条收藏 · 已精读 {totals.depth.deep.toLocaleString()} · 未精读 {totals.depth.coarse.toLocaleString()}
+                {totals.depth.to_transcribe ? ` · 待转写 ${totals.depth.to_transcribe.toLocaleString()}` : ""}
                 {processing ? ` · 处理中 ${processing.toLocaleString()}` : ""}
               </p>
             )}

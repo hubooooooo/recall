@@ -90,6 +90,8 @@ class BrainItem(Base):
     superseded_by: Mapped[int | None] = mapped_column(Integer, default=None)  # the newer item
     depth: Mapped[str] = mapped_column(String(16), default="deep")  # deep / coarse
     priority: Mapped[int] = mapped_column(Integer, default=0)
+    # 1: a coarse item the daily batch looked at and left, because only a transcription gives its words
+    needs_transcript: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(), default=_now, onupdate=_now)
 
 
@@ -619,6 +621,8 @@ def list_items(*, limit: int = 30, before_id: int | None = None, stage: str | No
         query = query.where(BrainItem.id < before_id)
     if stage == "processing":  # any stage still on its way to done (the library's 处理中 filter)
         query = query.where(BrainItem.stage.in_(STAGES[:6]))
+    elif stage in ("coarse", "to_transcribe"):  # waiting to be read / waiting for a transcription
+        query = query.where(BrainItem.stage == "coarse", BrainItem.needs_transcript == int(stage == "to_transcribe"))
     elif stage:
         query = query.where(BrainItem.stage == stage)
     if category:

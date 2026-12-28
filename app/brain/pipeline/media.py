@@ -53,18 +53,38 @@ def _classify(exc: Exception) -> MediaError:
     return MediaError(text[:300])
 
 
+class _Warnings:
+    """yt-dlp's messages; its warnings are kept because one of them tells a missing login apart
+    from a video that has no subtitles."""
+    def __init__(self):
+        self.seen: list[str] = []
+
+    def debug(self, message):
+        pass
+
+    info = error = debug
+
+    def warning(self, message, *args, **kwargs):
+        self.seen.append(str(message))
+
+
 def probe(url: str, *, cookies: Optional[str] = None) -> dict[str, Any]:
+    """The page's metadata. ``subtitles_need_login`` is set when it has subtitles that only a login shows."""
     import yt_dlp
 
     # writesubtitles: without it yt-dlp leaves Bilibili's subtitles out of the answer altogether and
     # every video went to transcription. Nothing is written: this call only reads the metadata.
+    said = _Warnings()
     try:
-        with yt_dlp.YoutubeDL({**_ydl_opts(cookies), "skip_download": True, "writesubtitles": True}) as ydl:
+        with yt_dlp.YoutubeDL({**_ydl_opts(cookies), "skip_download": True, "writesubtitles": True,
+                               "logger": said}) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as exc:  # yt-dlp raises DownloadError/ExtractorError with readable text
         raise _classify(exc) from None
     if info.get("_type") == "playlist" and info.get("entries"):
         info = next(e for e in info["entries"] if e)
+    if any("subtitles are only available when logged in" in w.lower() for w in said.seen):
+        info["subtitles_need_login"] = True
     return info
 
 

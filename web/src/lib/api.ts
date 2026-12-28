@@ -49,6 +49,7 @@ export type Item = {
   duration_s: number | null;
   stage: string;
   depth: string;
+  needs_transcript?: number;  // 1: no subtitles, the daily batch left it for a transcription
   error: string;
   origin: string;
   via?: string;  // share / sync: saved now; import: an old favourite
@@ -115,7 +116,7 @@ export type AskEvent =
   | { type: "error"; message: string };
 
 export type Status = {
-  depth: { deep: number; coarse: number; reading: number; failed: number };
+  depth: { deep: number; coarse: number; to_transcribe?: number; reading: number; failed: number };
   stages: Record<string, number>;
 };
 
@@ -256,7 +257,7 @@ export type Insights = {
   relations: Record<string, number>;
   usage: { day: string; realtime: number; backlog: number }[];
   quota: { realtime: number; backlog: number };
-  platforms: Record<string, { deep: number; coarse: number; reading: number; failed: number }>;
+  platforms: Record<string, { deep: number; coarse: number; to_transcribe?: number; reading: number; failed: number }>;
   growing: { id: number; name: string; category: string; item_count: number; new_30d: number; new_7d: number }[];
 };
 
@@ -290,7 +291,7 @@ export type Source = {
   id: number; name: string; platform: string; status: string; enabled: boolean; ever_ok: boolean;
   last_ok_at: string | null; next_run_at: string | null; last_error: string; fail_kind: string;
   login_command: string; login_text: string; can_import: boolean; import_status: string; imported: number;
-  deep_per_day: number; days_left: number; depth: { deep?: number; coarse?: number; reading?: number };
+  deep_per_day: number; days_left: number; depth: { deep?: number; coarse?: number; to_transcribe?: number; reading?: number };
   config?: { folders?: Record<string, { title: string; count?: number; enabled?: boolean }> };
   runs: { id: number; ok: boolean; found: number; new: number; finished_at: string | null }[];
   diagnosis: { cause_zh: string; owner_action_zh?: string; options?: { plan_zh: string; pros_zh?: string; cons_zh?: string }[];

@@ -55,6 +55,7 @@ function SourceCard({ src }: { src: Source }) {
   const folders = Object.entries(src.config?.folders || {});
   const d = src.depth || {};
   const waiting = (d.coarse || 0) + (d.reading || 0);
+  const toTranscribe = d.to_transcribe || 0;
   const importState: Record<string, [string, string | null, "start" | "pause" | null]> = {
     "": ["还没有导入旧收藏。导入后先只存标题和简介（马上能搜到），再每天精读一批。", "导入旧收藏", "start"],
     running: [`正在导入旧收藏：已导入 ${src.imported} 条，分批进行。`, "暂停导入", "pause"],
@@ -121,9 +122,10 @@ function SourceCard({ src }: { src: Source }) {
       {src.can_import && (
         <div className="mt-3 rounded-lg border border-line px-3 py-2.5 text-[13.5px]">
           <p>{importText}</p>
-          {(waiting > 0 || (d.deep || 0) > 0) && (
+          {(waiting > 0 || toTranscribe > 0 || (d.deep || 0) > 0) && (
             <p className="mt-0.5 text-muted">已精读 {d.deep || 0} 条，未精读 {waiting} 条{waiting ? `，按每天 ${src.deep_per_day} 条约 ${src.days_left} 天读完` : ""}</p>
           )}
+          {toTranscribe > 0 && <p className="mt-0.5 text-muted">另有 {toTranscribe} 条没有字幕，待转写：批量精读时先跳过，点开后可以「现在精读」</p>}
           {importButton && importAction && <Button size="sm" variant={importAction === "pause" ? "outline" : "default"} className="mt-2" onClick={() => importAct.mutate(importAction)}>{importButton}</Button>}
         </div>
       )}

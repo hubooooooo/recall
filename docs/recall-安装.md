@@ -45,6 +45,7 @@ python scripts/recall_app.py install         # 生成「应用程序」里的 Re
 | `RECALL_STT_BASE_URL` / `RECALL_STT_API_KEY` | 无字幕视频的云端转写接口（OpenAI 兼容的 `/audio/transcriptions`）。中转站模式下填同一地址，key 不填则用 `RELAY_API_KEY`；两者都不装 whisper 时必须配它 |
 | `RECALL_STT_MODEL` | 云端转写模型名，默认 `whisper-1` |
 | `RECALL_STT_CHUNK_SECONDS` | 云端转写每段的秒数，默认 300（5 分钟）。更长的音频切成小段依次上传，因为中转站会断开等太久的请求；仍然断开就调小 |
+| `RECALL_DEEP_PER_DAY` / `RECALL_DEEP_TRANSCRIBE` | 每天精读多少条旧收藏（默认 60）；批量精读时是否也转写没有字幕的（默认 0：标成「待转写」先跳过） |
 | `RECALL_QUOTA_REALTIME` / `RECALL_QUOTA_BACKLOG` | 每天模型调用上限：新分享 300、旧收藏 200（默认） |
 | `RECALL_BACKUP_KEEP_DAYS` | 每晚 2 点的数据库备份保留天数，默认 14；备份在 `~/RecallData/backups/profiles-nightly-*.db` |
 | `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |

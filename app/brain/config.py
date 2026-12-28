@@ -109,6 +109,11 @@ def deep_reads_per_day() -> int:
     return _int("RECALL_DEEP_PER_DAY", 60)
 
 
+def deep_reads_transcribe() -> bool:
+    """Whether the daily batch also transcribes old favourites without subtitles (off: they wait, marked)."""
+    return _int("RECALL_DEEP_TRANSCRIBE", 0) == 1
+
+
 def topic_pages_per_night() -> int:
     return _int("RECALL_TOPIC_PAGES_PER_NIGHT", 40)
 

@@ -24,8 +24,10 @@ export function InsightsPage() {
   const monthly = data.monthly.map((m) => ({ ...m, label: `${Number(String(m.month).slice(5))} 月` }));
   const deep = Object.values(data.platforms).reduce((n, p) => n + p.deep, 0);
   const waiting = Object.values(data.platforms).reduce((n, p) => n + p.coarse + p.reading, 0);
-  const progress = Object.entries(data.platforms).map(([p, v]) => ({ name: platformName(p), 已精读: v.deep, 未精读: v.coarse + v.reading, 失败: v.failed }))
-    .sort((a, b) => (b.已精读 + b.未精读) - (a.已精读 + a.未精读));
+  const toTranscribe = Object.values(data.platforms).reduce((n, p) => n + (p.to_transcribe || 0), 0);
+  const progress = Object.entries(data.platforms)
+    .map(([p, v]) => ({ name: platformName(p), 已精读: v.deep, 未精读: v.coarse + v.reading, 待转写: v.to_transcribe || 0, 失败: v.failed }))
+    .sort((a, b) => (b.已精读 + b.未精读 + b.待转写) - (a.已精读 + a.未精读 + a.待转写));
   const relations = Object.entries(data.relations).map(([k, n]) => ({ key: k, name: RELATIONS[k]?.name || k, n })).sort((a, b) => b.n - a.n);
   const links = relations.reduce((n, r) => n + r.n, 0);
   const topics = data.categories.reduce((n, c) => n + c.topics, 0);
@@ -36,7 +38,7 @@ export function InsightsPage() {
       <PageHeader title="洞察" subtitle="你的收藏是怎么长起来的" />
       <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Kpi label="收藏" value={data.total} />
-        <Kpi label="已精读" value={deep} hint={`未精读 ${waiting.toLocaleString()}`} />
+        <Kpi label="已精读" value={deep} hint={`未精读 ${waiting.toLocaleString()}${toTranscribe ? ` · 待转写 ${toTranscribe.toLocaleString()}` : ""}`} />
         <Kpi label="主题" value={topics} hint={`${data.categories.length} 个大类`} />
         <Kpi label="收藏之间的关联" value={links} />
       </div>
@@ -58,7 +60,7 @@ export function InsightsPage() {
           </ResponsiveContainer>
         </Card>
 
-        <Card title="各平台精读进度" note={`精读：AI 读完全文、写摘要、找关联；未精读的已能搜到，每天精读一批`}>
+        <Card title="各平台精读进度" note={`精读：AI 读完全文、写摘要、找关联；未精读的已能搜到，每天精读一批；待转写的没有字幕，批量精读时先跳过`}>
           <ResponsiveContainer width="100%" height={240}>
             <BarChart data={progress} layout="vertical" margin={{ top: 8, right: 16, bottom: 0, left: 8 }}>
               <CartesianGrid horizontal={false} stroke="#EEECE6" />
@@ -68,6 +70,7 @@ export function InsightsPage() {
               <Legend {...legend()} />
               <Bar dataKey="已精读" stackId="p" fill="#4B57D6" maxBarSize={22} />
               <Bar dataKey="未精读" stackId="p" fill="#D9DCF5" maxBarSize={22} />
+              <Bar dataKey="待转写" stackId="p" fill="#E6D3A8" maxBarSize={22} />
               <Bar dataKey="失败" stackId="p" fill="#C0392B" radius={[0, 3, 3, 0]} maxBarSize={22} />
             </BarChart>
           </ResponsiveContainer>
