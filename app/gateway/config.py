@@ -413,7 +413,7 @@ def _validate(cfg: GatewayConfig) -> None:
 
 
 BRAIN_TASKS = ("brain_extract", "brain_link", "brain_answer", "brain_topic_page", "brain_review", "brain_diagnose",
-               "brain_digest", "brain_weekly", "brain_organize", "brain_output")
+               "brain_digest", "brain_weekly", "brain_organize", "brain_output", "brain_correct")
 
 
 def _recall_defaults(cfg: GatewayConfig) -> None:

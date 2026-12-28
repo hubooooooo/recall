@@ -15,8 +15,8 @@ import pytest
 from app import db
 from app.brain import config, jobs, llm
 from app.brain.collectors import ego
-from app.brain.pipeline import chunk, media, stages
-from app.brain.schemas import Insight, LinkResult, PartNotes
+from app.brain.pipeline import chunk, correct, media, stages
+from app.brain.schemas import Insight, LinkResult, PartNotes, TranscriptFixes
 from app.brain.worker import Worker
 from app.data_access import brain, brain_knowledge, brain_search, user_scope
 
@@ -164,7 +164,9 @@ def env(monkeypatch):
 
     def fake_llm(task, system, user, model, *, lane="realtime", timeout=None):
         calls.append({"task": task, "system": system, "user": user, "lane": lane})
-        if model is Insight:
+        if model is TranscriptFixes:
+            value = TranscriptFixes()
+        elif model is Insight:
             rag = "RAG" in user
             value = Insight(summary_zh="讲 RAG 检索增强生成" if rag else "讲复利", points=["RAG 先检索再生成" if rag else "复利"],
                             concepts=["RAG"] if rag else ["复利"], category="ai" if rag else "life",
@@ -338,6 +340,7 @@ def test_no_subtitle_goes_through_local_transcription(env, monkeypatch, tmp_path
         return wav
     monkeypatch.setattr(media, "download_audio_file", download)
     monkeypatch.setattr(media, "to_wav", convert)
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
     monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "长期主义 复利 时间 " * 5}], "zh"))
     item_id = share("https://youtu.be/c", "播客")
     Worker(uid).drain()
@@ -362,7 +365,7 @@ def _fake_audio(monkeypatch, tmp_path, name="a.m4a"):
 
 
 def test_cloud_stt_transcribes_without_whisper(env, monkeypatch, tmp_path):
-    """Order since the rework: cloud STT first — whisper is not even called on success."""
+    """Without whisper on this Mac, the cloud does it."""
     from app.gateway import providers
 
     uid, _ = env
@@ -378,7 +381,6 @@ def test_cloud_stt_transcribes_without_whisper(env, monkeypatch, tmp_path):
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     src = _fake_audio(monkeypatch, tmp_path)
-    monkeypatch.setattr(media, "transcribe_wav", lambda path: (_ for _ in ()).throw(AssertionError("whisper")))
     item_id = share("https://youtu.be/stt-ok", "播客")
     try:
         Worker(uid).drain()
@@ -395,33 +397,73 @@ def test_cloud_stt_transcribes_without_whisper(env, monkeypatch, tmp_path):
     assert "whisper-1" in body and "verbose_json" in body
 
 
-def test_cloud_stt_failure_falls_back_to_whisper(env, monkeypatch, tmp_path):
+@pytest.fixture
+def whisper_and_cloud(env, monkeypatch, tmp_path):
+    """Whisper installed and cloud STT configured: (item id, wav, what whisper does, the cloud's requests)."""
     from app.gateway import providers
 
-    uid, _ = env
     _stt_on(monkeypatch)
-    providers.set_transport_factory(lambda: httpx.MockTransport(lambda r: httpx.Response(500, text="boom")))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"language": "zh", "segments": [
+            {"start": 0, "end": 3, "text": "这是云端兜底转写出来的一段足够长的字幕内容"}]})
+    providers.set_transport_factory(lambda: httpx.MockTransport(handle))
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
-    src = _fake_audio(monkeypatch, tmp_path)
+    _fake_audio(monkeypatch, tmp_path)
     wav = tmp_path / "a.wav"
-    converted = []
 
     def convert(p):
-        converted.append(p)
+        p.unlink()  # like the real one
         wav.write_bytes(b"RIFF")
         return wav
     monkeypatch.setattr(media, "to_wav", convert)
-    monkeypatch.setattr(media, "transcribe_wav",
-                        lambda path: ([{"start": 0, "end": 3, "text": "这是本地转写兜底写出来的一段足够长的字幕"}], "zh"))
-    item_id = share("https://youtu.be/stt-fb", "播客")
-    try:
-        Worker(uid).drain()
-    finally:
-        providers.set_transport_factory(None)
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
+    yield share("https://youtu.be/both", "播客"), wav, lambda run: monkeypatch.setattr(media, "transcribe_wav", run), requests
+    providers.set_transport_factory(None)
+
+
+def test_local_whisper_goes_first_and_nothing_is_paid(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+    whisper(lambda path: ([{"start": 0, "end": 3, "text": "这是本地转写直接写出来的一段足够长的字幕内容"}], "zh"))
+    Worker(env[0]).drain()
     assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
-    assert brain.get_content(item_id)["transcript"][0]["text"].startswith("这是本地转写兜底")
-    assert converted and not wav.exists()
+    content = brain.get_content(item_id)
+    assert content["transcript"][0]["text"].startswith("这是本地转写") and content["transcript_source"] == "asr"
+    assert not requests and not wav.exists()
+
+
+def test_the_cloud_catches_a_failed_local_transcription(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+
+    def crash(path):
+        raise media.MediaError("转写失败：CalledProcessError")
+    whisper(crash)
+    Worker(env[0]).drain()
+    assert brain.get_item(item_id)["stage"] == "done", brain.get_item(item_id)["error"]
+    assert brain.get_content(item_id)["transcript"][0]["text"].startswith("这是云端兜底")
+    assert len(requests) == 1 and not wav.exists()
+
+
+def test_a_failed_batch_transcription_is_not_sent_to_the_cloud(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+
+    def crash(path):
+        raise media.MediaError("转写失败：CalledProcessError")
+    whisper(crash)
+    with pytest.raises(media.MediaError, match="转写失败"):
+        stages.transcribe({"item_id": item_id, "lane": "backlog"})
+    assert not requests and not wav.exists()
+
+
+def test_nothing_heard_locally_is_not_sent_to_the_cloud(env, whisper_and_cloud):
+    item_id, wav, whisper, requests = whisper_and_cloud
+    whisper(lambda path: ([], "zh"))
+    with pytest.raises(jobs.Permanent, match="没有人声"):
+        stages.transcribe({"item_id": item_id, "lane": "realtime"})
+    assert not requests and not wav.exists()
 
 
 def test_cloud_stt_down_but_no_whisper_retries_normally(env, monkeypatch, tmp_path):
@@ -435,11 +477,7 @@ def test_cloud_stt_down_but_no_whisper_retries_normally(env, monkeypatch, tmp_pa
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     _fake_audio(monkeypatch, tmp_path)
-
-    def no_whisper(path):
-        raise media.MediaError("本地转写没有安装", missing_tool=True)
     monkeypatch.setattr(media, "to_wav", lambda p: p)
-    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
     item_id = share("https://youtu.be/stt-both", "播客")
     try:
         with pytest.raises(media.MediaError) as exc:
@@ -462,11 +500,7 @@ def test_empty_cloud_result_without_whisper_is_permanent(env, monkeypatch, tmp_p
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     _fake_audio(monkeypatch, tmp_path)
-
-    def no_whisper(path):
-        raise media.MediaError("本地转写没有安装", missing_tool=True)
     monkeypatch.setattr(media, "to_wav", lambda p: p)
-    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
     item_id = share("https://youtu.be/stt-empty", "播客")
     try:
         with pytest.raises(jobs.Permanent):
@@ -480,17 +514,13 @@ def test_no_stt_and_no_whisper_names_the_two_ways_out(env, monkeypatch, tmp_path
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
                                                                    "formats": [{"format_id": "a", "acodec": "mp3"}]})
     _fake_audio(monkeypatch, tmp_path)
-
-    def no_whisper(path):
-        raise media.MediaError("本地转写没有安装", missing_tool=True)
     monkeypatch.setattr(media, "to_wav", lambda p: p)
-    monkeypatch.setattr(media, "transcribe_wav", no_whisper)
     item_id = share("https://youtu.be/stt-none", "播客")
     Worker(uid).drain()
     item = brain.get_item(item_id)
     assert item["stage"] == "queued"
     assert "云端转写没有配置" in item["error"] and "RECALL_STT_BASE_URL" in item["error"]
-    assert "scripts/recall_setup.sh --with-local-models" in item["error"] and "二选一" in item["error"]
+    assert "scripts/recall_setup.sh --with-local-whisper" in item["error"] and "二选一" in item["error"]
 
 
 def test_stt_chunks_big_files_and_offsets_their_segments(monkeypatch, tmp_path):
@@ -821,9 +851,10 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
     wav = tmp_path / "a.wav"
     wav.write_bytes(b"wav")
     monkeypatch.setattr(media, "to_wav", lambda src: wav)
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
     monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 3, "text": "大家好今天讲剪辑"}], "zh"))
     assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"
-    assert brain.get_content(item["id"])["transcript_source"] == "asr"
+    assert brain.get_content(item["id"])["transcript_source"] == "asr_local"
     assert (brain.get_item(item["id"])["title"], brain.get_item(item["id"])["duration_s"]) == ("AI 剪辑经验", 61.0)
 
     monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": True, "saved": None, "desc": ""})
@@ -946,6 +977,160 @@ def test_entries_beyond_the_limit_are_dropped_not_the_whole_answer():
             Insight.model_validate({**many, **broken})
     limits = Insight.model_json_schema()["properties"]
     assert (limits["points"]["maxItems"], limits["actions"]["maxItems"]) == (8, 3)  # the model is still told
+
+
+# ------------------------------------------------------------------ correcting a local transcript
+
+HEARD = ["今天讲 Cloud 3.5 的产言", "他说的是产言", "没有听错的一行"]
+
+
+@pytest.fixture
+def heard(env, monkeypatch):
+    """An item just transcribed locally: (item id, answer(replies), the pieces the model was sent).
+    A reply is a list of (line, wrong, right), or an exception."""
+    item_id = share("https://youtu.be/heard", "产研访谈")
+    brain.update_item(item_id, lang="zh")
+    brain.save_content(item_id, transcript=[{"start": i, "end": i + 1, "text": t} for i, t in enumerate(HEARD)],
+                       transcript_source=correct.LOCAL, raw_meta={"note": "备注"})
+    sent, replies = [], []
+
+    def run(task, system, user, model, *, lane="realtime", timeout=None):
+        sent.append({"task": task, "user": user, "lane": lane})
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return llm.LLMResult(TranscriptFixes(fixes=[{"n": n, "wrong": w, "right": r} for n, w, r in reply]), "m", 1)
+    monkeypatch.setattr(llm, "run", run)
+    return item_id, replies, sent
+
+
+def _correct(item_id, job=None):
+    correct.run(job or {"item_id": item_id, "lane": "backlog"}, brain.get_item(item_id))
+    content = brain.get_content(item_id)
+    return [s["text"] for s in content["transcript"]], content
+
+
+def test_misheard_words_are_corrected_once_and_the_original_is_kept(heard):
+    item_id, replies, sent = heard
+    replies.append([(0, "Cloud 3.5", "Claude 3.5"), (0, "产言", "产研"), (1, "产言", "产研")])
+    texts, content = _correct(item_id)
+    assert texts == ["今天讲 Claude 3.5 的产研", "他说的是产研", "没有听错的一行"]
+    assert [(s["start"], s["end"]) for s in content["transcript"]] == [(0, 1), (1, 2), (2, 3)]
+    assert content["raw_meta"] == {"note": "备注", "asr_original": {"0": HEARD[0], "1": HEARD[1]}}
+    assert content["transcript_source"] == "asr"
+    [call] = sent
+    assert (call["task"], call["lane"]) == ("brain_correct", "backlog")
+    assert "标题：产研访谈" in call["user"] and "1|他说的是产言" in call["user"]
+    assert _correct(item_id)[0] == texts and len(sent) == 1  # read again: not corrected (or paid) again
+
+
+@pytest.mark.parametrize("fix", [
+    (0, "不在这行", "随便"), (9, "产言", "产研"), (-1, "没有听错", "听错"), (1, "言", "研"), (1, "产言", ""), (1, "", "产研"),
+    (1, "产言", "产研，另外他还补充了很多原文里并没有说过的内容")])
+def test_a_correction_that_does_not_fit_its_line_is_dropped(heard, fix):
+    item_id, replies, _ = heard
+    replies.append([fix])
+    texts, content = _correct(item_id)
+    assert texts == HEARD and content["raw_meta"]["asr_original"] == {}
+
+
+def test_only_local_chinese_transcripts_are_corrected(heard):
+    item_id, _, sent = heard
+    brain.update_item(item_id, lang="en")
+    assert _correct(item_id)[0] == HEARD
+    brain.update_item(item_id, lang="zh")
+    for source in ("asr", "platform_subtitle", "platform_auto_subtitle"):
+        brain.save_content(item_id, transcript_source=source)
+        assert _correct(item_id)[0] == HEARD
+    assert not sent
+
+
+@pytest.mark.parametrize("kind", ["failed", "schema"])
+def test_a_piece_that_cannot_be_corrected_keeps_its_words(heard, monkeypatch, kind):
+    item_id, replies, sent = heard
+    monkeypatch.setattr(correct, "PIECE_CHARS", 1)  # a piece per line
+    replies += [llm.BrainLLMError(kind), [(1, "产言", "产研"), (0, "产言", "产研")], []]  # line 0 is not in piece 1
+    texts, content = _correct(item_id)
+    assert texts == [HEARD[0], "他说的是产研", HEARD[2]] and content["transcript_source"] == "asr"
+    assert len(sent) == 3
+
+
+def test_a_correction_cut_short_by_the_quota_goes_on_where_it_stopped(heard, monkeypatch):
+    item_id, replies, sent = heard
+    monkeypatch.setattr(correct, "PIECE_CHARS", 1)
+    brain.enqueue_job("understand", item_id=item_id, lane="backlog")
+    job = next(j for j in brain.item_jobs(item_id) if j["kind"] == "understand")
+    replies += [[(0, "产言", "产研")], llm.BrainLLMError("quota")]
+    with pytest.raises(llm.BrainLLMError):
+        _correct(item_id, {**job, "item_id": item_id, "lane": "backlog"})
+    assert brain.get_content(item_id)["transcript_source"] == correct.LOCAL  # not half corrected
+    again = next(j for j in brain.claim_jobs(["understand"], limit=9, lease_s=60) if j["id"] == job["id"])
+    replies += [[(1, "产言", "产研")], []]
+    assert _correct(item_id, again)[0] == ["今天讲 Cloud 3.5 的产研", "他说的是产研", HEARD[2]]
+    assert len(sent) == 4  # three pieces, and the one the quota stopped
+
+
+def test_pieces_cover_every_line_once():
+    texts = ["字" * n for n in (1, 500, 300, 3, 2000, 7)]
+    pieces = correct._pieces(texts)
+    assert [n for p in pieces for n in p] == list(range(6)) and pieces == [range(0, 3), range(3, 5), range(5, 6)]
+    assert correct._pieces([]) == []
+
+
+@pytest.fixture
+def fake_whisper(monkeypatch, tmp_path):
+    """whisper-cli as a function: run(lines, language its sample is heard as, seconds of audio,
+    lines without context) -> (result, commands)."""
+    import wave
+
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
+
+    def run(lines, heard="zh", seconds=60, retried=()):
+        wav, commands = tmp_path / "a.wav", []
+        with wave.open(str(wav), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(bytes(2 * 16000 * seconds))
+
+        def cli(cmd, **kwargs):
+            commands.append(cmd)
+            if "-dl" in cmd:
+                with wave.open(cmd[cmd.index("-f") + 1]) as sample:
+                    assert sample.getnframes() == 30 * 16000
+                return subprocess.CompletedProcess(cmd, 0, "", f"auto-detected language: {heard} (p = 0.99)" if heard else "?")
+            Path(cmd[cmd.index("-of") + 1]).with_suffix(".json").write_text(json.dumps({
+                "result": {"language": cmd[cmd.index("-l") + 1]},
+                "transcription": [{"offsets": {"from": i * 1000, "to": i * 1000 + 900}, "text": t}
+                                  for i, t in enumerate(retried if "-mc" in cmd else lines)]}))
+            return subprocess.CompletedProcess(cmd, 0)
+        monkeypatch.setattr(media.subprocess, "run", cli)
+        result = media.transcribe_wav(wav)
+        assert [p.name for p in tmp_path.iterdir() if p.suffix in (".wav", ".json")] == ["a.wav"]  # nothing left behind
+        return result, commands
+    return run
+
+
+@pytest.mark.parametrize("heard, seconds, language, runs", [
+    ("zh", 60, "zh", 2),     # three places decide, not an opening in another language
+    ("", 60, "auto", 2),     # no answer: whisper decides as before
+    ("zh", 20, "auto", 1)])  # too short to sample
+def test_whisper_is_told_the_language_heard_across_the_recording(fake_whisper, heard, seconds, language, runs):
+    (segments, lang), commands = fake_whisper(["大家好"], heard, seconds)
+    assert (len(commands), commands[-1][commands[-1].index("-l") + 1]) == (runs, language)
+    assert (segments, lang) == ([{"start": 0.0, "end": 0.9, "text": "大家好"}], language)
+
+
+def test_a_transcript_stuck_on_one_line_is_done_again_without_context(fake_whisper):
+    stuck = ["开头"] + ["我给你吃了"] * 10
+    (segments, _), commands = fake_whisper(["对"] * 9 + ["好"])
+    assert len(segments) == 10 and len(commands) == 2  # people do say 对对对
+    (segments, lang), commands = fake_whisper(stuck, retried=["开头", "听清楚了"])
+    assert [s["text"] for s in segments] == ["开头", "听清楚了"] and lang == "zh"
+    assert "-mc" not in commands[-2] and commands[-1][commands[-1].index("-mc") + 1] == "0"
+    with pytest.raises(media.MediaError, match="陷入重复") as exc:
+        fake_whisper(stuck, retried=stuck)
+    assert not exc.value.permanent
 
 
 def test_missing_whisper_waits_instead_of_failing(env, monkeypatch, tmp_path):

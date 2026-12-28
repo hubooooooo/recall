@@ -9,17 +9,22 @@ temporary files are always deleted.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import subprocess
 import uuid
+import wave
 from pathlib import Path
 from typing import Any, Optional
 
 from app.brain import config
 
+log = logging.getLogger("app.brain.media")
+
 SUB_EXT_ORDER = ("json3", "srv3", "vtt", "srt", "json")
 PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "ai-zh", "en", "en-US", "en-GB", "ai-en", "ja")
+STUCK_LINES = 10  # the same line this many times in a row (real speech stayed below 6 in 18 recordings, 2026-12-28)
 
 
 class MediaError(RuntimeError):
@@ -239,17 +244,71 @@ def to_wav(src: Path) -> Path:
     return wav
 
 
+def whisper_installed() -> bool:
+    """whisper.cpp and its model are on this Mac (scripts/recall_setup.sh --with-local-whisper)."""
+    cli = config.bin_path("whisper-cli")
+    return config.whisper_model().exists() and bool(shutil.which(cli) or Path(cli).exists())
+
+
+def _spoken_language(wav: Path) -> str:
+    """The language heard in three places across the recording, or "auto" when that gives no answer.
+
+    whisper itself only listens to the first 30 seconds: a Chinese documentary that opens with some
+    Japanese came out as 19 minutes of one repeated Japanese sentence (2026-12-28)."""
+    sample = wav.with_name(f"{wav.stem}_sample.wav")
+    try:
+        with wave.open(str(wav)) as src:
+            total, part = src.getnframes(), 10 * src.getframerate()
+            if total <= 3 * part:
+                return "auto"
+            with wave.open(str(sample), "wb") as out:
+                out.setparams(src.getparams())
+                for spot in (0.2, 0.5, 0.8):
+                    src.setpos(min(int(total * spot), total - part))
+                    out.writeframes(src.readframes(part))
+        proc = subprocess.run([config.bin_path("whisper-cli"), "-m", str(config.whisper_model()), "-f", str(sample), "-dl"],
+                              capture_output=True, text=True, errors="replace", timeout=300)
+    except (wave.Error, EOFError, OSError, subprocess.SubprocessError):
+        return "auto"
+    finally:
+        sample.unlink(missing_ok=True)
+    found = re.search(r"auto-detected language: (\w+)", proc.stderr + proc.stdout)
+    return found.group(1) if found else "auto"
+
+
+def _stuck(segments: list[dict]) -> bool:
+    """whisper lost the thread and wrote one line over and over: not a transcript."""
+    run = 1
+    for before, after in zip(segments, segments[1:]):
+        run = run + 1 if after["text"] == before["text"] else 1
+        if run >= STUCK_LINES:
+            return True
+    return False
+
+
 def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
     """whisper.cpp large-v3-turbo (Metal). Returns (segments, detected language)."""
-    model = config.whisper_model()
-    cli = config.bin_path("whisper-cli")
-    if not model.exists() or not (shutil.which(cli) or Path(cli).exists()):
+    if not whisper_installed():
         raise MediaError("本地转写没有安装：需要 ~/RecallData/bin/whisper-cli 和 whisper 模型", missing_tool=True)
+    language = _spoken_language(wav)
+    segments, heard = _run_whisper(wav, ["-l", language])
+    if _stuck(segments):
+        # Not carrying the previous lines over breaks the loop; not the default, because it also
+        # mixes traditional characters into Chinese.
+        log.warning("local whisper repeated itself on %s, once more without context", wav.name)
+        segments, heard = _run_whisper(wav, ["-l", language, "-mc", "0"])
+        if _stuck(segments):
+            raise MediaError("本地转写陷入重复，结果不可用")
+    return segments, heard
+
+
+def _run_whisper(wav: Path, options: list[str]) -> tuple[list[dict], str]:
     out_base = wav.with_suffix("")
     try:
-        subprocess.run([cli, "-m", str(model), "-f", str(wav), "-l", "auto", "-oj", "-of", str(out_base), "-np"],
+        subprocess.run([config.bin_path("whisper-cli"), "-m", str(config.whisper_model()), "-f", str(wav), *options,
+                        "-oj", "-of", str(out_base), "-np"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=4 * 3600)
-        data = json.loads(out_base.with_suffix(".json").read_text(encoding="utf-8"))
+        data = json.loads(out_base.with_suffix(".json").read_text(encoding="utf-8", errors="replace"))
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, json.JSONDecodeError) as exc:
         raise MediaError(f"转写失败：{type(exc).__name__}") from None
     finally:

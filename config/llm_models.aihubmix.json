@@ -1,5 +1,5 @@
 {
-  "_readme": "AIHubMix 中转站配置：聊天 + 1024 维向量（text-embedding-3-small dimensions=1024）。API Key 从 .env 的 RELAY_API_KEY 读取。读收藏（brain_extract）和找关联（brain_link）量最大，用便宜的 relay-chat-reader；问答、主题页、日报等仍用 relay-chat-strong。",
+  "_readme": "AIHubMix 中转站配置：聊天 + 1024 维向量（text-embedding-3-small dimensions=1024）。API Key 从 .env 的 RELAY_API_KEY 读取。读收藏（brain_extract）、找关联（brain_link）和本地转写的纠错（brain_correct）量最大，用便宜的 Haiku（纠错调低了推理强度，免得超过 30 秒被断开）；纠错没有备用模型，失败的那段保留原文；问答、主题页、日报等仍用 relay-chat-strong。",
   "providers": {
     "relay": {
       "protocol": "openai",
@@ -28,6 +28,15 @@
       "timeout": 120,
       "max_tokens": 8192
     },
+    "relay-chat-corrector": {
+      "provider": "relay",
+      "model": "claude-haiku-5-5",
+      "timeout": 60,
+      "max_tokens": 8192,
+      "params": {
+        "reasoning_effort": "low"
+      }
+    },
     "relay-embed": {
       "provider": "relay",
       "model": "text-embedding-3-small",
@@ -47,6 +56,7 @@
   "task_chains": {
     "brain_extract": ["relay-chat-reader", "relay-chat-fast"],
     "brain_link": ["relay-chat-reader", "relay-chat-fast"],
+    "brain_correct": ["relay-chat-corrector"],
     "brain_answer": ["relay-chat-strong", "relay-chat-fast"],
     "brain_topic_page": ["relay-chat-strong", "relay-chat-fast"],
     "brain_review": ["relay-chat-strong", "relay-chat-fast"],

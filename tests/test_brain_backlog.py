@@ -222,6 +222,32 @@ def test_transcriptions_can_be_switched_on_for_the_daily_batch(old_videos, monke
     assert (job["kind"], job["lane"]) == ("transcribe", "backlog")
 
 
+def test_the_daily_batch_leaves_long_recordings_waiting(old_videos, monkeypatch):
+    silent = old_videos["silent"]
+    monkeypatch.setenv("RECALL_DEEP_TRANSCRIBE", "1")
+    brain.update_item(silent, duration_s=3601)
+    assert backlog.queue_deep_reads(now=NOW) == 2  # only the page tells that this one has no subtitles
+    run(("fetch",))
+    item = brain.get_item(silent)
+    assert (item["stage"], item["needs_transcript"]) == ("coarse", 1)
+    assert brain.job_counts().get("transcribe") is None
+    assert backlog.queue_deep_reads(now=NOW) == 0  # marked and too long: not picked again
+    monkeypatch.setenv("RECALL_DEEP_TRANSCRIBE_MAX_MINUTES", "61")
+    assert backlog.queue_deep_reads(now=NOW) == 1
+    run(("fetch",))
+    [job] = [j for j in brain.item_jobs(silent) if j["status"] == "queued"]
+    assert (job["kind"], job["lane"]) == ("transcribe", "backlog")
+
+
+@pytest.mark.parametrize("on, minutes, duration, transcribes", [
+    ("0", "60", 60, False), ("1", "60", 3600, True), ("1", "60", 3601, False),
+    ("1", "60", None, True), ("1", "0", 36_000, True), ("1", "", 3601, False)])
+def test_which_recordings_the_batch_transcribes(monkeypatch, on, minutes, duration, transcribes):
+    monkeypatch.setenv("RECALL_DEEP_TRANSCRIBE", on)
+    monkeypatch.setenv("RECALL_DEEP_TRANSCRIBE_MAX_MINUTES", minutes)
+    assert config.batch_transcribes(duration) is transcribes
+
+
 def test_a_lost_login_or_a_failed_download_is_not_taken_for_no_subtitles(old_videos, monkeypatch):
     silent, subtitled = old_videos["silent"], old_videos["subtitled"]
     without = stages.media.probe

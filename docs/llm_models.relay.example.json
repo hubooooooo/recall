@@ -38,6 +38,7 @@
   "task_chains": {
     "brain_extract": ["relay-chat-strong", "relay-chat-fast"],
     "brain_link": ["relay-chat-strong", "relay-chat-fast"],
+    "brain_correct": ["relay-chat-strong", "relay-chat-fast"],
     "brain_answer": ["relay-chat-strong", "relay-chat-fast"],
     "brain_topic_page": ["relay-chat-strong", "relay-chat-fast"],
     "brain_review": ["relay-chat-strong", "relay-chat-fast"],

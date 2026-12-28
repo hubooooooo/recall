@@ -38,7 +38,7 @@
 <td width="50%" valign="top">
 
 ### 🧠 读懂每一条
-- 有字幕用字幕，没有就在本机转写（whisper.cpp），音频用完即删
+- 有字幕用字幕，没有就转写：装了 whisper.cpp 先在本机做，否则走云端；音频用完即删
 - 中文摘要、关键观点、金句、可做的事
 - 四大类 + 细分主题，并标出内容的时效
 
@@ -103,7 +103,7 @@ flowchart TB
 需要手机访问或全天自动同步时，再改用常开方式（由 launchd 托管，崩溃自动重启）。
 
 - **AI**：聊天、向量、语音转写默认走一个中转站（OpenAI 兼容，配 `LLM_CONFIG_FILE` 和 `RELAY_API_KEY` 即可）；每天上限新内容 300 次、旧收藏 200 次（可在 `.env` 调）
-- **可选本地通道**：Claude Code 订阅（理解、问答）、Ollama bge-m3（向量）、whisper.cpp（转写），装不装都不影响默认路径
+- **可选本地通道**：Claude Code 订阅（理解、问答）、Ollama bge-m3（向量）、whisper.cpp（转写，装了就优先用，省掉转写费用），不装也能用
 - **访问**：手机走腾讯云中转（HTTPS 域名 + 隧道）或 Tailscale；Mac 侧只监听 127.0.0.1
 - **备份**：每晚 2 点备份数据库到 `~/RecallData/backups`，保留 14 天，失败会推送通知
 - 每一步失败都会自动重试，仍失败时网页上会显示原因和「重试」按钮
@@ -148,7 +148,7 @@ Agent 本身的只读和确认原则不变。
 需要一台 Apple 芯片的 Mac。全程不需要 Homebrew 和管理员密码。
 
 ```bash
-bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地模型可选加 --with-local-models
+bash scripts/recall_setup.sh                 # Python 依赖、采集浏览器、ffmpeg；本地转写可选加 --with-local-whisper
 cp .env.example .env                         # 然后编辑 .env：配中转站的地址和 key
 python scripts/recall_pair.py --init         # 生成主人身份，打印配对链接
 python scripts/recall_login.py               # 在采集浏览器里登录 B 站和抖音

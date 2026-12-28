@@ -44,6 +44,7 @@ class PageMediaError(RuntimeError):
 def pick_bilibili_audio(playinfo: dict[str, Any]) -> list[str]:
     """Candidate URLs of the smallest speech-adequate audio track (base first, then backups)."""
     data = playinfo.get("data") or playinfo.get("result") or {}
+    data = data.get("video_info") or data  # bangumi pages (documentaries, series) keep it one level down
     tracks = ((data.get("dash") or {}).get("audio") or [])
     if not tracks:
         return []
@@ -90,6 +91,8 @@ def bilibili_audio(url: str, *, timeout_s: float = 30.0) -> Path:
     """Download a Bilibili video's audio through the logged-in collection browser."""
     if not browser.available():
         raise PageMediaError("采集浏览器还没有登录 B 站：运行 python scripts/recall_login.py bilibili", needs_login=True)
+    from playwright.sync_api import Error as PageError
+
     dest = config.tmp_dir() / f"page_{uuid.uuid4().hex}.m4a"
     with browser.session() as context:
         captured: dict[str, Any] = {}
@@ -106,7 +109,10 @@ def bilibili_audio(url: str, *, timeout_s: float = 30.0) -> Path:
         page.goto(url, wait_until="domcontentloaded", timeout=timeout_s * 1000)
         urls: list[str] = []
         for _ in range(int(timeout_s * 2)):
-            info = page.evaluate("() => window.__playinfo__ || null") or captured.get("playurl")
+            try:
+                info = page.evaluate("() => window.__playinfo__ || null") or captured.get("playurl")
+            except PageError:  # the page is moving on (a documentary opens its bangumi page): look again there
+                info = None
             urls = pick_bilibili_audio(info) if info else []
             if urls:
                 break

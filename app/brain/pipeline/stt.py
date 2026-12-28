@@ -1,7 +1,7 @@
 """Cloud speech-to-text for audio without platform subtitles (OpenAI-compatible API).
 
-Transcription order since the lightweight rework: platform subtitles → cloud STT
-(this module) → local whisper.cpp. The endpoint is the usual
+Transcription order: platform subtitles → local whisper.cpp when it is installed (free)
+→ cloud STT (this module). The endpoint is the usual
 ``/audio/transcriptions`` with ``response_format=verbose_json``, so the same relay
 that serves chat and embeddings can serve it: ``RECALL_STT_BASE_URL`` plus
 ``RECALL_STT_API_KEY`` (falls back to ``RELAY_API_KEY``).
@@ -11,7 +11,7 @@ Short audio is uploaded in its original container. Audio longer than one chunk
 compressed pieces whose times are shifted back; a piece that fails is retried on its
 own first. A piece the API rejects is converted to wav once and retried. Failures are
 classified MediaError and are never permanent: auth, rate limit, timeout and outage
-all just retry or fall back to local whisper.
+all just retry.
 """
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def transcribe_file(path: Path) -> tuple[list[dict], str]:
     language = ""
     try:
         for part, offset in parts:
-            # One upload has nothing paid before it: the job's own retry (or whisper) handles it.
+            # One upload has nothing paid before it: the job's own retry handles it.
             data = _post_piece(part) if len(parts) > 1 else _post(part)
             language = language or str(data.get("language") or "")
             segments.extend(_segments(data, offset))

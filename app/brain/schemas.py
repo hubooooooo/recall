@@ -57,6 +57,17 @@ class PartNotes(BaseModel):
     injection_seen: bool = False
 
 
+class TranscriptFix(BaseModel):
+    n: int = Field(description="行号")
+    wrong: str = Field(description="这一行里听错的词，逐字照抄")
+    right: str = Field(description="正确写法")
+
+
+class TranscriptFixes(BaseModel):
+    """Misheard words in one piece of a transcript. No limits here: correct.apply drops what does not fit."""
+    fixes: list[TranscriptFix] = Field(default_factory=list)
+
+
 class LinkJudgement(BaseModel):
     candidate: int = Field(ge=1, description="旧内容编号")
     relation: Literal["same_concept", "supports", "contradicts", "extends", "updates"]
