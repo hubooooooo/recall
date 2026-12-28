@@ -6,6 +6,13 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 
+def _drop_extras(cls, value, info):
+    """Models list one entry too many now and then (9 points for 8). The first ones are what was
+    asked for; rejecting the answer would pay for the whole reading again, or leave it to a weaker model."""
+    limit = next(m.max_length for m in cls.model_fields[info.field_name].metadata if hasattr(m, "max_length"))
+    return value[:limit] if isinstance(value, list) else value
+
+
 class Topic(BaseModel):
     name: str = Field(max_length=20, description="细分主题名，2–10 个字")
     description: str = Field(default="", max_length=120)
@@ -14,6 +21,8 @@ class Topic(BaseModel):
 class Concept(BaseModel):
     name: str = Field(max_length=40, description="最常见的叫法，有通用英文缩写时用缩写，例如 RAG")
     aliases: list[str] = Field(default_factory=list, max_length=3, description="其他叫法，例如中文全称")
+
+    _aliases = field_validator("aliases", mode="before")(classmethod(_drop_extras))
 
 
 class Insight(BaseModel):
@@ -28,6 +37,8 @@ class Insight(BaseModel):
     review_after_days: Optional[int] = Field(default=None, ge=7, le=730)
     lang: str = Field(default="", max_length=8)
     injection_seen: bool = False
+
+    _extras = field_validator("points", "quotes", "concepts", "actions", "topics", mode="before")(classmethod(_drop_extras))
 
     @field_validator("concepts", mode="before")
     @classmethod

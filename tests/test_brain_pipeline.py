@@ -932,6 +932,22 @@ def test_content_that_fits_is_read_in_one_go(env, monkeypatch):
     assert [model for model, _, _ in asked] == [Insight] and "结尾说了最重要的话" in asked[0][1]
 
 
+def test_entries_beyond_the_limit_are_dropped_not_the_whole_answer():
+    """Haiku listed 9 points for 8 in about one reading in five: each was paid for again, and some
+    ended with the weaker fallback model (2026-12-28)."""
+    many = {"summary_zh": "摘要", "category": "ai", "points": [f"要点{n}" for n in range(9)], "quotes": list("abcd"),
+            "actions": [f"行动{n}" for n in range(4)], "topics": [{"name": f"主题{n}"} for n in range(4)],
+            "concepts": [{"name": "RAG", "aliases": list("abcd")}] + [f"概念{n}" for n in range(8)]}
+    insight = Insight.model_validate_json(json.dumps(many))
+    assert insight.points == many["points"][:8] and insight.actions == many["actions"][:3]
+    assert (len(insight.quotes), len(insight.topics), len(insight.concepts), len(insight.concepts[0].aliases)) == (3, 3, 8, 3)
+    for broken in ({"topics": []}, {"points": "一句话"}, {"category": "other"}, {"summary_zh": "长" * 601}):
+        with pytest.raises(ValueError):  # what is really wrong is still sent back
+            Insight.model_validate({**many, **broken})
+    limits = Insight.model_json_schema()["properties"]
+    assert (limits["points"]["maxItems"], limits["actions"]["maxItems"]) == (8, 3)  # the model is still told
+
+
 def test_missing_whisper_waits_instead_of_failing(env, monkeypatch, tmp_path):
     uid, _ = env
     monkeypatch.setattr(media, "probe", lambda url, cookies=None: {"title": "播客", "duration": 60,
