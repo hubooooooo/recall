@@ -1,7 +1,11 @@
 """Old favourites: import batches, coarse indexing, daily deep reading (design §13.5)."""
 import json
+import shutil
+import subprocess
+import sys
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -291,6 +295,52 @@ def test_youtube_backfill_orders_likes_newest_first():
     result = youtube.backfill_items(data, now=NOW)
     assert [i.external_id for i in result.items] == ["new", "old"] and result.done
     assert result.items[0].collected_at > result.items[1].collected_at
+
+
+# A stand-in for the likes page: 3 parts of 2 videos, the next one loaded by reaching the end of
+# the list. DEAF scrolls do nothing, like those made before the page is ready for them.
+_FAKE_LIKES_PAGE = """
+const video = (n) => ({ playlistVideoRenderer: { videoId: "v" + n } });
+const part = (n) => [video(2 * n), video(2 * n + 1), ...(n < 2 ? [{ continuationItemViewModel: {} }] : [])];
+let deaf = __DEAF__, loaded = 0, events = [];
+const contents = [{ itemSectionRenderer: { contents: part(0) } }];
+globalThis.ytcfg = { get: () => true };
+globalThis.document = { scrollingElement: { scrollHeight: 1 } };
+globalThis.window = { ytcfg, scrollTo: () => {
+  if (deaf-- > 0 || loaded >= 2) return;
+  loaded += 1;
+  events.push({ method: "Network.responseReceived", params: { requestId: String(loaded), response: { url: "/youtubei/v1/browse" } } });
+}, ytInitialData: { contents: { twoColumnBrowseResultsRenderer: { tabs: [{ tabRenderer: { content: { sectionListRenderer: { contents } } } }] } } } };
+const page = {
+  goto: async () => {}, waitForFunction: async () => {}, waitForTimeout: async () => {},
+  evaluate: async (fn) => fn(), events: async () => events.splice(0),
+  cdp: async (method, params) => method === "Network.getResponseBody" ? { body: JSON.stringify({ onResponseReceivedActions: [
+    { appendContinuationItemsAction: { continuationItems: part(Number(params.requestId)) } }] }) } : {},
+};
+const taskSpace = async () => ({ page: () => page, finish: async () => {} });
+const save = async (value) => console.log(JSON.stringify(value));
+"""
+
+
+def _node():
+    bundled = list(Path(sys.prefix).glob("lib/python*/site-packages/playwright/driver/node"))
+    return shutil.which("node") or (str(bundled[0]) if bundled else None)
+
+
+@pytest.mark.skipif(_node() is None, reason="needs Node.js")
+@pytest.mark.parametrize("deaf, videos, complete", [(0, 6, True), (9, 6, True), (10**6, 2, False)])
+def test_youtube_import_does_not_take_a_stalled_page_for_the_end_of_the_list(monkeypatch, deaf, videos, complete):
+    # Seen 2026-12-28: the first scroll came too early, only the first part was read and the import was called done.
+    def run_in_node(script, timeout):
+        source = _FAKE_LIKES_PAGE.replace("__DEAF__", str(deaf)) + script.replace("__NETWORK_BUFFERS__", "{}")
+        done = subprocess.run([_node(), "--input-type=module"], input=source, capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+    monkeypatch.setattr(ego, "run", run_in_node)
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    result = youtube.YouTubeLikes().backfill({}, {})
+    assert [i.external_id for i in result.items] == [f"v{n}" for n in range(videos)]
+    assert result.done is complete and result.cursor == {"complete": complete}
 
 
 def test_x_backfill_reads_one_tab_per_batch(monkeypatch):
