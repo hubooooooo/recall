@@ -377,6 +377,41 @@ def test_backup_copies_checks_and_prunes_only_nightly_copies(tmp_path):
     assert oct(copy.stat().st_mode & 0o777) == "0o600"
 
 
+@pytest.mark.parametrize("same_disk", [True, False])
+def test_backup_is_also_kept_outside_the_data_folder(tmp_path, monkeypatch, same_disk):
+    import os
+    import shutil
+    import sqlite3
+
+    from app.brain import backup, config
+    from app.data_access import brain_backup
+
+    root, outside = tmp_path / "data", tmp_path / "outside"
+    monkeypatch.setenv("RECALL_DATA_ROOT", str(root))
+    assert config.backup_copy_dir() is None  # off unless set
+    monkeypatch.setenv("RECALL_BACKUP_COPY_DIR", str(outside))
+    outside.mkdir()
+    old, manual = outside / "profiles-nightly-20200101-020000.db", outside / "profiles-by-hand.db"
+    for f in (old, manual):
+        f.write_bytes(b"x")
+        os.utime(f, (0, 0))
+    source = tmp_path / "profiles.db"
+    with sqlite3.connect(source) as raw:
+        raw.execute("CREATE TABLE t (x)")
+        raw.execute("INSERT INTO t VALUES ('收藏')")
+    monkeypatch.setattr(brain_backup, "_source", lambda: source)
+    if not same_disk:
+        monkeypatch.setattr(brain_backup.os, "link", lambda *a: (_ for _ in ()).throw(OSError("cross-device link")))
+    backup.backup_job({"attempts": 1, "max_attempts": 3})
+    [inside] = (root / "backups").glob("profiles-nightly-*.db")
+    shutil.rmtree(root)  # the whole data folder is gone
+    kept = outside / inside.name
+    with sqlite3.connect(kept) as raw:
+        assert raw.execute("SELECT x FROM t").fetchall() == [("收藏",)]
+    assert oct(kept.stat().st_mode & 0o777) == "0o600"
+    assert sorted(p.name for p in outside.iterdir()) == sorted([kept.name, manual.name])
+
+
 def test_backup_job_pushes_only_when_the_last_attempt_fails(owner, monkeypatch):
     from app.brain import backup
     from app.data_access import brain_backup

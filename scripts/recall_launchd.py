@@ -6,7 +6,8 @@
 
 Services: com.recall.web (uvicorn on 127.0.0.1:$PORT, default 8787), com.recall.worker
 (python -m app.brain.worker under `caffeinate -i` so idle sleep does not stop
-processing) and com.recall.ollama (local bge-m3). Logs go to ~/RecallData/logs/.
+processing) and com.recall.ollama (local bge-m3). Logs go to logs/ in the data folder
+(RECALL_DATA_ROOT, default ~/RecallData).
 Secrets stay in .env, which the app reads itself; plists hold no secrets.
 """
 from __future__ import annotations
@@ -19,7 +20,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA = Path(os.getenv("RECALL_DATA_ROOT") or Path.home() / "RecallData").expanduser()
+sys.path.insert(0, str(ROOT))
+
+from app.brain import config  # noqa: E402 - loads .env, where RECALL_DATA_ROOT may be set
+
+DATA = config.data_root()
 AGENTS = Path.home() / "Library" / "LaunchAgents"
 PYTHON = ROOT / ".venv" / "bin" / "python"
 

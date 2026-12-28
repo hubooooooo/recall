@@ -9,6 +9,7 @@ snapshots (e.g. before an upgrade) stay.
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,8 +31,10 @@ def _source() -> Path | None:
     return db.DB_PATH if db.ENGINE.dialect.name == "sqlite" else None
 
 
-def backup(dest_dir: Path, *, keep_days: int = 14, now: datetime | None = None, source: Path | None = None) -> dict | None:
+def backup(dest_dir: Path, *, keep_days: int = 14, now: datetime | None = None, source: Path | None = None,
+           copy_dir: Path | None = None) -> dict | None:
     """Copy the database into ``dest_dir`` and prune nightly copies older than ``keep_days``.
+    ``copy_dir`` gets the same file and the same pruning, so it survives the loss of ``dest_dir``.
     Returns {"path", "bytes", "pruned"}, or None when the store is not SQLite (Postgres has its own)."""
     source = source or _source()
     if source is None:
@@ -55,13 +58,33 @@ def backup(dest_dir: Path, *, keep_days: int = 14, now: datetime | None = None, 
         raise BackupError(f"备份文件校验失败：{result}")
     os.chmod(part, 0o600)  # personal data
     part.rename(final)
-    pruned = []
     cutoff = (now - timedelta(days=keep_days)).timestamp()
-    for old in dest_dir.glob(f"{PREFIX}*.db"):
-        if old != final and old.stat().st_mtime < cutoff:
+    pruned = _prune(dest_dir, final, cutoff)
+    if copy_dir is not None:
+        _keep_copy(final, copy_dir)
+        _prune(copy_dir, copy_dir / final.name, cutoff)
+    return {"path": str(final), "bytes": final.stat().st_size, "pruned": pruned}
+
+
+def _keep_copy(final: Path, copy_dir: Path) -> None:
+    copy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    copy = copy_dir / final.name
+    part = copy.with_name(copy.name + ".part")
+    part.unlink(missing_ok=True)
+    try:
+        os.link(final, part)  # same disk: a second name for the file, no extra space; deleting one keeps the other
+    except OSError:
+        shutil.copyfile(final, part)
+        os.chmod(part, 0o600)
+    part.rename(copy)
+
+
+def _prune(folder: Path, newest: Path, cutoff: float) -> list[str]:
+    pruned = []
+    for old in folder.glob(f"{PREFIX}*.db"):
+        if old != newest and old.stat().st_mtime < cutoff:
             old.unlink()
             pruned.append(old.name)
-    for stale in dest_dir.glob(f"{PREFIX}*.db.part"):  # a crashed earlier run
-        if stale != part:
-            stale.unlink(missing_ok=True)
-    return {"path": str(final), "bytes": final.stat().st_size, "pruned": pruned}
+    for stale in folder.glob(f"{PREFIX}*.db.part"):  # a crashed earlier run
+        stale.unlink(missing_ok=True)
+    return pruned

@@ -48,12 +48,13 @@ python scripts/recall_app.py install         # 生成「应用程序」里的 Re
 | `RECALL_DEEP_PER_DAY` / `RECALL_DEEP_TRANSCRIBE` | 每天精读多少条旧收藏（默认 60）；批量精读时是否也转写没有字幕的（默认 0：标成「待转写」先跳过） |
 | `RECALL_QUOTA_REALTIME` / `RECALL_QUOTA_BACKLOG` | 每天模型调用上限：新分享 300、旧收藏 200（默认） |
 | `RECALL_BACKUP_KEEP_DAYS` | 每晚 2 点的数据库备份保留天数，默认 14；备份在 `~/RecallData/backups/profiles-nightly-*.db` |
+| `RECALL_BACKUP_COPY_DIR` | 每份夜间备份再存一份到这个文件夹，保留天数相同；默认不存。和数据在同一块磁盘时不多占空间 |
 | `RECALL_CONCURRENCY_TRANSCRIBE` 等 | 各阶段并发，默认转写 1、其余 2 |
 | `RECALL_LINK_MAX_DISTANCE` | 关联召回的最大余弦距离，默认 0.5，越小越严格 |
 | `RECALL_TOPIC_MERGE_DISTANCE` 等 7 项 | 主题合并、概念合并、问题命中主题、提问带动精读、脉络挂靠的距离。默认值适合 bge-m3，用别的向量模型时要换，见 [模型网关](llm-gateway.md#换向量模型时要一起换的距离) |
-| `RECALL_DATA_ROOT` | 大文件目录，默认 `~/RecallData` |
+| `RECALL_DATA_ROOT` | 数据文件夹：日志、封面、备份、采集浏览器和本地工具，默认 `~/RecallData`。想全放进项目文件夹，见[把数据放进项目文件夹](#把数据放进项目文件夹) |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | 这台 Mac 访问境外网站（X、YouTube、苹果推送）要走本地代理时填上，例如 `http://127.0.0.1:1082`；`NO_PROXY` 写 `localhost,127.0.0.1,::1`。后台服务不会继承终端里的代理设置 |
-| `DATA_DIR` | 内容库目录，默认 `./data`；建议设为 `~/RecallData/data`（写绝对路径），让数据不放在代码目录里 |
+| `DATA_DIR` | 内容库目录，默认 `./data`；建议设为数据文件夹里的 `data`，例如 `~/RecallData/data`（写绝对路径） |
 
 内容库在 `DATA_DIR/profiles.db`（默认 `./data`），SQLite WAL 模式，网页和工作进程共用。
 
@@ -86,6 +87,24 @@ cd ~/code/recall && python scripts/recall_launchd.py install
 ```
 
 把文件名换成要恢复的那一份。
+
+数据文件夹和 `.env` 一起丢了时，用 `RECALL_BACKUP_COPY_DIR` 里的备份恢复：重新安装后，把库里原来的主人编号填回 `.env` 的 `RECALL_OWNER_USER_ID`，否则看不到原来的收藏。编号这样查：
+
+```bash
+sqlite3 备份文件.db "select distinct user_id from brain_items"
+```
+
+### 把数据放进项目文件夹
+
+默认数据在 `~/RecallData`，和代码分开。想只留一个文件夹时，退出 Recall，把它整个移成项目里的 `data/`（git 不会提交它），再改 `.env`，路径都写绝对路径：
+
+```
+RECALL_DATA_ROOT=/项目文件夹/data
+DATA_DIR=/项目文件夹/data/data
+RECALL_BACKUP_COPY_DIR=/项目文件夹以外的地方
+```
+
+`data/bin/` 里的链接记着旧位置，删掉失效的 `ffmpeg` 和 `data/tools-venv`，再运行 `bash scripts/recall_setup.sh` 重新装一遍，然后重开 Recall。这样放以后，删掉项目文件夹或运行 `git clean -x` 会连数据一起删掉。
 
 ## 保持常开
 
