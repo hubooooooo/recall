@@ -35,6 +35,46 @@ def test_setup_script_is_valid_bash():
     assert subprocess.run(["bash", "-n", str(ROOT / "scripts" / "recall_setup.sh")]).returncode == 0
 
 
+def _copy_of_the_scripts(tmp_path, env_line):
+    """A small project folder whose .env names the data folder."""
+    import shutil
+
+    project = tmp_path / "project"
+    (project / "app" / "brain").mkdir(parents=True)
+    (project / "scripts").mkdir()
+    for name in ("app/__init__.py", "app/brain/__init__.py", "app/brain/config.py", "scripts/recall_launchd.py",
+                 "scripts/recall_app.py", "scripts/recall_setup.sh"):
+        shutil.copy(ROOT / name, project / name)
+    (project / ".env").write_text(f"AUTH_SECRET=x\n{env_line}\n", encoding="utf-8")
+    return project
+
+
+def test_the_launcher_uses_the_data_folder_named_in_dotenv(tmp_path):
+    """Opening the app gives it no settings: the data folder in .env must still count."""
+    import sys
+
+    project = _copy_of_the_scripts(tmp_path, f"RECALL_DATA_ROOT={tmp_path / '数据'}")
+    code = "import sys; sys.path.insert(0, 'scripts'); import recall_app as a; print(a.DATA); print(a.STARTED)"
+    done = subprocess.run([sys.executable, "-c", code], cwd=project, capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "PYTHONUTF8": "1"})
+    assert done.stdout.split() == [str(tmp_path / "数据"), str(tmp_path / "数据" / "recall-app.json")], done.stderr
+
+
+@pytest.mark.parametrize("line, env, expected", [
+    ("RECALL_DATA_ROOT=/a/data", {}, "/a/data"),
+    ("RECALL_DATA_ROOT=~/data", {}, "HOME/data"),
+    ("RECALL_DATA_ROOT=/a/data", {"RECALL_DATA_ROOT": "/b"}, "/b"),
+    ("# RECALL_DATA_ROOT=/a/data", {}, "HOME/RecallData"),
+])
+def test_the_setup_script_uses_the_data_folder_named_in_dotenv(tmp_path, line, env, expected):
+    project = _copy_of_the_scripts(tmp_path, line)
+    script = project / "scripts" / "recall_setup.sh"
+    head = script.read_text(encoding="utf-8").split("BIN=")[0].replace('"$0"', f'"{script}"')  # before it installs anything
+    done = subprocess.run(["bash", "-c", head + 'echo "$DATA"'], capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), **env})
+    assert done.stdout.strip() == expected.replace("HOME", str(tmp_path)), done.stderr
+
+
 def test_login_detection_only_counts_the_platforms_session_cookie():
     from app.brain.collectors import browser
     anon = [{"domain": ".bilibili.com", "name": "buvid3"}]

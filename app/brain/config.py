@@ -26,7 +26,8 @@ def tailscale_login() -> str | None:
 
 
 def data_root() -> Path:
-    """Large local files (models, temporary audio); outside the repository."""
+    """Large local files (models, temporary audio, logs, browser profile): ~/RecallData unless set.
+    Inside the repository it must be data/, which git ignores."""
     return Path(os.getenv("RECALL_DATA_ROOT") or Path.home() / "RecallData").expanduser()
 
 
@@ -36,8 +37,14 @@ def tmp_dir() -> Path:
     return path
 
 
+def backup_copy_dir() -> Path | None:
+    """A second place for the nightly backups, for when the data folder itself gets deleted (off when unset)."""
+    path = (os.getenv("RECALL_BACKUP_COPY_DIR") or "").strip()
+    return Path(path).expanduser() if path else None
+
+
 def bin_path(name: str) -> str:
-    """Local tools live in ~/RecallData/bin (no Homebrew, see the design §1.1)."""
+    """Local tools live in the data folder's bin/ (no Homebrew, see the design §1.1)."""
     candidate = data_root() / "bin" / name
     return str(candidate) if candidate.exists() else name
 

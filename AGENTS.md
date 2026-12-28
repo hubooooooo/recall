@@ -26,7 +26,7 @@ Recall 是一个人用的第二大脑：把 B 站、YouTube、X、抖音等平�
 - 导入任何平台的旧收藏，或打开自动同步
 - 批量转写（约 $0.36 一小时音频）、批量重读已读过的内容
 - 调高 `.env` 里的每日上限；调高后，活干完要调回来并重开 Recall
-- 直接修改或删除 `~/RecallData` 里的任何东西
+- 直接修改或删除数据文件夹里的任何东西（见「数据在哪」）
 - 提交、推送、开 PR、合并
 
 ## 常用命令
@@ -55,9 +55,18 @@ open ~/Applications/Recall.app
 ```
 
 - 网页在 `http://127.0.0.1:8787/brain`。
-- 日志在 `~/RecallData/logs/web.log` 和 `worker.log`，每次模型调用的用量和费用以 `llm.usage` 开头记在里面。
+- 日志在数据文件夹的 `logs/web.log` 和 `worker.log`，每次模型调用的用量和费用以 `llm.usage` 开头记在里面。
 
 **Recall.app 就在这个文件夹里运行。** 切换分支会立刻换掉网页（`static/app`）和模型配置（`config/`），Python 代码则在下次打开时换掉。有导入或精读在跑时，不要切分支，要并行开发就用 git worktree。
+
+## 数据在哪
+
+位置由 `.env` 决定：`RECALL_DATA_ROOT` 是数据文件夹，`DATA_DIR` 是数据库所在的文件夹。两项都不设时，前者是 `~/RecallData`，后者是 `./data`。
+
+正在使用的这份把数据放在项目里的 `data/`，数据库是 `data/data/profiles.db`；`data/` 不进 git，里面有收藏、日志和平台登录。每晚的备份在 `data/backups/`，另存一份在项目外面，位置是 `RECALL_BACKUP_COPY_DIR`。
+
+- **不要运行 `git clean -x`（包括 `-fdx`）**，也不要删掉项目文件夹重新克隆，数据会一起没。
+- 其他 worktree 里没有 `.env`，会用默认位置，所以不要在那里启动 Recall。
 
 ## 代码地图
 

@@ -1,4 +1,6 @@
-"""The nightly backup job (design §12.2): ~/RecallData/backups, 14 days kept.
+"""The nightly backup job (design §12.2): backups/ in the data folder, 14 days kept.
+
+With RECALL_BACKUP_COPY_DIR set, every backup is kept there as well.
 
 Runs in the realtime lane (no model calls). A failure is retried; when the last
 attempt fails too the owner gets a push, because a silently missing backup is
@@ -31,7 +33,7 @@ def keep_days() -> int:
 def backup_job(job: dict):
     last = int(job.get("attempts") or 1) >= int(job.get("max_attempts") or 1)
     try:
-        result = brain_backup.backup(backup_dir(), keep_days=keep_days())
+        result = brain_backup.backup(backup_dir(), keep_days=keep_days(), copy_dir=config.backup_copy_dir())
     except Exception as exc:  # noqa: BLE001 - disk full, locked file, failed check …
         if last:
             notify.send("backup_failed", "Recall 每晚备份失败", f"{type(exc).__name__}：{str(exc)[:150]}",

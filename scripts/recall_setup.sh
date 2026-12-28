@@ -6,7 +6,7 @@
 #   bash scripts/recall_setup.sh                       # default: API-first setup, no local models
 #   bash scripts/recall_setup.sh --with-local-models   # + whisper.cpp and Ollama (optional channels)
 #
-# Default installs into ~/RecallData (override with RECALL_DATA_ROOT):
+# Default installs into ~/RecallData (override with RECALL_DATA_ROOT, in the environment or .env):
 #   bin/ffmpeg        PyPI imageio-ffmpeg prebuilt arm64 binary
 # and into the project .venv: requirements.txt + requirements-brain.txt + Playwright Chromium.
 #
@@ -17,7 +17,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DATA="${RECALL_DATA_ROOT:-$HOME/RecallData}"
+DATA="${RECALL_DATA_ROOT:-$(sed -n 's/^RECALL_DATA_ROOT=//p' "$ROOT/.env" 2>/dev/null | tail -1 || true)}"
+DATA="${DATA:-$HOME/RecallData}"
+DATA="${DATA/#\~/$HOME}"
 BIN="$DATA/bin"
 UV="$(command -v uv || echo "$HOME/.local/bin/uv")"
 mkdir -p "$BIN" "$DATA/opt" "$DATA/models" "$DATA/tmp"
