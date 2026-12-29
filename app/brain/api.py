@@ -599,7 +599,7 @@ def source_import(source_id: int, body: ImportBody):
     if not (collector and hasattr(collector, "backfill")):
         raise HTTPException(400, detail={"code": "no_import", "message": "这个平台还不支持导入旧收藏"})
     if body.action == "start":
-        if source.get("import_status") == "done":
+        if source.get("import_status") == "done" and not backlog.reopen_import(source):
             raise HTTPException(409, detail={"code": "import_done", "message": "旧收藏已经导入完了"})
         backlog.start_import(source_id)
     else:

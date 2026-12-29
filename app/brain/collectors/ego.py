@@ -244,8 +244,12 @@ try {
   else {
     const floor = Date.parse(__FLOOR__);
     const pattern = new RegExp(__PATTERN__);
-    const bodies = [];
+    const patient = __MINUTES__ > 0;  // the import: go slowly, wait for X's request allowance
+    const deadline = Date.now() + __MINUTES__ * 60000;
+    let streamed = 0;
     let limited = false;        // X answered 429: stop reading, keep what we have
+    let lost = 0;               // answers the browser never handed over: posts are missing in between
+    let quota = null;           // what X's answer says is left: { left, resets }
     const statuses = new Map();
     const pending = new Map();  // requestId → attempts; a body is readable only once loading finished
     const collect = async (into) => {
@@ -254,6 +258,9 @@ try {
         if (e.method === "Network.responseReceived" && pattern.test(url)) {
           pending.set(e.params.requestId, 0);
           statuses.set(e.params.requestId, e.params.response.status);
+          const head = Object.fromEntries(Object.entries(e.params.response.headers || {}).map(([k, v]) => [k.toLowerCase(), v]));
+          const left = parseInt(head["x-rate-limit-remaining"], 10), resets = parseInt(head["x-rate-limit-reset"], 10) * 1000;
+          quota = left >= 0 && resets > 0 ? { left, resets } : null;
         }
       }
       for (const [id, tries] of [...pending]) {
@@ -262,7 +269,7 @@ try {
           into.push(JSON.parse((await page.cdp("Network.getResponseBody", { requestId: id })).body));
           pending.delete(id);
         } catch (err) {
-          if (tries >= 8) pending.delete(id); else pending.set(id, tries + 1);
+          if (tries >= 8) { pending.delete(id); lost++; } else pending.set(id, tries + 1);
         }
       }
     };
@@ -284,25 +291,67 @@ try {
       }
       return dates;
     };
-    // One profile tab: load it, then keep reaching the end of the list until the posts are
-    // older than what we already have, or the page loads nothing more.
-    const scanTab = async (url) => {
-      const tab = [];
-      await page.goto(url, { timeout: 45000, waitUntil: "domcontentloaded" });
-      for (let wait = 0; wait < 10 && !tab.length && !limited; wait++) { await page.waitForTimeout(1000); await collect(tab); }
-      let idle = 0;
-      for (let screen = 0; screen < __SCREENS__ && tab.length && !limited && Math.min(...tab.flatMap(postDates)) > floor && idle < 2; screen++) {
-        const before = tab.length;
-        await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
-        for (let wait = 0; wait < 6 && tab.length === before; wait++) {
-          await page.waitForTimeout(1000 + Math.floor(Math.random() * 1000));
-          await collect(tab);
+    // X ends a timeline with an answer that holds nothing but cursors.
+    const isLast = (body) => {
+      const user = body?.data?.user?.result || {};
+      const instructions = (user.timeline_v2 || user.timeline || {}).timeline?.instructions;
+      if (!instructions || body.errors?.length) return false;
+      return !instructions.some((ins) => (ins.entries || []).some((e) => !/^cursor-/.test(e.entryId || "") && !e.content?.cursorType));
+    };
+    // One profile tab: load it, then keep reaching the end of the list until the posts are older
+    // than what we already have or the list ends. Says why it stopped: only "end" is the end.
+    const scanTab = async (name) => {
+      const seen = { answers: 0, screens: 0, posts: 0, oldest: null, stop: "" };
+      let ended = false, idle = 0;
+      const take = async () => {
+        const got = [];
+        await collect(got);
+        for (const body of got) {
+          await append(body);  // stream: the whole timeline can be tens of MB
+          const dates = postDates(body);
+          seen.posts += dates.length;
+          if (dates.length) seen.oldest = Math.min(seen.oldest ?? Infinity, ...dates);
+          ended = isLast(body);
         }
-        idle = tab.length === before ? idle + 1 : 0;
-        await page.waitForTimeout(1000 + Math.floor(Math.random() * 2000));
+        seen.answers += got.length;
+        return got.length;
+      };
+      quota = null;
+      lost = 0;
+      await page.goto(profile + name, { timeout: 45000, waitUntil: "domcontentloaded" });
+      for (let wait = 0; wait < 10 && !seen.answers && !limited; wait++) { await page.waitForTimeout(1000); await take(); }
+      while (true) {
+        if (limited) seen.stop = "rate_limited";
+        else if (!seen.answers) seen.stop = "nothing";
+        else if (ended) seen.stop = lost || pending.size ? "lost" : "end";
+        else if (seen.oldest !== null && seen.oldest <= floor) seen.stop = "reached";
+        else if (idle >= (patient ? 4 : 2)) seen.stop = "stalled";
+        else if (seen.screens >= __SCREENS__) seen.stop = "screens";
+        else if (patient && Date.now() >= deadline) seen.stop = "time";
+        if (seen.stop) break;
+        if (patient && quota && quota.left <= 5 && Date.now() < quota.resets + 5000) {
+          // Nearly used up: stay on the page until X allows more, instead of running into a 429.
+          await page.waitForTimeout(Math.min(10000, quota.resets + 5000 - Date.now()));
+          await take();
+          continue;
+        }
+        if (idle) {  // the page may have missed the last one: leave the end of the list, then reach it again
+          await page.evaluate(() => window.scrollBy(0, -2 * window.innerHeight));
+          await page.waitForTimeout(1000);
+        }
+        await page.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+        seen.screens++;
+        let more = 0;
+        for (let wait = 0; wait < 6 && !more && !limited; wait++) {
+          await page.waitForTimeout(1000 + Math.floor(Math.random() * 1000));
+          more = await take();
+        }
+        idle = more ? 0 : idle + 1;
+        // The import goes slower; 50 answers in 15 minutes is X's usual limit when it does not say.
+        await page.waitForTimeout((patient ? (quota ? 3000 : 18000) : 1000) + Math.floor(Math.random() * 2000));
       }
-      for (const body of tab) await append(body);  // stream: the whole timeline can be tens of MB
-      bodies.push(...tab.map(postDates));          // keep only what the loop needs
+      streamed += seen.answers;
+      return seen;
     };
     const profile = new URL(href, "https://x.com").href.split("?")[0].replace(/\\/$/, "");
     // The owner's numeric id: the profile page's own UserByScreenName response names it.
@@ -320,10 +369,11 @@ try {
       }
     }
     await page.events();  // drop what this visit loaded; scanTab reloads each tab itself
+    const read = {};
     for (const tab of __TABS__) {        // "" = 帖子 (own posts); "/reposts" = 转帖 (own tab since 2026)
-      if (!limited) await scanTab(profile + tab);
+      if (!limited) read[tab] = await scanTab(tab);
     }
-    await save({ signedIn: true, uid, url: profile, streamed: bodies.length, rateLimited: limited });
+    await save({ signedIn: true, uid, url: profile, streamed, rateLimited: limited, read });
   }
 } finally {
   await task.finish({ keep: [] });
@@ -331,12 +381,21 @@ try {
 """
 
 
-def x_timeline(floor_iso: str, pattern: str, screens: int = 10, tabs: tuple[str, ...] = ("", "/reposts")) -> dict:
+def x_timeline(floor_iso: str, pattern: str, screens: int = 10, tabs: tuple[str, ...] = ("", "/reposts"),
+               minutes: int = 0) -> dict:
     """The owner's profile tabs ("" posts, "/reposts" reposts), newest down to floor_iso.
-    Stops early when X rate-limits (rateLimited=True), keeping what it read."""
+    Stops early when X rate-limits (rateLimited=True), keeping what it read.
+
+    read[tab] says how far each tab got: {answers, screens, posts, oldest (ms), stop}, where stop is
+    end / lost (the end, but some answers could not be read) / reached (floor_iso) / rate_limited /
+    stalled / screens / time / nothing.
+    With `minutes` (the import) it goes slowly for up to that long, and waits on the page when X's
+    own answers say the request allowance is nearly used up."""
     script = (_X_TIMELINE.replace("__FLOOR__", json.dumps(floor_iso)).replace("__PATTERN__", json.dumps(pattern))
-              .replace("__SCREENS__", str(int(screens))).replace("__TABS__", json.dumps(list(tabs))))
-    return run(script, timeout=max(240, screens * len(tabs) * 15))  # up to ~15 s per screen
+              .replace("__SCREENS__", str(int(screens))).replace("__TABS__", json.dumps(list(tabs)))
+              .replace("__MINUTES__", str(int(minutes))))
+    # up to ~15 s per screen; with minutes the script stops by itself, sign-in and opening pages come on top
+    return run(script, timeout=minutes * 60 + 240 if minutes else max(240, screens * len(tabs) * 15))
 
 
 _YT_CAPTIONS = """

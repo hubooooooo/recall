@@ -76,6 +76,17 @@ def start_import(source_id: int) -> dict:
     return source
 
 
+def reopen_import(source: dict) -> bool:
+    """Whether an import called done had not reached the end after all; if so it can be started
+    again from where the collector says (items already stored are skipped)."""
+    collector = base.collectors().get((source["platform"], source["kind"]))
+    cursor = collector.reopen(dict(source.get("import_cursor") or {})) if hasattr(collector, "reopen") else None
+    if cursor is None:
+        return False
+    brain_sync.update_source(source["id"], import_cursor=cursor, import_done_at=None)
+    return True
+
+
 def pause_import(source_id: int) -> dict:
     return brain_sync.update_source(source_id, import_status="paused")
 
@@ -96,6 +107,7 @@ def import_batch(job: dict):
         raise Deferred(120, str(exc)) from None
     except base.CollectorError as exc:
         # Login and API problems are reported by the regular sync; try this batch again later.
+        log.info("import %s waits an hour: %s", source["platform"], exc)
         brain_sync.update_source(source["id"], last_error=f"导入暂停：{exc.detail}"[:1000])
         brain.enqueue_job("import", lane="backlog", run_after=datetime.now(timezone.utc) + timedelta(hours=1),
                           payload={"source_id": source["id"], "round": int(payload.get("round") or 0) + 1})
@@ -107,12 +119,18 @@ def import_batch(job: dict):
         fields["last_error"] = ""  # this batch worked
     if result.config is not None:
         fields["config"] = result.config
+    if result.stopped:  # the owner can continue it on the sources page
+        brain_sync.update_source(source["id"], **{**fields, "import_status": "paused",
+                                                  "last_error": f"导入暂停：{result.note}"[:1000]})
+        notify.send("import_paused", f"{getattr(collector, 'name', source['platform'])}的旧收藏还没导入完",
+                    f"{result.note}。已导入 {imported} 条，可以在采集状态页点「继续导入」再试。", url="/brain#/sources")
+        return None
     if result.done:
         fields.update(import_status="done", import_done_at=datetime.now(timezone.utc))
         brain_sync.update_source(source["id"], **fields)
         name = getattr(collector, "name", source["platform"])
         notify.send("import_done", f"{name}的旧收藏导入完成",
-                    f"共导入 {imported} 条，现在都能搜到；每天精读 {config.deep_reads_per_day()} 条。",
+                    f"共导入 {imported} 条，现在都能搜到；每天精读 {config.deep_reads_per_day()} 条。{result.note}",
                     url="/brain#/sources")
         return None
     brain_sync.update_source(source["id"], **fields)

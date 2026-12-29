@@ -295,6 +295,12 @@ def test_sources_and_push_endpoints(client, auth, owner, monkeypatch, tmp_path):
     assert client.patch(f"/api/brain/sources/{bili['id']}", json={"enabled": False}, headers=h).json()["data"]["enabled"] == 0
     assert client.post(f"/api/brain/sources/{bili['id']}/sync", headers=h).status_code == 200
     assert client.post("/api/brain/sources/9999/sync", headers=h).status_code == 404
+    with user_scope(owner):  # an X import from before 2026-12-29: called done, but no record of reaching the end
+        own = next(s for s in brain_sync.list_sources() if s["platform"] == "x")
+        for source in (bili, own):
+            brain_sync.update_source(source["id"], import_status="done", import_cursor={"tabs_done": ["", "/reposts"]})
+    again = [client.post(f"/api/brain/sources/{s['id']}/import", json={"action": "start"}, headers=h) for s in (bili, own)]
+    assert [r.status_code for r in again] == [409, 200] and again[1].json()["data"]["import_status"] == "running"
     assert client.get("/api/brain/sources", headers=auth("someone-else")).status_code == 403
 
 

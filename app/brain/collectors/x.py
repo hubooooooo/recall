@@ -13,6 +13,7 @@ from their text directly; posts with video are transcribed like any video.
 """
 from __future__ import annotations
 
+import logging
 import random
 import re
 from datetime import datetime, timezone
@@ -21,6 +22,8 @@ from urllib.parse import unquote
 
 from app.brain.collectors import browser, ego
 from app.brain.collectors.base import CollectorError, FetchResult, RawItem, register, shape
+
+log = logging.getLogger("app.brain.collectors.x")
 
 # The profile tabs' own timeline requests. In 2026 X renamed the posts tab's request
 # UserOriginalsTimeline and moved reposts to their own tab (UserRepostsTimeline).
@@ -164,7 +167,11 @@ def _check_ego(data: dict) -> None:
         raise CollectorError("auth_expired", "ego lite 里没有登录 X，或 X 登录已失效")
 
 
-IMPORT_SCREENS = 40  # per tab and batch for the import (about 800 posts)
+IMPORT_MINUTES = 45  # the import's first try at one tab; every further try gets as much again
+IMPORT_SCREENS = 1000  # only against a page that never ends: the minutes are what limits a try
+IMPORT_TRIES = 3  # then the import waits for the owner, who can continue it on the sources page
+STOPS = {"rate_limited": "X 限流（429）", "stalled": "页面不再加载", "lost": "中间有几页没读出来",
+         "time": "到了单次时间上限", "screens": "到了翻屏上限"}
 EPOCH = datetime(2006, 1, 1, tzinfo=timezone.utc)
 
 
@@ -173,9 +180,11 @@ class XOwnPosts:
     import_pace_s = 3600
 
     def backfill(self, source: dict, cursor: dict) -> FetchResult:
-        """One profile tab per batch, as far back as the timeline goes (X rate-limits deep
-        scrolling, so the posts and reposts tabs go an hour apart). Older history can come
-        from X's own archive (scripts/recall_import_x_archive.py)."""
+        """One profile tab per batch, slowly, as far back as the page goes (the posts and reposts
+        tabs go an hour apart). A tab is done only when X's list ended; cut short, it is read
+        again an hour later. The page can only start from the newest post, so each new try gets
+        more time, and what is already stored is skipped. Older history can come from X's own
+        archive (scripts/recall_import_x_archive.py)."""
         if not ego.enabled_for("x"):
             result = self.fetch({}, since=EPOCH)
             return FetchResult(items=result.items, cursor={}, found=result.found, done=True)
@@ -183,8 +192,10 @@ class XOwnPosts:
         tab = next((t for t in ("", "/reposts") if t not in done_tabs), None)
         if tab is None:
             return FetchResult(items=[], cursor=cursor, done=True)
+        tries = int(cursor.get("tries") or 0) + 1
         try:
-            data = ego.x_timeline(EPOCH.isoformat(), TIMELINE.pattern, IMPORT_SCREENS, tabs=(tab,))
+            data = ego.x_timeline(EPOCH.isoformat(), TIMELINE.pattern, IMPORT_SCREENS, tabs=(tab,),
+                                  minutes=IMPORT_MINUTES * tries)
         except ego.EgoError as exc:
             raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
         _check_ego(data)
@@ -195,9 +206,31 @@ class XOwnPosts:
             raise CollectorError("schema_changed", "X 主页没有加载时间线数据")
         owner = str(data.get("uid") or "") or owner_from_payloads(payloads)
         tweets = [t for p in payloads for t in timeline_tweets(p)]
-        done_tabs.append(tab)  # a tab cut short by a 429 keeps what it read; the archive covers the rest
-        return FetchResult(items=to_items(tweets, owner), cursor={"tabs_done": done_tabs}, found=len(tweets),
-                           done=len(done_tabs) == 2, sample={"rate_limited": bool(data.get("rateLimited"))})
+        read = (data.get("read") or {}).get(tab) or {}
+        stop = read.get("stop") or ("rate_limited" if data.get("rateLimited") else "stalled")
+        oldest = datetime.fromtimestamp(read["oldest"] / 1000, tz=timezone.utc).date().isoformat() if read.get("oldest") else ""
+        name = "转帖" if tab else "帖子"
+        log.info("X import %s: %d screens, %d posts, oldest %s, rate limited: %s, stopped: %s (try %d)",
+                 tab or "/posts", read.get("screens") or 0, len(tweets), oldest or "?",
+                 "yes" if data.get("rateLimited") else "no", stop, tries)
+        reads = {**(cursor.get("reads") or {}), tab: {"screens": read.get("screens") or 0, "posts": len(tweets),
+                                                      "oldest": oldest, "stop": stop}}
+        result = FetchResult(items=to_items(tweets, owner), cursor={"tabs_done": done_tabs, "reads": reads},
+                             found=len(tweets), sample={"rate_limited": bool(data.get("rateLimited"))})
+        if stop == "end":
+            done_tabs.append(tab)
+            result.done = len(done_tabs) == 2
+            result.note = f"「{name}」页最早到 {oldest}。" if oldest else ""
+        else:
+            result.cursor["tries"] = tries
+            result.stopped = tries >= IMPORT_TRIES
+            result.note = f"「{name}」页还没读到底，最早读到 {oldest or '未知'}，停下的原因：{STOPS.get(stop, stop)}"
+        return result
+
+    def reopen(self, cursor: dict) -> Optional[dict]:
+        """Imports before 2026-12-29 called a tab done wherever it stopped (40 screens or a 429) and
+        kept no record of it: read the reposts, by far the longer tab, again."""
+        return None if cursor.get("reads") else {"tabs_done": [""]}
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
         last = (source.get("cursor") or {}).get("last_at")
