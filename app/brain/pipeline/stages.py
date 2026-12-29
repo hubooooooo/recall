@@ -200,7 +200,7 @@ def _douyin_audio(item: dict):
 
     dest = config.tmp_dir() / f"douyin_{uuid.uuid4().hex}.mp4"
     try:
-        got = ego.douyin_audio(item["external_id"], str(dest))
+        got = ego.douyin_audio(item["external_id"], str(dest), item.get("duration_s"))
     except ego.EgoError as exc:
         dest.unlink(missing_ok=True)
         raise _ego_error(exc) from None

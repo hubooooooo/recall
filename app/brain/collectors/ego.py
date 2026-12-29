@@ -549,7 +549,13 @@ try {
 """
 
 # One video's audio: the address the video page itself loads, downloaded inside the page.
+# It comes in ranges, three at a time, as a player buffers: the CDN gave one connection only
+# 170-450 KB/s (2026-12-29), so a long video ran into the time limit and started over, forever.
+# Now and then a connection hangs: small ranges with a short limit lose seconds, not a minute.
+# A page stays open at least 12-18 seconds, so short videos do not flip through pages.
 _DY_AUDIO = """
+const RANGE = 1024 * 1024;
+const opened = Date.now();
 const task = await taskSpace("Recall 读取抖音音频 " + Date.now());
 try {
   const page = task.page("p1");
@@ -575,7 +581,42 @@ try {
     const urls = [meta.url_list?.main_url, meta.url_list?.backup_url, meta.url_list?.fallback_url,
                   ...(detail.video?.play_addr?.url_list || [])].filter(Boolean);
     let saved = null;
-    for (const url of urls) {
+    const fs = await import("node:fs/promises");
+    // Direct addresses of one file; /aweme/v1/play/ redirects and may lead to another version of it.
+    const direct = (list) => (list || []).filter((u) => u && !u.includes("/play/"));
+    const inRanges = async (list, size) => {
+      const count = Math.ceil(size / RANGE);
+      const part = (n) => __DEST__ + ".part" + n;
+      let next = 0, failed = false;
+      const worker = async () => {
+        while (next < count && !failed) {
+          const n = next++, start = n * RANGE, end = Math.min(size, start + RANGE) - 1;
+          let ok = false;
+          for (let tries = 0; tries < 4 && !ok && !failed; tries++) {
+            try {
+              const r = await page.fetch(list[tries % list.length],
+                { headers: { Range: `bytes=${start}-${end}` }, saveAs: part(n), timeout: 20000 });
+              // The total too: an address with another version of the file would spoil the sound unnoticed.
+              ok = r.status === 206 && r.headers?.["content-range"] === `bytes ${start}-${end}/${size}`
+                && (await fs.stat(part(n))).size === end - start + 1;
+            } catch (err) { /* try again, at the next address */ }
+          }
+          if (!ok) failed = true;
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+      if (failed) return false;
+      await fs.writeFile(__DEST__, "");
+      for (let n = 0; n < count; n++) await fs.appendFile(__DEST__, await fs.readFile(part(n)));
+      return true;
+    };
+    const audio = direct([meta.url_list?.main_url, meta.url_list?.backup_url, meta.url_list?.fallback_url]);
+    const video = direct(detail.video?.play_addr?.url_list);
+    if (audio.length && meta.size > 0 && await inRanges(audio, meta.size)) saved = "audio";
+    else if (!meta.url_list && video.length && detail.video.play_addr.data_size > 0
+             && await inRanges(video, detail.video.play_addr.data_size)) saved = "video";
+    // No size given, or ranges refused: the whole file in one go.
+    for (const url of saved ? [] : urls) {
       try {
         const r = await page.fetch(url, { saveAs: __DEST__, timeout: 120000 });
         if (r.ok) { saved = url.includes("/play/") || !meta.url_list ? "video" : "audio"; break; }
@@ -583,6 +624,7 @@ try {
     }
     await save({ found: true, saved, desc: detail.desc || "", duration: detail.video?.duration || 0 });
   }
+  await page.waitForTimeout(Math.max(0, 12000 + Math.floor(Math.random() * 6000) - (Date.now() - opened)));
 } finally {
   await task.finish({ keep: [] });
 }
@@ -595,8 +637,14 @@ def douyin_favorites(known: list[str], want: int) -> dict:
     return run(script, timeout=max(240, want // 10 * 12))
 
 
-def douyin_audio(video_id: str, dest: str) -> dict:
-    return run(_DY_AUDIO.replace("__VIDEO__", json.dumps(video_id)).replace("__DEST__", json.dumps(dest)), timeout=240)
+def douyin_audio(video_id: str, dest: str, duration_s: float | None = None) -> dict:
+    """``duration_s`` gives a long video the time its size needs (about 24 KB per second of sound)."""
+    try:
+        return run(_DY_AUDIO.replace("__VIDEO__", json.dumps(video_id)).replace("__DEST__", json.dumps(dest)),
+                   timeout=240 + int((duration_s or 0) / 4))
+    finally:
+        for part in Path(dest).parent.glob(Path(dest).name + ".part*"):
+            part.unlink(missing_ok=True)
 
 
 def youtube_likes(limit: int = 50) -> dict:
