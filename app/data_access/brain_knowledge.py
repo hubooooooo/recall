@@ -138,13 +138,29 @@ def items_without_concepts(limit: int = 200) -> list[int]:
 
 # ---------------------------------------------------------------- topics
 
+def normalise_topic(name: str) -> str:
+    """Comparable form of a topic name: spaces, letter case and full/half width do not count."""
+    return "".join(unicodedata.normalize("NFKC", name or "").lower().split())
+
+
+def _topic_named(session, name: str, category_code: str | None = None) -> BrainTopic | None:
+    """The topic with exactly this name, else the biggest one whose normalised name is the same."""
+    clean = name.strip()[:128]
+    scope = (BrainTopic.category_code == category_code,) if category_code else ()
+    row = session.scalar(select(BrainTopic).where(BrainTopic.name == clean, *scope))
+    if row is not None or not clean:
+        return row
+    norm = normalise_topic(clean)
+    names = session.execute(select(BrainTopic.id, BrainTopic.name).where(*scope)
+                            .order_by(BrainTopic.item_count.desc(), BrainTopic.id)).all()
+    same = next((tid for tid, other in names if normalise_topic(other) == norm), None)
+    return session.get(BrainTopic, same) if same is not None else None
+
+
 def find_topic(name: str, category_code: str | None = None) -> dict | None:
     _owner()
-    query = select(BrainTopic).where(BrainTopic.name == name.strip()[:128])
-    if category_code:
-        query = query.where(BrainTopic.category_code == category_code)
     with memory_session() as session:
-        return _row(session.scalars(query.order_by(BrainTopic.id)).first())
+        return _row(_topic_named(session, name, category_code))
 
 
 def create_topic(name: str, category_code: str, *, description: str = "", embedding: bytes | None = None) -> dict:
@@ -153,7 +169,7 @@ def create_topic(name: str, category_code: str, *, description: str = "", embedd
     uid = _owner()
     clean = name.strip()[:128]
     with write_session() as session:  # BEGIN IMMEDIATE: the check and the insert are one step
-        row = session.scalar(select(BrainTopic).where(BrainTopic.name == clean))
+        row = _topic_named(session, clean)
         if row is None:
             row = BrainTopic(user_id=uid, name=clean, category_code=category_code,
                              description=(description or "")[:500], embedding=embedding)

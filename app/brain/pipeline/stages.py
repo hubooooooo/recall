@@ -388,7 +388,7 @@ def understand(job: dict):
     categories = brain.list_categories()
     names = {c["code"]: c["name"] for c in categories}
     by_category: dict[str, list[str]] = {}
-    for t in brain.list_topics(limit=120):
+    for t in knowledge.topics_to_offer(item["id"], f"{item['title']}\n{item['author']}\n{text}"):
         by_category.setdefault(t["category_code"], []).append(t["name"])
     existing = "；".join(f"{names.get(code, code)}：{'、'.join(ts)}" for code, ts in by_category.items())
     system = load_prompt(*EXTRACT_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE,

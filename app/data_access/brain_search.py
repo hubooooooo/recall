@@ -160,12 +160,13 @@ def knn_items(blob: bytes, k: int = 20, *, exclude_item_id: int | None = None) -
 
 
 def knn_topics(blob: bytes, k: int = 5, *, category_code: str | None = None) -> list[dict]:
-    """Nearest topics by their "name：description" vector: [{topic_id, distance}]."""
+    """Nearest topics by their "name：description" vector: [{topic_id, name, category_code, distance}]."""
     _owner()
     extra = (BrainTopic.category_code == category_code,) if category_code else ()
     with memory_session() as session:
         rows = _knn(session, BrainTopic, blob, k, extra)
-        return [{"topic_id": r.id, "distance": float(d)} for r, d in rows]
+        return [{"topic_id": r.id, "name": r.name, "category_code": r.category_code, "distance": float(d)}
+                for r, d in rows]
 
 
 def knn_concepts(blob: bytes, k: int = 5) -> list[dict]:

@@ -63,6 +63,97 @@ def test_near_synonym_topics_merge_within_a_category(owner):
     assert [t["id"] for t in kn.stale_topics()] == first
 
 
+def test_topic_names_that_differ_only_in_spaces_case_or_width_are_one_topic(owner):
+    [notion] = knowledge.resolve_topics("ai", [{"name": "Notion 入门"}])
+    for n, variant in enumerate(("Notion入门", "notion 入门", "Ｎｏｔｉｏｎ　入门")):
+        owner[f"{variant}：另一种说法"] = unit(0, 1, n)  # far away: the name alone decides
+        assert knowledge.resolve_topics("edu", [{"name": variant, "description": "另一种说法"}]) == [notion]
+        assert kn.create_topic(variant, "edu")["id"] == notion  # two items read at the same time
+    assert kn.get_topic(notion)["name"] == "Notion 入门" and kn.get_topic(notion)["category_code"] == "ai"
+    owner["C++"], owner["C"] = unit(0, 1), unit(1)
+    assert knowledge.resolve_topics("ai", [{"name": "C++"}]) != knowledge.resolve_topics("ai", [{"name": "C"}])
+
+
+def test_an_exact_topic_name_wins_over_a_variant_and_the_bigger_variant_over_a_smaller(owner):
+    """Variants made before this rule stay as they are; each is still found by its own name."""
+    from app.data_access.brain import BrainTopic
+    from app.data_access.session import write_session
+    with write_session() as session:
+        rows = [BrainTopic(user_id=brain._owner(), name=name, category_code=code, item_count=count)
+                for name, code, count in (("AI 绘画", "ai", 1), ("AI绘画", "edu", 5))]
+        session.add_all(rows)
+        session.flush()
+        small, big = (r.id for r in rows)
+    assert kn.find_topic("AI 绘画")["id"] == small and kn.find_topic("AI绘画")["id"] == big
+    assert kn.find_topic("ai绘画")["id"] == big
+    assert kn.find_topic("ai绘画", "ai")["id"] == small
+
+
+def many_topics(monkeypatch, common=6):
+    """More topics than are shown: `common` with two items each, then small ones in another category."""
+    monkeypatch.setattr(knowledge, "COMMON_TOPICS", common)
+    for n in range(common):
+        topic = kn.create_topic(f"常用主题{n}", "ai", embedding=unit(0, 0, 1))
+        for _ in range(2):
+            kn.set_item_topics(item(), [topic["id"]])
+
+
+def shown_length(topics):
+    by_category = {}
+    for t in topics:
+        by_category.setdefault(t["category_code"], []).append(t["name"])
+    names = {c["code"]: c["name"] for c in brain.list_categories()}
+    return len("；".join(f"{names[code]}：{'、'.join(ts)}" for code, ts in by_category.items()))
+
+
+def test_small_related_topics_are_offered_to_the_model(owner, monkeypatch):
+    many_topics(monkeypatch)
+    near, far, reading, unread = item(), item(), item(), item()
+    of_neighbour = kn.create_topic("手冲咖啡", "life", embedding=unit(0, 0, 0, 0, 1))  # its own vector is far
+    kn.set_item_topics(near, [of_neighbour["id"]])
+    by_vector = kn.create_topic("咖啡豆", "life", embedding=unit(1, 0.2))
+    unrelated = kn.create_topic("挂谷猜想", "edu", embedding=unit(0, 0, 0, 0, 0, 1))
+    kn.set_item_topics(far, [unrelated["id"]])
+    skimmed_topic = kn.create_topic("只粗读过", "edu", embedding=unit(0, 0, 0, 0, 0, 1))
+    kn.set_item_topics(unread, [skimmed_topic["id"]])
+    brain.update_item(unread, stage="coarse")
+    for i, blob in ((near, unit(1, 0.1)), (far, unit(0, 0, 0, 0, 0, 1)), (reading, unit(1)), (unread, unit(1))):
+        brain.set_item_vector(i, blob)
+    monkeypatch.setattr(knowledge, "RELATED_TOPICS", 2)
+    monkeypatch.setattr(knowledge, "NEAR_ITEMS", 1)
+    monkeypatch.setattr(knowledge, "embed", lambda text: pytest.fail("an old favourite already has a vector"))
+    common = brain.list_topics(limit=6)
+    offered = knowledge.topics_to_offer(reading, "咖啡")
+    assert {t["name"] for t in offered[:2]} == {"手冲咖啡", "咖啡豆"}
+    assert "常用主题0" in [t["name"] for t in offered] and "挂谷猜想" not in [t["name"] for t in offered]
+    assert len({t["id"] for t in offered}) == len(offered)
+    assert shown_length(offered) <= shown_length(common)  # never more words than before
+    assert by_vector["id"] in {t["id"] for t in offered}
+
+
+def test_a_new_item_is_embedded_once_and_a_failure_falls_back_to_the_common_topics(owner, monkeypatch):
+    many_topics(monkeypatch)
+    small = kn.create_topic("手冲咖啡", "life", embedding=unit(1))
+    reading = item()
+    asked = []
+    monkeypatch.setattr(knowledge, "embed", lambda text: asked.append(text) or unit(1))
+    assert small["id"] in {t["id"] for t in knowledge.topics_to_offer(reading, "咖" * 5000)}
+    assert asked == ["咖" * 2000]
+    for error in (knowledge.Deferred(300, "down"), knowledge.Permanent("no key"),
+                  knowledge.providers.ProviderError("server", "x")):
+        def broken(text, error=error):
+            raise error
+        monkeypatch.setattr(knowledge, "embed", broken)
+        assert [t["id"] for t in knowledge.topics_to_offer(reading, "咖啡")] == [
+            t["id"] for t in brain.list_topics(limit=6)]
+
+
+def test_a_small_library_shows_every_topic_without_an_embedding(owner, monkeypatch):
+    monkeypatch.setattr(knowledge, "embed", lambda text: pytest.fail("nothing to choose from"))
+    kn.create_topic("手冲咖啡", "life")
+    assert [t["name"] for t in knowledge.topics_to_offer(item(), "咖啡")] == ["手冲咖啡"]
+
+
 def test_concepts_match_by_alias_then_vector(owner):
     rag = knowledge.resolve_concepts([{"name": "RAG", "aliases": ["检索增强生成"]}])
     assert knowledge.resolve_concepts([{"name": "检索 增强 生成"}]) == rag  # normalised alias
