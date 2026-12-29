@@ -42,6 +42,8 @@ class FetchResult:
     config: Optional[dict] = None  # updated source config (e.g. newly discovered folders)
     sample: Any = None  # response structure of this run, kept for later diagnosis
     done: bool = False  # backfill only: nothing older is left to import
+    note: str = ""  # backfill only: how far it got, for the owner (why it stopped short, or where the list ends)
+    stopped: bool = False  # backfill only: short of the end again and again; wait for the owner to continue
 
 
 class CollectorError(Exception):
@@ -62,6 +64,8 @@ class Collector(Protocol):
     # Optional (phase 4): read older favourites batch by batch for the import.
     # def backfill(self, source: dict, cursor: dict) -> FetchResult: ...   (done=True at the end)
     # import_pace_s: seconds between import batches
+    # def reopen(self, cursor: dict) -> Optional[dict]: ...   (where to read on when an import that was
+    #   called done never reached the end; None when it did)
 
 
 _REGISTRY: dict[tuple[str, str], Collector] = {}

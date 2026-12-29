@@ -369,25 +369,185 @@ def test_youtube_import_does_not_take_a_stalled_page_for_the_end_of_the_list(mon
     assert result.done is complete and result.cursor == {"complete": complete}
 
 
+# A stand-in for the owner's reposts tab: PAGES answers of 2 reposts, one a day, each next one
+# loaded by reaching the end of the list, then an answer with cursors only. X allows ALLOWED
+# answers per 15 minutes (told in its headers if TELLS), then says 429. After STUCK answers the
+# page loads nothing more. The clock is the script's own: waiting costs no time.
+_FAKE_X_PAGE = """
+let now = Date.parse("2026-12-29T00:00:00Z");
+Date.now = () => now;
+let events = [], sent = 0, windowEnd = 0, used = 0, maxUsed = 0, onReposts = false;
+const day = (n) => new Date(Date.parse("2026-12-28T00:00:00Z") - n * 86400000).toUTCString().replace(/^(...), (..) (...) (....) (.*) GMT$/, "$1 $3 $2 $5 +0000 $4");
+const repost = (n) => ({ entryId: "tweet-" + n, content: { itemContent: { tweet_results: { result: { rest_id: String(90000 - n), legacy: {
+  user_id_str: "1", created_at: day(n), full_text: "RT", retweeted_status_result: { result: { rest_id: "r" + n, legacy: {
+    user_id_str: "7", created_at: day(n + 1), full_text: "别人写的一段足够长的文字，值得留下来慢慢看 " + n } } } } } } } } });
+const cursors = ["top", "bottom"].map((c) => ({ entryId: "cursor-" + c + "-1", content: { cursorType: c } }));
+const answer = (n) => ({ data: { user: { result: { rest_id: "1", timeline: { timeline: { instructions: [
+  { type: "TimelineAddEntries", entries: [...(n < __PAGES__ ? [repost(2 * n), repost(2 * n + 1)] : []), ...cursors] }] } } } } } });
+const load = () => {
+  if (!onReposts || sent > __PAGES__ || sent >= __STUCK__) return;
+  if (now >= windowEnd) { windowEnd = now + 900000; used = 0; }
+  used += 1;
+  maxUsed = Math.max(maxUsed, used);
+  const status = used > __ALLOWED__ ? 429 : 200;
+  const headers = __TELLS__ ? { "X-Rate-Limit-Remaining": String(Math.max(0, __ALLOWED__ - used)), "x-rate-limit-reset": String(windowEnd / 1000) } : {};
+  events.push({ method: "Network.responseReceived", params: { requestId: String(sent), response: { status, headers, url: "https://x.com/i/api/graphql/a/UserRepostsTimeline" } } });
+  if (status === 200) sent += 1;
+};
+globalThis.document = { scrollingElement: { scrollHeight: 1 }, querySelector: () => ({ getAttribute: () => "/me" }) };
+globalThis.window = { innerHeight: 1, scrollBy: () => {}, scrollTo: load };
+const page = {
+  goto: async (url) => { onReposts = url.endsWith("/reposts"); load(); }, url: async () => "https://x.com/me",
+  waitForTimeout: async (ms) => { now += ms; }, evaluate: async (fn) => fn(), events: async () => events.splice(0),
+  cdp: async (method, params) => {
+    if (method !== "Network.getResponseBody") return {};
+    if (Number(params.requestId) === __UNREADABLE__) throw new Error("No data found");
+    return { body: JSON.stringify(answer(Number(params.requestId))) };
+  },
+};
+const taskSpace = async () => ({ page: () => page, finish: async () => {} });
+const appended = [];
+const append = async (value) => appended.push(value);
+const save = async (value) => console.log(JSON.stringify({ ...value, appended, maxUsed, minutes: (now - Date.parse("2026-12-29T00:00:00Z")) / 60000 }));
+"""
+
+
+@pytest.fixture
+def x_page(monkeypatch):
+    """Runs the real X script against the stand-in page; returns what the script reported."""
+    page, seen = {"PAGES": 60, "ALLOWED": 10**6, "TELLS": "true", "STUCK": 10**6, "UNREADABLE": -1}, {}
+
+    def run_in_node(script, timeout):
+        source = _FAKE_X_PAGE
+        for name, value in page.items():
+            source = source.replace(f"__{name}__", str(value))
+        done = subprocess.run([_node(), "--input-type=module"], input=source + script.replace("__NETWORK_BUFFERS__", "{}"),
+                              capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        seen.clear()
+        seen.update(json.loads(done.stdout), timeout=timeout)
+        return dict(seen)
+    monkeypatch.setattr(ego, "run", run_in_node)
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    return page, seen
+
+
+@pytest.mark.skipif(_node() is None, reason="needs Node.js")
+@pytest.mark.parametrize("page, posts, stop", [
+    ({}, 120, "end"),                                        # further than the 40 screens of before 2026-12-29
+    ({"ALLOWED": 50}, 120, "end"),                           # waits on the page until X allows more
+    ({"ALLOWED": 50, "TELLS": "false"}, 120, "end"),         # X does not say: slow enough by itself
+    ({"ALLOWED": 3, "TELLS": "false"}, 6, "rate_limited"),   # 429: keep what was read, try again later
+    ({"STUCK": 5}, 10, "stalled"),                           # nothing arrives: not the end of the list
+    ({"UNREADABLE": 30}, 118, "lost"),                       # the end, but one answer is missing in between
+    ({"PAGES": 10**4}, None, "time"),
+])
+def test_x_import_is_done_only_at_the_end_of_the_list(x_page, caplog, page, posts, stop):
+    settings, seen = x_page
+    settings.update(page)
+    with caplog.at_level("INFO", logger="app.brain.collectors.x"):
+        result = x.XOwnPosts().backfill({}, {"tabs_done": [""]})
+    read = result.cursor["reads"]["/reposts"]
+    assert read["stop"] == stop and seen["rateLimited"] is (stop == "rate_limited")
+    assert posts is None or len(result.items) == read["posts"] == posts
+    days = read["posts"] + (2 if stop == "lost" else 0)
+    oldest = (datetime(2026, 12, 28, tzinfo=timezone.utc) - timedelta(days=days - 1)).date().isoformat()
+    assert read["oldest"] == oldest and oldest in result.note
+    assert f"{read['screens']} screens" in caplog.text and oldest in caplog.text and stop in caplog.text
+    assert result.done is (stop == "end")
+    assert result.cursor["tabs_done"] == (["", "/reposts"] if stop == "end" else [""])
+    if stop != "rate_limited":
+        assert seen["maxUsed"] <= settings["ALLOWED"]
+    assert seen["minutes"] * 60 < seen["timeout"]  # it stops by itself before it would be cut off
+
+
+@pytest.mark.skipif(_node() is None, reason="needs Node.js")
+def test_x_sync_still_stops_at_what_it_already_has(x_page):
+    _, seen = x_page
+    data = ego.x_timeline("2026-12-24T12:00:00+00:00", x.TIMELINE.pattern, x.MAX_SCREENS, tabs=("/reposts",))
+    assert data["read"]["/reposts"]["stop"] == "reached" and data["read"]["/reposts"]["posts"] == 6
+    assert seen["minutes"] < 1 and seen["timeout"] == 240
+    data = ego.x_timeline("2006-01-01T00:00:00+00:00", x.TIMELINE.pattern, x.MAX_SCREENS, tabs=("/reposts",))
+    assert data["read"]["/reposts"]["stop"] == "screens" and data["streamed"] == x.MAX_SCREENS + 1
+
+
+def _x_answers(monkeypatch, *stops):
+    """x_timeline answers one after the other: (stop, ids of the reposts it read)."""
+    left, minutes = list(stops), []
+
+    def fake(floor, pattern, screens, tabs, minutes=0, asked=minutes):
+        asked.append((tabs, minutes))
+        stop, ids = left.pop(0)
+        body = timeline(*[tweet(f"5{i}", "RT", days=i, retweet=tweet(f"9{i}", f"别人写的一段足够长的文字，编号 {i}", user="7",
+                                                                    days=i + 1, screen="a")) for i in ids])
+        oldest = (NOW - timedelta(days=max(ids))).timestamp() * 1000
+        return {"signedIn": True, "uid": "1", "appended": [body], "rateLimited": stop == "rate_limited",
+                "read": {tabs[0]: {"screens": len(ids), "posts": len(ids), "oldest": oldest, "stop": stop}}}
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    monkeypatch.setattr(ego, "x_timeline", fake)
+    monkeypatch.setattr(x.XOwnPosts, "import_pace_s", 0)
+    return minutes
+
+
+def test_an_x_import_called_done_too_early_can_be_read_again_once(owner, monkeypatch):
+    calls = _x_answers(monkeypatch, ("rate_limited", [1, 2, 3]), ("end", [1, 2, 3, 4, 5]))
+    source = brain_sync.ensure_source("x", "own_posts")
+    synced = {"last_at": NOW.isoformat()}
+    brain_sync.update_source(source["id"], import_status="done", imported=2, cursor=synced,
+                             import_cursor={"tabs_done": ["", "/reposts"]})  # as left by the first import
+    backlog.ingest_coarse(x.to_items([tweet(f"5{i}", "RT", days=i, retweet=tweet(f"9{i}", f"别人写的一段足够长的文字，编号 {i}",
+                                                                              user="7", days=i + 1)) for i in (1, 2)], "1"))
+    source = brain_sync.get_source(source["id"])
+    assert backlog.reopen_import(source)
+    backlog.start_import(source["id"])
+    run()
+    source = brain_sync.get_source(source["id"])
+    assert calls == [(("/reposts",), x.IMPORT_MINUTES), (("/reposts",), 2 * x.IMPORT_MINUTES)]  # posts tab left alone
+    assert (source["import_status"], source["imported"]) == ("done", 5)  # three new ones, none twice
+    assert source["cursor"] == synced  # the regular sync goes on from where it was
+    assert sorted(i["external_id"] for i in brain.list_items()) == ["91", "92", "93", "94", "95"]
+    assert source["import_cursor"]["reads"]["/reposts"]["stop"] == "end"
+    assert not backlog.reopen_import(source)  # now it really is done
+    assert not backlog.reopen_import({"platform": "youtube", "kind": "likes", "import_cursor": {"complete": True}})
+
+
+def test_an_x_import_that_keeps_stopping_short_waits_for_the_owner(owner, monkeypatch):
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda *a, **k: sent.append(a))
+    calls = _x_answers(monkeypatch, *[("stalled", [1, 2])] * x.IMPORT_TRIES, ("end", [1, 2, 3]))
+    source = brain_sync.ensure_source("x", "own_posts")
+    brain_sync.update_source(source["id"], import_cursor={"tabs_done": [""]})
+    backlog.start_import(source["id"])
+    run()
+    source = brain_sync.get_source(source["id"])
+    assert len(calls) == x.IMPORT_TRIES and source["import_status"] == "paused" and source["import_done_at"] is None
+    assert "还没读到底" in source["last_error"] and "页面不再加载" in source["last_error"]
+    assert [a[0] for a in sent] == ["import_paused"]
+    backlog.start_import(source["id"])  # 继续导入
+    run()
+    source = brain_sync.get_source(source["id"])
+    assert (source["import_status"], source["imported"], source["last_error"]) == ("done", 3, "")
+
+
 def test_x_backfill_reads_one_tab_per_batch(monkeypatch):
     calls = []
 
-    def fake_timeline(floor, pattern, screens, tabs):
+    def fake_timeline(floor, pattern, screens, tabs, minutes):
         calls.append(tabs)
         if tabs == ("/reposts",) and len(calls) == 2:
             return {"signedIn": True, "uid": "1", "appended": [], "rateLimited": True}
         body = timeline(tweet("110", "我自己写的一段比较长的观点，讲 RAG 的检索质量", days=400))
-        return {"signedIn": True, "uid": "1", "appended": [body], "rateLimited": False}
+        return {"signedIn": True, "uid": "1", "appended": [body], "rateLimited": False, "read": {tabs[0]: {"stop": "end"}}}
     monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
     monkeypatch.setattr(ego, "x_timeline", fake_timeline)
     collector = x.XOwnPosts()
     first = collector.backfill({}, {})
-    assert calls[-1] == ("",) and first.cursor == {"tabs_done": [""]} and not first.done and len(first.items) == 1
+    assert calls[-1] == ("",) and first.cursor["tabs_done"] == [""] and not first.done and len(first.items) == 1
     with pytest.raises(base.CollectorError) as exc:  # reposts tab rate-limited: try again later
         collector.backfill({}, first.cursor)
     assert exc.value.kind == "rate_limited"
     last = collector.backfill({}, first.cursor)
-    assert calls[-1] == ("/reposts",) and last.done and last.cursor == {"tabs_done": ["", "/reposts"]}
+    assert calls[-1] == ("/reposts",) and last.done and last.cursor["tabs_done"] == ["", "/reposts"]
 
 
 def test_x_archive_keeps_own_posts_and_merges_threads(tmp_path):
