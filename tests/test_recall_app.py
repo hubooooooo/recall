@@ -57,3 +57,21 @@ def test_another_copy_answering_on_the_port_is_not_taken_for_a_start(app, monkey
     monkeypatch.setattr(app, "stop", lambda wait=0: None)
     monkeypatch.setattr(app, "launch", lambda: None)
     assert app.start() == 1 and "网页服务没有启动" in capsys.readouterr().err
+
+
+def test_the_callers_temporary_folder_is_not_handed_on(app, monkeypatch, tmp_path):
+    """An assistant opened Recall and its temporary folder was deleted later: every Bilibili sync failed."""
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        monkeypatch.setenv(name, str(tmp_path / "deleted"))
+    started = []
+
+    def popen(command, *, env, **_):
+        started.append(env)
+        return type("Process", (), {"pid": len(started)})()
+
+    monkeypatch.setattr(app, "DATA", tmp_path)
+    monkeypatch.setattr(app.subprocess, "Popen", popen)
+    app.launch()
+    assert len(started) == 2  # web and worker
+    # Node (Playwright) and Python both look at TMPDIR first.
+    assert all(Path(env["TMPDIR"]).is_dir() for env in started)
