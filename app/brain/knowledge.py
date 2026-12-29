@@ -1,8 +1,9 @@
 """Topic and concept resolution with local vectors (design §7.1, §13.3-3).
 
 A topic name proposed by the model joins an existing topic when the name is the
-same, or when its "name：description" vector is close to a topic in the same
-category; otherwise it becomes a new topic. Concepts are matched by normalised
+same (spaces, case and full/half width aside; in any category), or when its
+"name：description" vector is close to a topic in the same category; otherwise it
+becomes a new topic. Concepts are matched by normalised
 name or alias first, then by vector, so 「检索增强生成」 and 「RAG」 end up as one
 concept. Embeddings come from the configured brain_embed model (relay API or the
 local bge-m3; no chat-model quota is used).
@@ -19,6 +20,11 @@ from app.gateway import embeddings, providers
 
 log = logging.getLogger("app.brain.knowledge")
 BACKFILL_BATCH = 50
+# What the model is shown of the existing topics when it reads an item (topics_to_offer).
+COMMON_TOPICS = 120
+RELATED_TOPICS = 40
+NEAR_ITEMS = 30
+NEAR_TOPICS = 50
 
 
 def embed(text: str) -> bytes:
@@ -38,6 +44,55 @@ def embed(text: str) -> bytes:
 
 def topic_text(name: str, description: str = "") -> str:
     return f"{name}：{description}" if description else name
+
+
+def _related_topics(item_id: int, text: str) -> list[dict]:
+    """Topics of the read items nearest to this one, and topics near it themselves, best first.
+
+    An old favourite has a vector from its coarse read; a new one is embedded here once. When
+    that fails there are none: the reading goes on with the most used topics alone."""
+    blob = brain_search.item_vectors([item_id]).get(item_id)
+    if blob is None:
+        try:
+            blob = embed(text[:2000])
+        except (Deferred, Permanent, providers.ProviderError) as exc:
+            log.warning("item %s: no related topics to offer (%s)", item_id, exc)
+            return []
+    near = [n["item_id"] for n in brain_search.nearest_at_stage(blob, stage="done", k=NEAR_ITEMS,
+                                                               exclude_item_id=item_id)]
+    of_items = brain.item_topics(near)
+    ranked = [[(t["id"], t) for t in of_items[i]] for i in near]
+    direct = [[(t["topic_id"], t)] for t in brain_search.knn_topics(blob, k=NEAR_TOPICS)]
+    topics: dict[int, dict] = {}
+    score: dict[int, float] = {}
+    for ranking in (ranked, direct):
+        for rank, group in enumerate(ranking, 1):
+            for tid, topic in group:
+                topics.setdefault(tid, topic)
+                score[tid] = score.get(tid, 0.0) + 1 / (60 + rank)
+    return [{"id": tid, "name": topics[tid]["name"], "category_code": topics[tid]["category_code"]}
+            for tid in sorted(score, key=lambda t: (-score[t], t))[:RELATED_TOPICS]]
+
+
+def topics_to_offer(item_id: int, text: str) -> list[dict]:
+    """Existing topics to show the model so that it reuses them: those related to the item, whatever
+    their size or category, then the most used, in no more characters than the COMMON_TOPICS most
+    used alone would take."""
+    common = brain.list_topics(limit=COMMON_TOPICS)
+    if len(common) < COMMON_TOPICS:
+        return common  # every topic is shown anyway
+    room = sum(len(t["name"]) + 1 for t in common)
+    labelled = {t["category_code"] for t in common}
+    offered: dict[int, dict] = {}
+    for t in [*_related_topics(item_id, text), *common]:
+        if t["id"] in offered:
+            continue
+        room -= len(t["name"]) + 1 + (0 if t["category_code"] in labelled else 10)  # 10: a category's label
+        if room < 0:
+            break
+        labelled.add(t["category_code"])
+        offered[t["id"]] = t
+    return list(offered.values())
 
 
 def resolve_topics(category_code: str, topics: Iterable[dict]) -> list[int]:
