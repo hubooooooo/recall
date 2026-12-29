@@ -13,6 +13,7 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 import wave
 from pathlib import Path
@@ -24,6 +25,11 @@ log = logging.getLogger("app.brain.media")
 
 SUB_EXT_ORDER = ("json3", "srv3", "vtt", "srt", "json")
 PREFERRED_LANGS = ("zh-Hans", "zh-CN", "zh", "zh-Hant", "zh-TW", "ai-zh", "en", "en-US", "en-GB", "ai-en", "ja")
+# X keeps sound in many small pieces: one by one, 2 MB took 65 s, four at a time 27 s (2026-12-29).
+FRAGMENTS_AT_ONCE = 4
+# One whisper at a time however many transcribe jobs run: the others fetch their audio meanwhile, and
+# the Mac carries the same load as with one job (whisper takes the GPU and about 0.9 GB).
+_WHISPER = threading.Lock()
 STUCK_LINES = 10  # the same line this many times in a row (real speech stayed below 6 in 18 recordings, 2026-12-28)
 
 
@@ -200,7 +206,8 @@ def download_audio_file(url: str, *, cookies: Optional[str] = None) -> Path:
     import yt_dlp
 
     base = config.tmp_dir() / f"audio_{uuid.uuid4().hex}"
-    opts = {**_ydl_opts(cookies), "format": "bestaudio/best", "outtmpl": str(base) + ".%(ext)s"}
+    opts = {**_ydl_opts(cookies), "format": "bestaudio/best", "outtmpl": str(base) + ".%(ext)s",
+            "concurrent_fragment_downloads": FRAGMENTS_AT_ONCE}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
@@ -290,15 +297,16 @@ def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
     """whisper.cpp large-v3-turbo (Metal). Returns (segments, detected language)."""
     if not whisper_installed():
         raise MediaError("本地转写没有安装：需要 ~/RecallData/bin/whisper-cli 和 whisper 模型", missing_tool=True)
-    language = _spoken_language(wav)
-    segments, heard = _run_whisper(wav, ["-l", language])
-    if _stuck(segments):
-        # Not carrying the previous lines over breaks the loop; not the default, because it also
-        # mixes traditional characters into Chinese.
-        log.warning("local whisper repeated itself on %s, once more without context", wav.name)
-        segments, heard = _run_whisper(wav, ["-l", language, "-mc", "0"])
+    with _WHISPER:
+        language = _spoken_language(wav)
+        segments, heard = _run_whisper(wav, ["-l", language])
         if _stuck(segments):
-            raise MediaError("本地转写陷入重复，结果不可用")
+            # Not carrying the previous lines over breaks the loop; not the default, because it also
+            # mixes traditional characters into Chinese.
+            log.warning("local whisper repeated itself on %s, once more without context", wav.name)
+            segments, heard = _run_whisper(wav, ["-l", language, "-mc", "0"])
+            if _stuck(segments):
+                raise MediaError("本地转写陷入重复，结果不可用")
     return segments, heard
 
 
