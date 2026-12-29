@@ -276,7 +276,7 @@ def test_aihubmix_config_reads_favourites_cheaply_and_answers_on_the_strong_mode
     finally:
         gcfg.reset_config_cache()
     cheap = {task for task, chain in first.items() if chain[0] == "claude-haiku-5-5"}
-    assert cheap == {"brain_extract", "brain_link", "brain_correct"}
+    assert cheap == {"brain_extract", "brain_link", "brain_correct", "brain_topic_page"}
     assert {chain[0] for task, chain in first.items() if task not in cheap} == {"claude-sonnet-4-6"}
     # Each has a fallback, except correcting: a weaker model's guesses are worse than the original words.
     assert {task for task, chain in first.items() if len(chain) == 1} == {"brain_correct"}

@@ -155,3 +155,44 @@ def test_scheduler_runs_once_per_slot_and_catches_up(owner):
     assert scheduler.tick(monday_2am + timedelta(days=2, hours=10), (task, weekly)) == ["nightly"]
     assert scheduler.tick(monday_2am + timedelta(days=6, hours=3), (task, weekly)) == ["nightly", "weekly"]  # Sun 05:00
     assert ran == [1, 7, 1, 1, 1, 7]
+
+
+def test_a_page_with_too_many_entries_is_trimmed_not_rejected():
+    # 2026-12-29: a timeline of 19 months for 12, twice in a row, paid for four times over
+    point = {"text": "观点", "sources": list(range(1, 12))}
+    page = TopicPage.model_validate({
+        "one_liner": "x", "consensus": [point] * 11, "disputes": [point] * 7, "my_views": [point] * 7,
+        "outdated": [point] * 9,
+        "timeline": [{"when": f"2025-{m:02d}", "text": "变化", "sources": list(range(1, 12))} for m in range(1, 13)]
+        + [{"when": f"2026-{m:02d}", "text": "变化", "sources": [1]} for m in range(1, 8)]})
+    assert [len(getattr(page, s)) for s in topics.SECTIONS] == [10, 6, 12, 6, 6]
+    assert page.consensus[0].sources == page.timeline[0].sources == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert (page.timeline[0].when, page.timeline[-1].when) == ("2025-08", "2026-07")  # the latest months stay
+
+
+def _items(n, **extra):
+    items = [{"id": i, "title": f"标题{i}", "stage": "done", **extra} for i in range(1, n + 1)]
+    return items, {i["id"]: {"summary_zh": f"摘要{i['id']}。" + "长" * 100, "points": [f"观点{i['id']}。"]} for i in items}
+
+
+def test_a_full_rewrite_gives_points_or_summary_never_both():
+    items, insights = _items(100)
+    items[90]["outdated_status"] = "suspect"
+    insights[3]["points"] = []
+    text, order = topics.build_page_request({"name": "主题"}, items, insights, full=True)
+    blocks = text.split("<source>\n")[1].split("\n\n")
+    assert len(order) == len(blocks) == topics.FULL_POINTS + topics.FULL_SUMMARY + topics.FULL_BRIEF
+    assert "观点1。" in blocks[0] and "摘要1。" not in blocks[0]
+    assert "摘要3。" in blocks[2]  # no points: its summary instead
+    assert "长" * 100 in blocks[20] and "观点21。" not in blocks[20]
+    assert "长" * 100 not in blocks[60]
+    assert order[60] == 91 and "可能已过时" in blocks[60]  # an old outdated item goes before other old ones
+
+
+def test_an_update_gives_a_cited_outdated_item_in_one_line():
+    items, insights = _items(3, outdated_status="suspect", outdated_reason="有新版本")
+    page = {"one_liner": "x", "outdated": [{"text": "旧", "items": [2]}]}
+    text, order = topics.build_page_request({"name": "主题", "page": page}, items, insights, full=False)
+    assert order == [1, 3, 2]  # 1 and 3 are not on the page yet
+    last = text.split("\n\n")[-1]
+    assert "有新版本" in last and "观点2。" not in last
