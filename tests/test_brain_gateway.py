@@ -265,7 +265,7 @@ def test_config_file_overrides_claude_cli_defaults(relay_config, monkeypatch):
 
 
 def test_aihubmix_config_reads_favourites_cheaply_and_answers_on_the_strong_model(monkeypatch):
-    """Reading and linking run once or more per favourite; answers and pages run when the owner looks."""
+    """Reading and linking run once or more per favourite, topic pages up to 40 a night; answers when the owner asks."""
     monkeypatch.delenv("LLM_CONFIG_JSON", raising=False)
     monkeypatch.delenv("RECALL_LLM_CLAUDE_CLI", raising=False)
     monkeypatch.setenv("LLM_CONFIG_FILE", str(Path(__file__).parents[1] / "config" / "llm_models.aihubmix.json"))
@@ -276,7 +276,7 @@ def test_aihubmix_config_reads_favourites_cheaply_and_answers_on_the_strong_mode
     finally:
         gcfg.reset_config_cache()
     cheap = {task for task, chain in first.items() if chain[0] == "claude-haiku-5-5"}
-    assert cheap == {"brain_extract", "brain_link", "brain_correct"}
+    assert cheap == {"brain_extract", "brain_link", "brain_correct", "brain_topic_page"}
     assert {chain[0] for task, chain in first.items() if task not in cheap} == {"claude-sonnet-4-6"}
     # Each has a fallback, except correcting: a weaker model's guesses are worse than the original words.
     assert {task for task, chain in first.items() if len(chain) == 1} == {"brain_correct"}
