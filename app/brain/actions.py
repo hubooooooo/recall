@@ -1,11 +1,10 @@
 """Action reminders (requirements §8, design §13.6-6).
 
-Every understood item lists up to three things the owner could do. They become
-rows in brain_actions; reminders ask about at most three due actions at a time,
-newest saves first, each action at most twice, a week apart. Old favourites
-imported in bulk and actions found by the start-up backfill are listed on the
-actions page but never pushed, so hundreds of old to-dos do not arrive at once.
-No model calls.
+Every understood item lists up to three things the owner could do. They are only
+shown with the item; one becomes a to-do (a row in brain_actions) when the owner
+adds it, whatever way the item was saved. Reading items never adds, changes or
+removes to-dos. Reminders ask about at most three due to-dos at a time, latest
+added first, each at most twice, a week apart. No model calls.
 """
 from __future__ import annotations
 
@@ -14,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.brain import notify
 from app.brain.jobs import handler
-from app.data_access import brain_wake as wake
+from app.data_access import brain, brain_wake as wake
 
 log = logging.getLogger("app.brain.actions")
 
@@ -28,20 +27,19 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def sync_item(item: dict, actions: list[str], *, now: datetime | None = None) -> int:
-    """After an item is understood: its actions, with a first reminder unless it is a bulk import."""
-    remind = None if item.get("via") == "import" else (now or _now()) + FIRST_REMINDER
-    return wake.sync_actions(item["id"], actions, remind_at=remind)
+def for_item(item_id: int, texts: list[str]) -> list[dict]:
+    """The item's suggestions in order, each with its to-do's status ("" when it was never added)."""
+    rows = {row["text"]: row for row in wake.item_actions(item_id)}
+    return [{"text": text, "status": rows.get(wake.action_text(text), {}).get("status", "")} for text in texts]
 
 
-def backfill() -> int:
-    """Actions of insights written before phase 5: listed, not reminded."""
-    added = 0
-    for row in wake.insights_without_actions():
-        added += wake.sync_actions(row["item_id"], row["actions"], remind_at=None)
-    if added:
-        log.info("action backfill: %d action(s) from earlier insights", added)
-    return added
+def add(item_id: int, text: str, *, now: datetime | None = None) -> dict | None:
+    """「加入待办」: one of the item's suggestions becomes a to-do. None when the item does not suggest it."""
+    insight = brain.get_insight(item_id) or {}
+    if not text.strip() or text not in insight.get("actions", []):
+        return None
+    now = now or _now()
+    return wake.add_action(item_id, text, remind_at=now + FIRST_REMINDER, now=now)
 
 
 def remind(*, now: datetime | None = None) -> int:

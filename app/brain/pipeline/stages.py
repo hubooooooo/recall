@@ -10,7 +10,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from app.brain import actions, knowledge, llm
+from app.brain import knowledge, llm
 from app.brain.collectors import browser, ego
 from app.brain.jobs import Deferred, Permanent, handler
 from app.brain.pipeline import chunk, correct, media, stt
@@ -388,7 +388,7 @@ def understand(job: dict):
     categories = brain.list_categories()
     names = {c["code"]: c["name"] for c in categories}
     by_category: dict[str, list[str]] = {}
-    for t in brain.list_topics(limit=120):
+    for t in knowledge.topics_to_offer(item["id"], f"{item['title']}\n{item['author']}\n{text}"):
         by_category.setdefault(t["category_code"], []).append(t["name"])
     existing = "；".join(f"{names.get(code, code)}：{'、'.join(ts)}" for code, ts in by_category.items())
     system = load_prompt(*EXTRACT_PROMPT, untrusted_data_rule=UNTRUSTED_DATA_RULE,
@@ -404,7 +404,6 @@ def understand(job: dict):
     if insight.timeliness == "time_sensitive":
         data["review_after"] = datetime.now(timezone.utc) + timedelta(days=insight.review_after_days or 180)
     brain.save_insight(item["id"], data, model=model, prompt_version="/".join(EXTRACT_PROMPT))
-    actions.sync_item(item, insight.actions)
     knowledge.organise(item["id"], insight.category, [t.model_dump() for t in insight.topics],
                        [c.model_dump() for c in insight.concepts])
     brain.update_item(item["id"], category_code=insight.category, **({"lang": insight.lang} if insight.lang else {}))

@@ -280,6 +280,8 @@ def search_items(q: str, limit: int = 30):
 
 @router.get("/items/{item_id}")
 def get_item(item_id: int):
+    from app.brain import actions
+
     owner_mod.require_owner()
     item = brain.get_item(item_id)
     if item is None:
@@ -295,7 +297,9 @@ def get_item(item_id: int):
     loose = trails.similar_read(item) if item.get("stage") != "done" and not links else {"similar": [], "trails": []}
     content = brain.get_content(item_id) or {}
     newer = brain.get_item(item["superseded_by"]) if item.get("superseded_by") else None
-    return ok({"item": item, "insight": brain.get_insight(item_id), **loose,
+    insight = brain.get_insight(item_id)
+    return ok({"item": item, "insight": insight, **loose,
+               "actions": actions.for_item(item_id, (insight or {}).get("actions", [])),
                "topics": brain.item_topics([item_id]).get(item_id, []),
                "concepts": knowledge.item_concepts([item_id]).get(item_id, []),
                "superseded_by": {"id": newer["id"], "title": newer["title"]} if newer else None,

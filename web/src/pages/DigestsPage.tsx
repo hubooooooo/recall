@@ -112,7 +112,7 @@ export function DigestPage() {
               <Stat label="新收藏" value={s.saved} />
               <Stat label={`读完（旧收藏 ${s.deep_read_imports || 0}）`} value={s.read} />
               <Stat label="新关联" value={s.links} />
-              <Stat label="行动完成" value={`${s.actions?.done || 0}/${(s.actions?.done || 0) + (s.actions?.open || 0)}`} />
+              <Stat label="待办完成" value={s.actions?.done || s.actions?.open ? `${s.actions.done || 0}/${(s.actions.done || 0) + (s.actions.open || 0)}` : "没有待办"} />
             </div>
           )}
           {s?.hot && s.hot.length > 0 && (

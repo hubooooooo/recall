@@ -85,6 +85,7 @@ export type ItemLink = {
 export type ItemDetail = {
   item: Item;
   insight: Insight | null;
+  actions?: { text: string; status: "" | Action["status"] }[];  // the insight's actions; "": not a to-do yet
   topics: TopicRef[];
   concepts: { id: number; name: string }[];
   links: ItemLink[];

@@ -71,23 +71,35 @@ def set_setting(key: str, value: Any) -> None:
 
 # ---------------------------------------------------------------- actions
 
-def sync_actions(item_id: int, texts: Iterable[str], *, remind_at: datetime | None) -> int:
-    """Make the item's actions match its insight. Actions whose text is unchanged keep their
-    status; open ones that disappeared are removed. Returns how many were added."""
+def action_text(text: str) -> str:
+    """A suggestion as it is stored, which is also what tells two to-dos of an item apart."""
+    return text.strip()[:500]
+
+
+def item_actions(item_id: int) -> list[dict]:
+    _owner()
+    with memory_session() as session:
+        return [_row(r) for r in session.scalars(
+            select(BrainAction).where(BrainAction.item_id == item_id).order_by(BrainAction.id))]
+
+
+def add_action(item_id: int, text: str, *, remind_at: datetime, now: datetime | None = None) -> dict:
+    """Add a to-do to an item. One that is already open or done stays as it is; a dropped one
+    starts over. Looking and writing are one write transaction, so a double click adds one row."""
     uid = _owner()
-    wanted = list(dict.fromkeys(t.strip() for t in texts if t and t.strip()))
-    added = 0
+    text, now = action_text(text), now or _now()
     with write_session() as session:
-        rows = session.scalars(select(BrainAction).where(BrainAction.item_id == item_id)).all()
-        have = {r.text: r for r in rows}
-        for row in rows:
-            if row.text not in wanted and row.status == "open":
-                session.delete(row)
-        for text in wanted:
-            if text not in have:
-                session.add(BrainAction(user_id=uid, item_id=item_id, text=text[:500], remind_at=_as_utc(remind_at)))
-                added += 1
-    return added
+        row = session.scalar(select(BrainAction).where(BrainAction.item_id == item_id, BrainAction.text == text)
+                             .order_by(BrainAction.id).limit(1))
+        if row is None:
+            row = BrainAction(user_id=uid, item_id=item_id, text=text, remind_at=_as_utc(remind_at),
+                              created_at=_as_utc(now))
+            session.add(row)
+        elif row.status == "dropped":
+            row.status, row.done_at, row.reminded = "open", None, 0
+            row.remind_at, row.created_at = _as_utc(remind_at), _as_utc(now)
+        session.flush()
+        return _row(row)
 
 
 def _with_items(session, rows) -> list[dict]:
@@ -102,12 +114,12 @@ def _with_items(session, rows) -> list[dict]:
 
 
 def list_actions(status: str = "open", *, limit: int = 50, offset: int = 0) -> list[dict]:
-    """Actions newest item first (open), or most recently decided first (done / dropped)."""
+    """Actions last added first (open), or most recently decided first (done / dropped)."""
     _owner()
     with memory_session() as session:
         query = select(BrainAction).join(BrainItem, BrainItem.id == BrainAction.item_id).where(BrainAction.status == status)
         if status == "open":
-            query = query.order_by(BrainItem.collected_at.desc(), BrainAction.id)
+            query = query.order_by(BrainAction.created_at.desc(), BrainAction.id.desc())
         else:
             query = query.order_by(BrainAction.done_at.desc(), BrainAction.id.desc())
         return _with_items(session, session.scalars(query.offset(offset).limit(limit)).all())
@@ -144,7 +156,7 @@ def snooze_action(action_id: int, *, until: datetime) -> dict | None:
 
 
 def due_actions(*, now: datetime | None = None, limit: int = 3) -> list[dict]:
-    """Open actions whose reminder is due, newest saved item first; outdated items are skipped."""
+    """Open actions whose reminder is due, last added first; outdated items are skipped."""
     _owner()
     now = now or _now()
     with memory_session() as session:
@@ -153,7 +165,7 @@ def due_actions(*, now: datetime | None = None, limit: int = 3) -> list[dict]:
             .where(BrainAction.status == "open", BrainAction.remind_at.is_not(None),
                    BrainAction.remind_at <= _as_utc(now), BrainAction.reminded < MAX_REMINDERS,
                    BrainItem.outdated_status == "")
-            .order_by(BrainItem.collected_at.desc(), BrainAction.id).limit(limit)).all()
+            .order_by(BrainAction.created_at.desc(), BrainAction.id.desc()).limit(limit)).all()
         return _with_items(session, rows)
 
 
@@ -181,25 +193,6 @@ def action_counts(*, since: datetime | None = None) -> dict[str, int]:
             out["created"] = session.scalar(select(func.count(BrainAction.id)).where(
                 BrainAction.created_at >= since)) or 0
         return out
-
-
-def insights_without_actions(limit: int = 500) -> list[dict]:
-    """Insights that list actions but have no action rows yet (start-up backfill)."""
-    _owner()
-    with memory_session() as session:
-        have = select(BrainAction.item_id)
-        rows = session.execute(select(BrainInsight.item_id, BrainInsight.actions_json)
-                               .where(BrainInsight.actions_json.not_in(("", "[]")), BrainInsight.item_id.not_in(have))
-                               .limit(limit)).all()
-    out = []
-    for item_id, raw in rows:
-        try:
-            actions = json.loads(raw or "[]")
-        except json.JSONDecodeError:
-            continue
-        if actions:
-            out.append({"item_id": item_id, "actions": [str(a) for a in actions]})
-    return out
 
 
 # ---------------------------------------------------------------- digests
