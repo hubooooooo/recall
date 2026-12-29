@@ -265,7 +265,7 @@ def test_config_file_overrides_claude_cli_defaults(relay_config, monkeypatch):
 
 
 def test_aihubmix_config_reads_favourites_cheaply_and_answers_on_the_strong_model(monkeypatch):
-    """Reading and linking run once or more per favourite; answers and pages run when the owner looks."""
+    """Reading and linking run once or more per favourite, topic pages up to 40 a night; answers when the owner asks."""
     monkeypatch.delenv("LLM_CONFIG_JSON", raising=False)
     monkeypatch.delenv("RECALL_LLM_CLAUDE_CLI", raising=False)
     monkeypatch.setenv("LLM_CONFIG_FILE", str(Path(__file__).parents[1] / "config" / "llm_models.aihubmix.json"))
