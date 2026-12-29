@@ -217,7 +217,7 @@ def test_digest_action_and_settings_endpoints(client, auth, api_owner):
     headers = auth(api_owner)
     with user_scope(api_owner):
         item = add("有行动的")
-        wake.sync_actions(item, ["写一篇总结"], remind_at=NOW)
+        brain.save_insight(item, {"summary_zh": "摘要", "actions": ["写一篇总结", "再想想"]}, model="m", prompt_version="v")
         daily = wake.save_digest("daily", "2026-11-30", "今天的标题", {"headline": "今天的标题", "picks": []})
         weekly = wake.save_digest("weekly", "2026-W48", "本周", {"headline": "本周", "gains": []})
         wake.add_proposal("rename", "edu", {"topic": 1, "old_name": "a", "name": "b"}, "理由")
@@ -228,6 +228,16 @@ def test_digest_action_and_settings_endpoints(client, auth, api_owner):
     queued = client.post("/api/brain/digests", json={"kind": "daily"}, headers=headers).json()["data"]
     assert queued["queued"] is True
 
+    assert client.get("/api/brain/actions", headers=headers).json()["data"] == {"actions": [], "counts": {"open": 0}}
+    for _ in range(2):  # a double click adds one
+        added = client.post(f"/api/brain/items/{item}/actions", json={"text": "写一篇总结"}, headers=headers)
+        assert added.status_code == 200 and added.json()["data"]["status"] == "open"
+    assert client.get(f"/api/brain/items/{item}", headers=headers).json()["data"]["actions"] == [
+        {"text": "写一篇总结", "status": "open"}, {"text": "再想想", "status": ""}]
+    for path, text, code in ((item, "收藏里没有的事", 404), (10 ** 9, "写一篇总结", 404), (item, "", 422)):
+        assert client.post(f"/api/brain/items/{path}/actions", json={"text": text}, headers=headers).status_code == code
+    assert client.post(f"/api/brain/items/{item}/actions", json={"text": "再想想"},
+                       headers=auth("someone-else")).status_code == 403
     data = client.get("/api/brain/actions", headers=headers).json()["data"]
     [action] = data["actions"]
     assert action["text"] == "写一篇总结" and action["item"]["title"] == "有行动的" and data["counts"]["open"] == 1

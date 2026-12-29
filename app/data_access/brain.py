@@ -350,7 +350,7 @@ class BrainQuestion(Base):
 
 
 class BrainAction(Base):
-    """Things the owner could do, taken from an item's insight (requirements §8, design §13.6-6)."""
+    """To-dos the owner added from an item's suggestions (requirements §8, design §13.6-6)."""
 
     __tablename__ = "brain_actions"
 

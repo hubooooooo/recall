@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { Page, PageHeader } from "@/components/PageHeader";
 import { Badge } from "@/components/ui/badge";
@@ -29,22 +29,27 @@ export function ActionsPage() {
   const isLoading = list.isLoading;
   const decide = useMutation({
     mutationFn: ({ id, decision }: { id: number; decision: string }) => api(`/actions/${id}`, { method: "POST", body: { decision } }),
-    onSuccess: (_, v) => { toast(MESSAGES[v.decision]); client.invalidateQueries({ queryKey: ["actions"] }); },
+    onSuccess: (_, v) => {
+      toast(MESSAGES[v.decision]);
+      for (const key of ["actions", "item"]) client.invalidateQueries({ queryKey: [key] });  // the item's details show the status too
+    },
   });
   const busy = (id: number) => decide.isPending && decide.variables?.id === id;
   return (
     <Page>
-      <PageHeader title="行动" subtitle={data ? `从收藏里提炼出来的可以去做的事 · 还有 ${data.counts.open ?? 0} 件没做` : "从收藏里提炼出来的可以去做的事"} />
+      <PageHeader title="行动" subtitle={data ? `从收藏里加入的待办 · 还有 ${data.counts.open ?? 0} 件没做` : "从收藏里加入的待办"} />
       <div className="mt-5 flex gap-1">
         {TABS.map((t) => (
           <button key={t.code} type="button" onClick={() => setParams({ status: t.code })}
             className={cn("h-8 rounded-full px-3.5 text-[13.5px] text-muted hover:bg-black/[0.04]", status === t.code && "bg-ink text-white hover:bg-ink")}>{t.name}</button>
         ))}
       </div>
-      <p className="mt-3 text-[12.5px] text-faint">新收藏的行动会在几天后提醒你一次；导入的旧收藏只列在这里，不推送。</p>
+      <p className="mt-3 text-[12.5px] text-faint">在收藏详情里点「加入待办」的事，3 天后开始提醒，每件最多 2 次；提醒的日子和时间在<Link to="/app/settings" className="text-accent-ink">设置</Link>里改。</p>
       <ul className="mt-3 divide-y divide-line rounded-[var(--radius-card)] border border-line bg-panel">
         {isLoading && <li className="p-4"><Skeleton className="h-5 w-3/4" /></li>}
-        {data && data.actions.length === 0 && <li className="p-6 text-center text-[14px] text-muted">{status === "open" ? "没有待办的行动。" : "还没有。"}</li>}
+        {data && data.actions.length === 0 && <li className="p-6 text-center text-[14px] text-muted">{status === "open"
+          ? <>还没有待办。打开<Link to="/app/library" className="text-accent-ink">知识库</Link>里的一条收藏，在「可以做的事」旁边点「加入待办」，就会出现在这里。</>
+          : "还没有。"}</li>}
         {data?.actions.map((a) => (
           <li key={a.id} className="p-4">
             <p className="text-[15px] leading-relaxed text-ink">{a.text}</p>

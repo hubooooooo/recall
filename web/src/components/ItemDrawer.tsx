@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { ExternalLink, MessageSquareText, RotateCw, Sparkles, Trash2, Waypoints } from "lucide-react";
+import { ExternalLink, MessageSquareText, Plus, RotateCw, Sparkles, Trash2, Waypoints } from "lucide-react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { Badge, PlatformMark } from "@/components/ui/badge";
@@ -21,6 +21,10 @@ function deepLink(url: string, platform: string, t: number): string {
   if (platform === "bilibili") return `${url}${url.includes("?") ? "&" : "?"}t=${s}`;
   return url;
 }
+
+const ACTION_STATUS = {
+  open: { name: "已在待办", tone: "accent" }, done: { name: "已完成", tone: "good" }, dropped: { name: "不做了", tone: "muted" },
+} as const;
 
 /** Details of one saved item, opened from anywhere with ?item=<id>. */
 export function ItemDrawer() {
@@ -64,6 +68,11 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
   const stillValid = useMutation({
     mutationFn: () => api(`/items/${id}/still-valid`, { method: "POST" }),
     onSuccess: () => { toast("已取消过时标记"); refreshItemViews(client, id); },
+  });
+  const addAction = useMutation({
+    mutationFn: (text: string) => api(`/items/${id}/actions`, { method: "POST", body: { text } }),
+    onSuccess: () => toast("已加入待办，在「行动」里看"),
+    onSettled: () => { client.invalidateQueries({ queryKey: ["actions"] }); return client.invalidateQueries({ queryKey: ["item", id] }); },
   });
 
   if (isLoading) {
@@ -139,7 +148,23 @@ function ItemDetailView({ id, onOpenItem, onClose }: { id: number; onOpenItem: (
                 <p className="text-[15px] leading-[1.85] text-ink">{insight.summary_zh}</p>
                 {insight.points?.length > 0 && <Section title="要点"><ul className="md">{insight.points.map((p, i) => <li key={i}>{p}</li>)}</ul></Section>}
                 {insight.quotes?.length > 0 && <Section title="原话">{insight.quotes.map((q, i) => <blockquote key={i} className="mb-2 border-l-[3px] border-line-strong pl-3 text-[14px] leading-relaxed text-ink-2">{q}</blockquote>)}</Section>}
-                {insight.actions?.length > 0 && <Section title="可以做的事"><ul className="md">{insight.actions.map((a, i) => <li key={i}>{a}</li>)}</ul></Section>}
+                {data.actions && data.actions.length > 0 && (
+                  <Section title="可以做的事">
+                    <ul className="divide-y divide-line">
+                      {data.actions.map((a, i) => (
+                        <li key={i} className="flex items-start gap-3 py-2 text-[14.5px] leading-relaxed text-ink-2">
+                          <span className="min-w-0 flex-1">{a.text}</span>
+                          {a.status && <Badge tone={ACTION_STATUS[a.status].tone} className="mt-1 shrink-0">{ACTION_STATUS[a.status].name}</Badge>}
+                          {(a.status === "" || a.status === "dropped") && (
+                            <Button size="sm" variant="outline" className="h-7 shrink-0" disabled={addAction.isPending} onClick={() => addAction.mutate(a.text)}>
+                              <Plus /> {a.status ? "重新加入" : "加入待办"}
+                            </Button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </Section>
+                )}
               </>
             ) : (
               <p className="text-[14px] text-muted">{item.depth !== "coarse" ? "还在处理，稍后会有摘要。"
