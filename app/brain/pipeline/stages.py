@@ -21,6 +21,7 @@ from app.prompts import load_prompt
 from app.tools.prompt_data import UNTRUSTED_DATA_RULE
 
 log = logging.getLogger("app.brain.stages")
+MIN_UNDERSTAND_CHARS = 20  # less says nothing about the item
 MAX_UNDERSTAND_CHARS = 60_000  # read in one go; anything longer is read in parts
 PART_CHARS = 40_000
 MAX_PARTS = 12  # about 8 hours of English talk, more than a day of Chinese
@@ -320,6 +321,18 @@ def source_text(item_id: int) -> str:
     return content.get("body_text") or ((content.get("raw_meta") or {}).get("description") or "")
 
 
+def _use_written_text(item_id: int) -> str:
+    """For a video nobody speaks in, whisper writes only "Thank you." or "*music*": what the item is
+    about is in its post text or description. That text then replaces the transcript, so search,
+    answers and the page use it too, without times. "" when it is too short as well."""
+    content = brain.get_content(item_id) or {}
+    for text in (content.get("body_text") or "", (content.get("raw_meta") or {}).get("description") or ""):
+        if len(text.strip()) >= MIN_UNDERSTAND_CHARS:
+            brain.save_content(item_id, body_text=text, transcript=[], transcript_source="none")
+            return text
+    return ""
+
+
 def _read_in_parts(job: dict, head: str, text: str) -> tuple[list[PartNotes], bool]:
     """Notes on every part of a long text, in order, and whether its end was still left out.
     Finished notes are kept on the job, so a retry only pays for the parts it still lacks."""
@@ -382,7 +395,9 @@ def understand(job: dict):
     item = _item(job)
     correct.run(job, item)
     text = source_text(item["id"])
-    if len(text.strip()) < 20:
+    if len(text.strip()) < MIN_UNDERSTAND_CHARS:
+        text = _use_written_text(item["id"])
+    if not text:
         raise Permanent("没有可理解的内容")
     meta = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
     categories = brain.list_categories()
