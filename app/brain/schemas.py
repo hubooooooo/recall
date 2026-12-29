@@ -13,6 +13,12 @@ def _drop_extras(cls, value, info):
     return value[:limit] if isinstance(value, list) else value
 
 
+def _drop_oldest(cls, value, info):
+    """The same for a list written in time order: what is dropped is its start, not the latest news."""
+    limit = next(m.max_length for m in cls.model_fields[info.field_name].metadata if hasattr(m, "max_length"))
+    return value[-limit:] if isinstance(value, list) else value
+
+
 class Topic(BaseModel):
     name: str = Field(max_length=20, description="细分主题名，2–10 个字")
     description: str = Field(default="", max_length=120)
@@ -108,20 +114,29 @@ class PagePoint(BaseModel):
     text: str = Field(max_length=300)
     sources: list[int] = Field(default_factory=list, max_length=8, description="用到的资料编号")
 
+    _extras = field_validator("sources", mode="before")(classmethod(_drop_extras))
+
 
 class TimelineEntry(BaseModel):
     when: str = Field(max_length=20, description="例如 2025-03")
     text: str = Field(max_length=300)
     sources: list[int] = Field(default_factory=list, max_length=8)
 
+    _extras = field_validator("sources", mode="before")(classmethod(_drop_extras))
+
 
 class TopicPage(BaseModel):
+    # One list too long is by far the most common mistake here (19 months in a timeline of 12), also on
+    # the retry: on 2026-12-29 19 of 54 Sonnet answers were rejected, all of them billed.
     one_liner: str = Field(max_length=200)
     consensus: list[PagePoint] = Field(default_factory=list, max_length=10)
     disputes: list[PagePoint] = Field(default_factory=list, max_length=6)
     timeline: list[TimelineEntry] = Field(default_factory=list, max_length=12)
     my_views: list[PagePoint] = Field(default_factory=list, max_length=6)
     outdated: list[PagePoint] = Field(default_factory=list, max_length=6)
+
+    _extras = field_validator("consensus", "disputes", "my_views", "outdated", mode="before")(classmethod(_drop_extras))
+    _oldest = field_validator("timeline", mode="before")(classmethod(_drop_oldest))
 
 
 class Review(BaseModel):
