@@ -74,6 +74,22 @@ class ActionBody(BaseModel):
     decision: str = Field(pattern="^(done|dropped|later|open)$")
 
 
+class AddActionBody(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@router.post("/items/{item_id}/actions")
+def add_action(item_id: int, body: AddActionBody):
+    """「加入待办」 next to one of the item's suggestions; adding it again changes nothing."""
+    from app.brain import actions as actions_mod
+
+    owner_mod.require_owner()
+    row = actions_mod.add(item_id, body.text)
+    if row is None:
+        raise HTTPException(404, "这条收藏里没有这件事了，可能刚重新读过")
+    return ok(row)
+
+
 @router.post("/actions/{action_id}")
 def decide_action(action_id: int, body: ActionBody):
     from app.brain import actions as actions_mod

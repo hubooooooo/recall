@@ -223,58 +223,97 @@ def test_task_with_several_weekdays_finds_the_latest_slot():
 
 # ---------------------------------------------------------------- actions
 
-def test_actions_follow_the_insight_and_keep_their_status(owner):
-    item = brain.get_item(add("有行动的内容"))
-    assert actions.sync_item(item, ["每天写 100 字", "试用一个工具"], now=NOW) == 2
-    first = {a["text"]: a for a in wake.list_actions()}
-    actions.decide(first["每天写 100 字"]["id"], "done")
-    assert actions.sync_item(item, ["每天写 100 字", "读一本书"], now=NOW) == 1
-    assert {a["text"] for a in wake.list_actions()} == {"读一本书"}  # "试用一个工具" was open and is gone
-    assert [a["text"] for a in wake.list_actions("done")] == ["每天写 100 字"]
-    assert wake.action_counts(since=NOW - timedelta(days=1)) == {"open": 1, "done": 1, "dropped": 0, "created": 2}
+def test_adding_a_suggestion_twice_keeps_one_todo_and_its_status(owner):
+    item = add("写作课", actions_=["每天写 100 字", "试用一个工具"])
+    assert actions.for_item(item, ["每天写 100 字", "试用一个工具"]) == [
+        {"text": "每天写 100 字", "status": ""}, {"text": "试用一个工具", "status": ""}]
+    first = actions.add(item, "每天写 100 字", now=NOW)
+    again = actions.add(item, "每天写 100 字", now=NOW + timedelta(days=2))
+    assert again == first and first["status"] == "open"  # the reminder does not move either
+    actions.decide(first["id"], "done", now=NOW)
+    assert actions.add(item, "每天写 100 字", now=NOW)["status"] == "done"
+    assert actions.for_item(item, ["每天写 100 字", "试用一个工具"])[0]["status"] == "done"
+    assert wake.action_counts(since=NOW - timedelta(days=1)) == {"open": 0, "done": 1, "dropped": 0, "created": 1}
+    assert actions.add(item, "收藏里没有的事") is None and actions.add(10 ** 9, "每天写 100 字") is None
+    assert len(wake.item_actions(item)) == 1
 
 
-def test_imported_items_and_backfilled_actions_are_never_pushed(owner):
-    imported = brain.get_item(add("旧收藏", via="import", days_ago=300))
-    actions.sync_item(imported, ["旧任务"], now=NOW)
-    add("第一期就理解过的", actions_=["补齐的任务"])
-    assert actions.backfill() == 1
-    assert {a["text"]: a["remind_at"] for a in wake.list_actions()} == {"旧任务": None, "补齐的任务": None}
-    assert actions.backfill() == 0
-    assert wake.due_actions(now=NOW + timedelta(days=30)) == []
+def test_a_dropped_todo_added_again_starts_over(owner):
+    _, _, sent = owner
+    item = add("写作课", actions_=["每天写 100 字"])
+    todo = actions.add(item, "每天写 100 字", now=NOW)
+    assert actions.remind(now=NOW + timedelta(days=3)) == 1 and actions.remind(now=NOW + timedelta(days=10)) == 1
+    actions.decide(todo["id"], "dropped", now=NOW + timedelta(days=11))
+    back = actions.add(item, "每天写 100 字", now=NOW + timedelta(days=20))
+    assert (back["id"], back["status"], back["reminded"], back["done_at"]) == (todo["id"], "open", 0, None)
+    assert actions.remind(now=NOW + timedelta(days=22)) == 0
+    assert actions.remind(now=NOW + timedelta(days=23)) == 1 and actions.remind(now=NOW + timedelta(days=30)) == 1
+    assert actions.remind(now=NOW + timedelta(days=60)) == 0 and len(sent) == 4
+
+
+def test_long_suggestions_match_their_stored_todo(owner):
+    text = " " + "很长的一件事" * 100
+    item = add("长", actions_=[text])
+    assert actions.add(item, text)["id"] == actions.add(item, text)["id"]
+    assert actions.for_item(item, [text]) == [{"text": text, "status": "open"}]
+
+
+def test_todos_from_old_imports_are_reminded_and_the_last_added_comes_first(owner):
+    _, _, sent = owner
+    new = add("新收藏", actions_=["早加的"])
+    old = add("旧收藏", days_ago=900, via="import", actions_=["后加的"])
+    actions.add(new, "早加的", now=NOW)
+    actions.add(old, "后加的", now=NOW + timedelta(minutes=1))
+    assert [a["text"] for a in wake.list_actions()] == ["后加的", "早加的"]
+    assert actions.remind(now=NOW + timedelta(days=2)) == 0
+    assert actions.remind(now=NOW + timedelta(days=4)) == 2 and sent[0]["body"] == "后加的；早加的"
 
 
 def test_reminders_three_at_a_time_twice_each_week_apart(owner):
-    calls, answers, sent = owner
+    _, _, sent = owner
     for n in range(4):
-        actions.sync_item(brain.get_item(add(f"内容 {n}", days_ago=n)), [f"行动 {n}"], now=NOW)
-    outdated = add("过时的")
-    actions.sync_item(brain.get_item(outdated), ["过时内容的行动"], now=NOW)
-    kn.mark_outdated(outdated, "有新版本")
+        actions.add(add(f"内容 {n}", actions_=[f"行动 {n}"]), f"行动 {n}", now=NOW - timedelta(minutes=n))
+    outdated = add("过时的", actions_=["过时内容的行动"])
+    actions.add(outdated, "过时内容的行动", now=NOW)
+    brain.update_item(outdated, outdated_status="superseded")
     assert actions.remind(now=NOW + timedelta(days=1)) == 0  # first reminder after three days
     assert actions.remind(now=NOW + timedelta(days=3)) == 3
     assert sent[0]["body"] == "行动 0；行动 1；行动 2" and sent[0]["url"] == "/brain#/actions"
-    assert actions.remind(now=NOW + timedelta(days=4)) == 1  # the fourth, newest-first order
+    assert actions.remind(now=NOW + timedelta(days=4)) == 1  # the fourth, last added first
     assert actions.remind(now=NOW + timedelta(days=10)) == 3  # second reminder for the first three
     assert actions.remind(now=NOW + timedelta(days=11)) == 1
     assert actions.remind(now=NOW + timedelta(days=30)) == 0  # two reminders each, then only on the page
-    later = wake.list_actions()[0]
+    later = wake.list_actions()[-1]
     actions.decide(later["id"], "later", now=NOW + timedelta(days=30))
     assert actions.remind(now=NOW + timedelta(days=37)) == 1
 
 
-def test_understand_stage_creates_actions(owner, monkeypatch):
+def test_reading_an_item_and_starting_up_leave_the_todos_alone(owner, monkeypatch):
     from app.brain.pipeline import stages
     from app.brain.schemas import Insight, Topic
 
     row, _ = brain.upsert_item(platform="web", external_id=uuid.uuid4().hex)
     brain.save_content(row["id"], body_text="这是一段足够长的正文内容，讲怎么每天写作。" * 3)
-    monkeypatch.setattr(stages.llm, "run", lambda *a, **k: llm.LLMResult(value=Insight(
-        summary_zh="摘要", points=["观点"], actions=["每天写作"], category="growth", topics=[Topic(name="写作")]),
-        model="m", tokens=1))
-    stages.understand({"item_id": row["id"], "lane": "realtime"})
-    [action] = wake.list_actions()
-    assert action["text"] == "每天写作" and action["remind_at"] is not None
+
+    def read(*texts):
+        monkeypatch.setattr(stages.llm, "run", lambda *a, **k: llm.LLMResult(value=Insight(
+            summary_zh="摘要", points=["观点"], actions=list(texts), category="growth", topics=[Topic(name="写作")]),
+            model="m", tokens=1))
+        stages.understand({"item_id": row["id"], "lane": "realtime"})
+
+    read("每天写作", "找个搭档", "读一本书")
+    assert brain.get_insight(row["id"])["actions"] == ["每天写作", "找个搭档", "读一本书"]
+    Worker(current_user()).prepare()
+    assert wake.item_actions(row["id"]) == []
+    todos = {text: actions.add(row["id"], text, now=NOW) for text in ("每天写作", "找个搭档", "读一本书")}
+    actions.decide(todos["找个搭档"]["id"], "done", now=NOW)
+    actions.decide(todos["读一本书"]["id"], "dropped", now=NOW)
+    before = wake.item_actions(row["id"])
+    read("读一本书", "换一种说法")  # read again: other words, and one the owner dropped
+    Worker(current_user()).prepare()
+    assert wake.item_actions(row["id"]) == before
+    assert actions.for_item(row["id"], ["读一本书", "换一种说法"]) == [
+        {"text": "读一本书", "status": "dropped"}, {"text": "换一种说法", "status": ""}]
 
 
 # ---------------------------------------------------------------- topic clean-up
