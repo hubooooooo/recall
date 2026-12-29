@@ -23,7 +23,7 @@ task ──▶ 有序模型链 [m1, m2, ...]
 
 推荐用**中转站模式**：一个 OpenAI 兼容的中转站配齐聊天和向量。把 [`llm_models.relay.example.json`](llm_models.relay.example.json) 复制一份、按中转站的模型目录改 `model` 名，然后 `.env` 里设 `LLM_CONFIG_FILE` 指向它、填 `RELAY_API_KEY`。
 配置文件里 `task_chains` 的 `brain_*` 任务直接指向中转站聊天模型（先 strong 后 fast 兜底），`embedding_tasks.brain_embed` 指向 1024 维向量模型（如 `bge-m3`）。
-读收藏（`brain_extract`）和找关联（`brain_link`）每条收藏都要跑，用量最大，可以单独指向便宜的模型；本机用的 `config/llm_models.aihubmix.json` 就把这两个任务和本机转写的纠错（`brain_correct`）给了 Claude Haiku 5.5，问答、主题页、日报等仍用 Sonnet（2026-12-28：20 条旧收藏对比，关联数量相同，费用约为 1/19）。
+读收藏（`brain_extract`）和找关联（`brain_link`）每条收藏都要跑，用量最大，可以单独指向便宜的模型；本机用的 `config/llm_models.aihubmix.json` 就把这两个任务、本机转写的纠错（`brain_correct`）和主题页（`brain_topic_page`）给了 Claude Haiku 5.5，问答、日报等仍用 Sonnet（2026-12-28：20 条旧收藏对比，关联数量相同，费用约为 1/19）。纠错和主题页用低推理强度（`reasoning_effort: low`），否则写得慢，中转站约 30 秒会断线（2026-12-29：3 个主题对比，中小主题质量相近，大主题 Haiku 写得简略些，费用约为 1/25）。
 不设 `RECALL_LLM_CLAUDE_CLI` 也能跑通全部大脑任务；配置文件的声明覆盖 `RECALL_*` 开关的默认值。
 需要结构化输出的任务，网关把 JSON Schema 附在系统提示词末尾（各中转站对 `response_format` 的支持不一，所以不依赖它），返回后本地校验，不合格重试一次再换链里的下一个模型。
 

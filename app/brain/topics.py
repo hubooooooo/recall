@@ -21,12 +21,15 @@ from app.tools.prompt_data import UNTRUSTED_DATA_RULE
 
 log = logging.getLogger("app.brain.topics")
 
-PAGE_PROMPT = ("brain.topic_page", "v1")
+PAGE_PROMPT = ("brain.topic_page", "v2")
 REVIEW_PROMPT = ("brain.review", "v1")
 FULL_EVERY = timedelta(days=30)
 FULL_AFTER_NEW = 20
-DETAIL_LIMIT = 40  # items given with summary and points in a full rewrite
-BRIEF_LIMIT = 80   # further items given by title and one line
+# A full rewrite reads the newest items by their points, the next ones by their summary and a few more by
+# one line. Points and summary say much the same, so no item gets both: that was 80% of the input.
+FULL_POINTS, FULL_SUMMARY, FULL_BRIEF = 20, 40, 20
+UPDATE_LIMIT = 40        # new items in an incremental update, by their points
+UPDATE_BRIEF_LIMIT = 80  # items the current page cites, by title and one line
 SECTIONS = ("consensus", "disputes", "timeline", "my_views", "outdated")
 PLATFORMS = {"youtube": "YouTube", "bilibili": "B 站", "douyin": "抖音", "xiaoyuzhou": "小宇宙", "x": "X", "web": "网页"}
 UNKNOWN_RECHECK = timedelta(days=90)
@@ -50,11 +53,16 @@ def _label(item: dict) -> str:
     return "，".join(p for p in parts if p)
 
 
-def _source_block(n: int, item: dict, insight: dict, *, detailed: bool) -> str:
+def _source_block(n: int, item: dict, insight: dict, *, detailed: bool, only: str = "") -> str:
+    """One numbered source: summary and points, just one of them (only="points" / "summary"), or one line."""
     head = f"[{n}] 《{item.get('title') or item.get('canonical_url')}》（{_label(item)}）"
     if not detailed:
         return f"{head}\n摘要：{(insight.get('summary_zh') or '')[:80]}"
     points = "；".join(insight.get("points") or [])
+    if only == "summary" or (only == "points" and not points):
+        return f"{head}\n摘要：{insight.get('summary_zh', '')}"
+    if only == "points":
+        return f"{head}\n观点：{points}"
     return f"{head}\n摘要：{insight.get('summary_zh', '')}\n观点：{points}"
 
 
@@ -84,19 +92,24 @@ def build_page_request(topic: dict, items: list[dict], insights: dict[int, dict]
     """The model input and the item id behind each source number."""
     page = topic.get("page") or {}
     if full:
-        detailed = items[:DETAIL_LIMIT]
-        brief = items[DETAIL_LIMIT:DETAIL_LIMIT + BRIEF_LIMIT]
+        rest = items[FULL_POINTS + FULL_SUMMARY:]
+        rest = sorted(rest, key=lambda i: not i.get("outdated_status"))[:FULL_BRIEF]  # the page lists outdated ones
+        groups = [(items[:FULL_POINTS], {"detailed": True, "only": "points"}),
+                  (items[FULL_POINTS:FULL_POINTS + FULL_SUMMARY], {"detailed": True, "only": "summary"}),
+                  (rest, {"detailed": False})]
     else:
         since = topic.get("page_updated_at")
         cited = {i for section in SECTIONS for p in page.get(section) or [] for i in p.get("items", [])}
-        detailed = [i for i in items if (since and i.get("joined_at") and i["joined_at"] > since)
-                    or i.get("outdated_status")][:DETAIL_LIMIT]
-        chosen = {i["id"] for i in detailed}
-        brief = [i for i in items if i["id"] in cited and i["id"] not in chosen][:BRIEF_LIMIT]
-    order = [i["id"] for i in detailed + brief]
+        # An outdated item the page already cites needs no more than its label, which gives the reason.
+        new = [i for i in items if (since and i.get("joined_at") and i["joined_at"] > since)
+               or (i.get("outdated_status") and i["id"] not in cited)][:UPDATE_LIMIT]
+        chosen = {i["id"] for i in new}
+        known = [i for i in items if i["id"] in cited and i["id"] not in chosen][:UPDATE_BRIEF_LIMIT]
+        groups = [(new, {"detailed": True, "only": "points"}), (known, {"detailed": False})]
+    order = [i["id"] for group, _ in groups for i in group]
     number_of = {item_id: n for n, item_id in enumerate(order, 1)}
-    blocks = [_source_block(number_of[i["id"]], i, insights.get(i["id"]) or {}, detailed=True) for i in detailed]
-    blocks += [_source_block(number_of[i["id"]], i, insights.get(i["id"]) or {}, detailed=False) for i in brief]
+    blocks = [_source_block(number_of[i["id"]], i, insights.get(i["id"]) or {}, **how)
+              for group, how in groups for i in group]
     parts = ["<topic>", f"主题：{topic['name']}", f"说明：{topic.get('description') or ''}", "</topic>"]
     if not full and page:
         parts += ["<current_page>", _render_current(page, number_of), "</current_page>"]
