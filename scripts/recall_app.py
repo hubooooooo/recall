@@ -114,12 +114,15 @@ def launch() -> None:
     spec = services()["com.recall.web"]
     commands = {"web": [*spec["args"], "--timeout-graceful-shutdown", "5"],
                 "worker": [str(PYTHON), "-m", "app.brain.worker"]}
+    # `open` hands the caller's environment on. An assistant's own temporary folder is deleted when it
+    # finishes, and Playwright then cannot start (every Bilibili sync failed, 2026-12-28).
+    env = {**os.environ, **spec["env"], "TMPDIR": "/tmp"}
     logs = DATA / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     pids = {}
     for part, command in commands.items():
         with (logs / f"{part}.log").open("ab") as log:
-            process = subprocess.Popen(command, cwd=ROOT, env={**os.environ, **spec["env"]}, stdin=subprocess.DEVNULL,
+            process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                        stdout=log, stderr=log, start_new_session=True)
         pids[process.pid] = part
     STARTED.write_text(json.dumps(pids))
