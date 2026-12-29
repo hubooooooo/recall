@@ -789,6 +789,52 @@ def test_silent_video_falls_back_to_its_text(env, monkeypatch, tmp_path):
         stages.transcribe({"item_id": item["id"], "lane": "realtime"})
 
 
+def _heard_only(platform, text, description, *, lang="en"):
+    """An item whose local transcript is `text`, waiting to be understood."""
+    item, _ = brain.upsert_item(platform=platform, external_id=uuid.uuid4().hex, canonical_url="https://example.test/v")
+    brain.update_item(item["id"], title="演示", lang=lang)
+    brain.save_content(item["id"], transcript=[{"start": 0.0, "end": 15.0, "text": text}],
+                       transcript_source=correct.LOCAL, raw_meta={"description": description})
+    brain.enqueue_job("understand", item_id=item["id"], lane="backlog")
+    return item["id"]
+
+
+@pytest.mark.parametrize("platform, heard, lang", [("x", "Thank you.", "en"), ("douyin", "*music*", "zh")])
+def test_a_video_without_speech_is_read_from_its_post_text(env, platform, heard, lang):
+    uid, calls = env
+    description = "这段演示讲 RAG 怎么先检索资料再生成回答，配文写了完整的步骤和用到的工具"
+    item_id = _heard_only(platform, heard, description, lang=lang)
+    Worker(uid).drain()
+
+    assert (brain.get_item(item_id)["stage"], brain.get_item(item_id)["error"]) == ("done", "")
+    extract = next(c for c in calls if c["task"] == "brain_extract")
+    assert f"内容：\n{description}" in extract["user"] and heard not in extract["user"]
+    # Search and answers quote the post text, and no time in the video is claimed for it.
+    assert [(c["text"], c["t_start"], c["t_end"]) for c in brain.item_chunks(item_id)] == [(description, None, None)]
+    content = brain.get_content(item_id)
+    assert (content["body_text"], content["transcript"], content["transcript_source"]) == (description, [], "none")
+
+
+def test_a_video_without_speech_or_text_still_fails(env):
+    uid, calls = env
+    item_id = _heard_only("x", "Thank you.", "看这个")
+    Worker(uid).drain()
+    item = brain.get_item(item_id)
+    assert (item["stage"], item["error"]) == ("failed", "understand：没有可理解的内容")
+    assert not calls and brain.get_content(item_id)["transcript"][0]["text"] == "Thank you."
+
+
+def test_a_real_transcript_is_still_preferred_to_the_description(env):
+    uid, calls = env
+    speech = "Today we look at how RAG retrieves documents first."
+    item_id = _heard_only("x", speech, "一段足够长的配文，但视频里有人说话，所以应该以转写为准")
+    Worker(uid).drain()
+    assert f"内容：\n{speech}" in next(c for c in calls if c["task"] == "brain_extract")["user"]
+    assert [(c["text"], c["t_start"], c["t_end"]) for c in brain.item_chunks(item_id)] == [(speech, 0.0, 15.0)]
+    content = brain.get_content(item_id)
+    assert content["transcript"][0]["text"] == speech and content["body_text"] == ""
+
+
 def test_ffmpeg_reports_a_missing_sound_track(monkeypatch, tmp_path):
     import subprocess
 
