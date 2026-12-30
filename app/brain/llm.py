@@ -63,7 +63,11 @@ def run(task: str, system: str, user: str, response_model: type[T], *, lane: str
             # An error first, then every slot taken on the retry: still a passing state.
             raise BrainLLMError("busy", res.last_error or "all model slots are in use")
         if "rate_limited" in errors:
-            # The provider says "later" (e.g. the Claude subscription's usage limit): wait, don't fail.
+            # The provider says "later" (the Claude subscription's usage limit, or a relay account
+            # without balance): wait, don't fail. When no model did any work, the reserved call goes
+            # back to the quota; else jobs that try every half hour use up the day before the top-up.
+            if all(e in ("rate_limited", "busy") for e in errors):
+                budget.release(lane, task)
             raise BrainLLMError("limited", res.last_error or "the model provider is rate limiting")
         raise BrainLLMError("failed", res.last_error or "no model answered")
     try:

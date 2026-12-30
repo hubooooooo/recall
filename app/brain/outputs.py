@@ -228,7 +228,7 @@ def output_job(job: dict):
         if exc.kind == "busy" or (exc.kind == "failed" and not last):
             raise  # passing: a busy model defers the job, another failure is retried with backoff
         message = {"quota": "今天的模型额度用完了，明天再试",
-                   "limited": "模型额度暂时用完了（订阅限流），过半小时左右再试"}.get(exc.kind, f"生成失败：{exc}")
+                   "limited": "模型额度暂时用完了（订阅限流或中转站余额不足），过半小时左右再试"}.get(exc.kind, f"生成失败：{exc}")
         store.update_output(output_id, status="failed", error=message[:500])
     except Exception as exc:  # noqa: BLE001 - any failure ends the wait with a message
         log.warning("output %s failed: %s", output_id, type(exc).__name__)

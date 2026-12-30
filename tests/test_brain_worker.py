@@ -112,7 +112,7 @@ def test_a_rate_limited_model_waits_half_an_hour_without_spending_attempts(owner
     run_after = job["run_after"] if isinstance(job["run_after"], datetime) else datetime.fromisoformat(str(job["run_after"]))
     wait = run_after.replace(tzinfo=None) - before
     assert timedelta(minutes=29) < wait < timedelta(minutes=41)
-    assert brain.get_item(item_id)["stage"] == "queued" and "订阅限流" in brain.get_item(item_id)["error"]
+    assert brain.get_item(item_id)["stage"] == "queued" and "订阅限流或中转站余额不足" in brain.get_item(item_id)["error"]
 
 
 def test_a_busy_collection_browser_defers_without_spending_attempts(owner, monkeypatch):

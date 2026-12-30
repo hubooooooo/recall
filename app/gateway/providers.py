@@ -119,6 +119,14 @@ def _retry_after(resp: httpx.Response) -> Optional[float]:
         return None
 
 
+BALANCE_RETRY_AFTER_S = 600.0  # longer than any retry in place: the caller has to wait for a top-up
+
+
+def out_of_balance(resp: httpx.Response) -> bool:
+    """The account behind the key has no money left. aihubmix says so with a 403, like a wrong key."""
+    return resp.status_code == 402 or (resp.status_code == 403 and "balance is insufficient" in resp.text.lower())
+
+
 def _raise_for_status(resp: httpx.Response) -> None:
     s = resp.status_code
     if s < 400:
@@ -126,6 +134,8 @@ def _raise_for_status(resp: httpx.Response) -> None:
     body = resp.text[:200]
     if s == 429:
         raise ProviderError("rate_limited", body, status=s, retry_after=_retry_after(resp))
+    if out_of_balance(resp):  # passes once the account is topped up: wait like for a usage limit
+        raise ProviderError("rate_limited", body, status=s, retry_after=BALANCE_RETRY_AFTER_S)
     if s in (401, 403):
         raise ProviderError("auth", body, status=s)
     if s >= 500 or s == 408 or s == 529:
