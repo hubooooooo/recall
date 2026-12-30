@@ -566,7 +566,9 @@ def link(job: dict):
             strongest[dst] = {"dst_item_id": dst, "relation": j.relation, "strength": j.strength,
                               "rationale_zh": j.rationale_zh}
     links = list(strongest.values())
-    brain.save_links(item["id"], links)
+    # An item read again also meets newer ones that already link to it: one link per pair is enough.
+    linked_here = {l["src_item_id"] for l in brain.links_for(item["id"]) if l["dst_item_id"] == item["id"]}
+    brain.save_links(item["id"], [l for l in links if l["dst_item_id"] not in linked_here])
     brain.set_recall_note(item["id"], judged.recall_note_zh)
     _flag_superseded(item, links, insights, others)
     return None

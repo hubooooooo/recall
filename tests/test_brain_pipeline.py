@@ -281,6 +281,33 @@ def test_link_keeps_one_relation_per_older_item(env, monkeypatch):
     assert [(l["dst_item_id"], l["relation"]) for l in links] == [(old["id"], "extends")]
 
 
+def test_reading_an_item_again_keeps_one_link_per_pair(env, monkeypatch):
+    uid, _ = env
+    old, item, new = (_heard_only("x", f"RAG retrieves first, then generates: part {n}.", "") for n in range(3))
+    for item_id in (old, item, new):
+        brain.save_insight(item_id, {"summary_zh": f"讲 RAG 检索增强生成 {item_id}"}, model="m", prompt_version="p")
+        brain.set_item_vector(item_id, stages._embed("讲 RAG 检索增强生成"))
+        brain.update_item(item_id, stage="done")
+    brain.save_links(item, [{"dst_item_id": old, "relation": "extends", "strength": 0.5, "rationale_zh": "旧的判断"}])
+    brain.save_links(new, [{"dst_item_id": item, "relation": "extends", "strength": 0.9, "rationale_zh": "新的指向它"}])
+    offered, flagged = [], []
+
+    def judge(task, system, user, model, *, lane="realtime", timeout=None):
+        offered.append(user)
+        return llm.LLMResult(value=LinkResult(recall_note_zh="和两条都有关", links=[
+            {"candidate": n, "relation": "updates", "strength": 0.8, "rationale_zh": "重读后的判断"} for n in (1, 2)]),
+            model="m", tokens=1)
+    monkeypatch.setattr(stages.llm, "run", judge)
+    monkeypatch.setattr(stages, "_flag_superseded", lambda item, links, *a: flagged.extend(l["dst_item_id"] for l in links))
+    for _ in range(2):  # reading it once more changes nothing
+        assert stages.link({"item_id": item, "lane": "backlog"}) is None
+        links = {(l["src_item_id"], l["dst_item_id"]): l["rationale_zh"] for l in brain.links_for(item)}
+        # Its own link is replaced; the newer item's link stays and gets no twin the other way round.
+        assert links == {(item, old): "重读后的判断", (new, item): "新的指向它"}
+    assert all(f"RAG 检索增强生成 {i}" in offered[0] for i in (old, new))  # the model still sees both
+    assert brain.get_insight(item)["recall_note_zh"] == "和两条都有关" and set(flagged) == {old, new}
+
+
 def test_newer_update_flags_older_time_sensitive_item(env, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
