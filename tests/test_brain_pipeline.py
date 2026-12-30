@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -278,6 +279,33 @@ def test_link_keeps_one_relation_per_older_item(env, monkeypatch):
     stages.link({"item_id": new["id"], "lane": "realtime"})
     links = brain.links_for(new["id"])
     assert [(l["dst_item_id"], l["relation"]) for l in links] == [(old["id"], "extends")]
+
+
+def test_reading_an_item_again_keeps_one_link_per_pair(env, monkeypatch):
+    uid, _ = env
+    old, item, new = (_heard_only("x", f"RAG retrieves first, then generates: part {n}.", "") for n in range(3))
+    for item_id in (old, item, new):
+        brain.save_insight(item_id, {"summary_zh": f"讲 RAG 检索增强生成 {item_id}"}, model="m", prompt_version="p")
+        brain.set_item_vector(item_id, stages._embed("讲 RAG 检索增强生成"))
+        brain.update_item(item_id, stage="done")
+    brain.save_links(item, [{"dst_item_id": old, "relation": "extends", "strength": 0.5, "rationale_zh": "旧的判断"}])
+    brain.save_links(new, [{"dst_item_id": item, "relation": "extends", "strength": 0.9, "rationale_zh": "新的指向它"}])
+    offered, flagged = [], []
+
+    def judge(task, system, user, model, *, lane="realtime", timeout=None):
+        offered.append(user)
+        return llm.LLMResult(value=LinkResult(recall_note_zh="和两条都有关", links=[
+            {"candidate": n, "relation": "updates", "strength": 0.8, "rationale_zh": "重读后的判断"} for n in (1, 2)]),
+            model="m", tokens=1)
+    monkeypatch.setattr(stages.llm, "run", judge)
+    monkeypatch.setattr(stages, "_flag_superseded", lambda item, links, *a: flagged.extend(l["dst_item_id"] for l in links))
+    for _ in range(2):  # reading it once more changes nothing
+        assert stages.link({"item_id": item, "lane": "backlog"}) is None
+        links = {(l["src_item_id"], l["dst_item_id"]): l["rationale_zh"] for l in brain.links_for(item)}
+        # Its own link is replaced; the newer item's link stays and gets no twin the other way round.
+        assert links == {(item, old): "重读后的判断", (new, item): "新的指向它"}
+    assert all(f"RAG 检索增强生成 {i}" in offered[0] for i in (old, new))  # the model still sees both
+    assert brain.get_insight(item)["recall_note_zh"] == "和两条都有关" and set(flagged) == {old, new}
 
 
 def test_newer_update_flags_older_time_sensitive_item(env, monkeypatch):
@@ -835,6 +863,51 @@ def test_a_real_transcript_is_still_preferred_to_the_description(env):
     assert content["transcript"][0]["text"] == speech and content["body_text"] == ""
 
 
+POST = "一段足够长的配文，写明了这个演示做了什么、用了哪些工具"
+
+
+def _understood_text(env, heard, description):
+    """What the model reads for a transcript with these lines, and the item's content afterwards."""
+    uid, calls = env
+    item_id = _heard_only("x", "", description)
+    brain.save_content(item_id, transcript=[{"start": i, "end": i + 1, "text": t} for i, t in enumerate(heard)])
+    Worker(uid).drain()
+    assert brain.get_item(item_id)["stage"] == "done"
+    user = next(c for c in calls if c["task"] == "brain_extract")["user"]
+    return user.split("内容：\n", 1)[1].removesuffix("\n</source>"), brain.get_content(item_id)
+
+
+@pytest.mark.parametrize("heard", [
+    ["Thank you."] * 4,
+    ["We'll be right back."],  # exactly 20 characters
+    ["*music* *music* *music*", "Thank you so much for watching!", "I'll see you next time."],
+    ["[Music]", "so", "[Applause]", "[Music]", "so"],
+    ["What's up?"] * 3,
+    ["请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"],
+])
+def test_repeated_and_stock_sentences_are_not_speech(env, heard):
+    text, content = _understood_text(env, heard, POST)
+    assert text == POST and content["transcript"] == [] and content["body_text"] == POST
+
+
+@pytest.mark.parametrize("heard", [
+    ["This is wild. I made it."],  # short, but somebody says it
+    ["Thank you.", "Here is how the camera follows a face.", "Thank you."],
+    ["Get out the way, get out the way now"] * 6,  # a chorus: its words count once, and are enough
+    ["这五十个工具都是安装量高、实际用下来不错的", "你们按需取用"],
+    ["Thank you for watching the launch of our new camera."],  # more than the stock sentence
+])
+def test_short_or_repeated_real_speech_is_kept(env, heard):
+    text, content = _understood_text(env, heard, POST)
+    assert POST not in text and all(line in text for line in heard)
+    assert [s["text"] for s in content["transcript"]] == heard and content["body_text"] == ""
+
+
+def test_repeated_sentences_without_a_post_text_are_read_as_before(env):
+    text, content = _understood_text(env, ["Thank you."] * 4, "看这个")
+    assert text == "Thank you. Thank you. Thank you. Thank you." and len(content["transcript"]) == 4
+
+
 def test_ffmpeg_reports_a_missing_sound_track(monkeypatch, tmp_path):
     import subprocess
 
@@ -905,9 +978,32 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
 
     monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest, duration_s=None: {"found": True, "saved": None, "desc": ""})
     assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"  # no audio: the text
+
+
+@pytest.mark.parametrize("lane", ["backlog", "realtime"])
+def test_a_douyin_video_not_given_is_tried_again_before_it_counts_as_gone(env, monkeypatch, lane):
+    uid, _ = env
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: platform == "douyin")
     monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest, duration_s=None: {"found": False})
-    with pytest.raises(jobs.Permanent):
-        stages.transcribe({"item_id": item["id"], "lane": "realtime"})
+    item, _ = brain.upsert_item(platform="douyin", external_id="7002", canonical_url="https://www.douyin.com/video/7002")
+    job_id = brain.enqueue_job("transcribe", item_id=item["id"], lane=lane, payload={"auto_retry": 1})["id"]
+
+    def attempt():
+        """Run the job as if its waiting time were over; the outcome, the item and the job after it."""
+        with db.SessionLocal() as session:
+            session.get(brain.BrainJob, job_id).run_after = datetime.now(timezone.utc) - timedelta(seconds=1)
+            session.commit()
+        outcome = jobs.run_job(brain.claim_jobs(["transcribe"])[0])
+        return outcome, brain.get_item(item["id"]), brain.item_jobs(item["id"])[0]
+
+    for missing in (1, 2):
+        outcome, waiting, job = attempt()
+        assert outcome == "deferred" and (waiting["stage"], job["status"], job["attempts"]) == ("queued", "queued", 0)
+        assert "半小时后自动再试" in waiting["error"] and job["payload"] == {"auto_retry": 1, "douyin_missing": missing}
+        wait = job["run_after"].replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+        assert timedelta(minutes=29) < wait <= timedelta(minutes=30)
+    outcome, gone, job = attempt()
+    assert (outcome, gone["stage"], job["status"]) == ("failed", "failed", "failed") and "可能已删除或设为私密" in gone["error"]
 
 
 def test_an_understand_retry_reuses_the_model_answer(env, monkeypatch):

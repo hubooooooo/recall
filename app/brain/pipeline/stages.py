@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -56,6 +57,8 @@ def _ego_error(exc) -> Exception:
 TOOL_MISSING_WAIT_S = 1800
 EGO_UNAVAILABLE_WAIT_S = 600
 LOGIN_WAIT_S = 3600
+DOUYIN_WAIT_S = 1800
+DOUYIN_TRIES = 3
 
 
 def _merge_meta(item_id: int, extra: dict) -> None:
@@ -193,7 +196,7 @@ def _page_audio(item: dict):
     except page_media.PageMediaError as exc:
         raise (Permanent(str(exc)) if exc.needs_login else media.MediaError(str(exc))) from None
 
-def _douyin_audio(item: dict):
+def _douyin_audio(item: dict, job: dict):
     """Audio of a Douyin video through the owner's ego lite (design §13.5); None if none."""
     import uuid
 
@@ -207,6 +210,12 @@ def _douyin_audio(item: dict):
         raise _ego_error(exc) from None
     if not got.get("found"):
         dest.unlink(missing_ok=True)
+        # Also what a page says that gives nothing for a while: 102 videos in a row on 2026-12-29, all
+        # there the next day. Only a video still missing half an hour later, twice, counts as gone.
+        missing = int((job.get("payload") or {}).get("douyin_missing") or 0) + 1
+        if missing < DOUYIN_TRIES:
+            brain.update_job_payload(job["id"], douyin_missing=missing)
+            raise Deferred(DOUYIN_WAIT_S, "抖音暂时没有给出这条内容，半小时后自动再试")
         raise Permanent("抖音视频页没有给出这条内容（可能已删除或设为私密）")
     fields = {}
     if got.get("desc") and not item.get("title"):
@@ -248,7 +257,7 @@ def transcribe(job: dict):
     stt_error: Optional[Exception] = None
     try:
         if item["platform"] == "douyin" and ego.enabled_for("douyin"):
-            src = _douyin_audio(item)
+            src = _douyin_audio(item, job)
             if src is None:
                 return _understand_text_instead(item, "抖音没有给出这个视频的音频")
         elif item["platform"] in PAGE_AUDIO:
@@ -319,6 +328,32 @@ def source_text(item_id: int) -> str:
         sep = "" if chunk._target("".join(s["text"] for s in transcript[:50])) == 400 else " "
         return sep.join(s["text"] for s in transcript)
     return content.get("body_text") or ((content.get("raw_meta") or {}).get("description") or "")
+
+
+# Sentences whisper writes when nobody speaks (all seen in the library), without case and punctuation.
+NOT_SPEECH = re.compile("|".join((
+    r"thank(s| you)( (so|very) much)?( for (watching|listening|joining us))?",
+    r"we ll be right back|(i|we) ll see you next (time|week)|bye|you",
+    r"i m going to go to the next (one|video)",
+    r"(\w+ )?music( playing)?|applause|музыкальная заставка",
+    r"transcription by castingwords|for more information visit www fema (org|gov)",
+    r"субтитры (сделал|добавил) dimatorzok|редактор субтитров .{1,20} корректор .{1,20}",
+    r"suscríbete al canal|terima kasih telah menonton|hãy subscribe cho kênh ghiền mì gõ.*",
+    r"ご視聴ありがとうございました|チャンネル登録をお願いいたします",
+    r"请不吝点赞 订阅 转发 打赏支持明镜与点点栏目|优优独播剧场 yoyo television series exclusive")))
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|[*\[\]♪\n]")
+
+
+def _says_enough(item_id: int) -> bool:
+    """False for a transcript that has less than MIN_UNDERSTAND_CHARS once repeated sentences count
+    once and NOT_SPEECH does not count: "We'll be right back." nine times over says nothing."""
+    transcript = (brain.get_content(item_id) or {}).get("transcript") or []
+    said: dict[str, str] = {}
+    for sentence in SENTENCE_END.split("\n".join(s["text"] for s in transcript)):
+        words = re.sub(r"[\W_]+", " ", sentence.lower()).strip()
+        if words and not NOT_SPEECH.fullmatch(words):
+            said.setdefault(words, sentence.strip())
+    return not transcript or len(" ".join(said.values())) >= MIN_UNDERSTAND_CHARS
 
 
 def _use_written_text(item_id: int) -> str:
@@ -395,8 +430,9 @@ def understand(job: dict):
     item = _item(job)
     correct.run(job, item)
     text = source_text(item["id"])
-    if len(text.strip()) < MIN_UNDERSTAND_CHARS:
-        text = _use_written_text(item["id"])
+    long_enough = len(text.strip()) >= MIN_UNDERSTAND_CHARS
+    if not long_enough or not _says_enough(item["id"]):
+        text = _use_written_text(item["id"]) or (text if long_enough else "")
     if not text:
         raise Permanent("没有可理解的内容")
     meta = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
@@ -530,7 +566,9 @@ def link(job: dict):
             strongest[dst] = {"dst_item_id": dst, "relation": j.relation, "strength": j.strength,
                               "rationale_zh": j.rationale_zh}
     links = list(strongest.values())
-    brain.save_links(item["id"], links)
+    # An item read again also meets newer ones that already link to it: one link per pair is enough.
+    linked_here = {l["src_item_id"] for l in brain.links_for(item["id"]) if l["dst_item_id"] == item["id"]}
+    brain.save_links(item["id"], [l for l in links if l["dst_item_id"] not in linked_here])
     brain.set_recall_note(item["id"], judged.recall_note_zh)
     _flag_superseded(item, links, insights, others)
     return None
