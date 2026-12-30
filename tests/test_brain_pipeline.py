@@ -836,6 +836,51 @@ def test_a_real_transcript_is_still_preferred_to_the_description(env):
     assert content["transcript"][0]["text"] == speech and content["body_text"] == ""
 
 
+POST = "一段足够长的配文，写明了这个演示做了什么、用了哪些工具"
+
+
+def _understood_text(env, heard, description):
+    """What the model reads for a transcript with these lines, and the item's content afterwards."""
+    uid, calls = env
+    item_id = _heard_only("x", "", description)
+    brain.save_content(item_id, transcript=[{"start": i, "end": i + 1, "text": t} for i, t in enumerate(heard)])
+    Worker(uid).drain()
+    assert brain.get_item(item_id)["stage"] == "done"
+    user = next(c for c in calls if c["task"] == "brain_extract")["user"]
+    return user.split("内容：\n", 1)[1].removesuffix("\n</source>"), brain.get_content(item_id)
+
+
+@pytest.mark.parametrize("heard", [
+    ["Thank you."] * 4,
+    ["We'll be right back."],  # exactly 20 characters
+    ["*music* *music* *music*", "Thank you so much for watching!", "I'll see you next time."],
+    ["[Music]", "so", "[Applause]", "[Music]", "so"],
+    ["What's up?"] * 3,
+    ["请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"],
+])
+def test_repeated_and_stock_sentences_are_not_speech(env, heard):
+    text, content = _understood_text(env, heard, POST)
+    assert text == POST and content["transcript"] == [] and content["body_text"] == POST
+
+
+@pytest.mark.parametrize("heard", [
+    ["This is wild. I made it."],  # short, but somebody says it
+    ["Thank you.", "Here is how the camera follows a face.", "Thank you."],
+    ["Get out the way, get out the way now"] * 6,  # a chorus: its words count once, and are enough
+    ["这五十个工具都是安装量高、实际用下来不错的", "你们按需取用"],
+    ["Thank you for watching the launch of our new camera."],  # more than the stock sentence
+])
+def test_short_or_repeated_real_speech_is_kept(env, heard):
+    text, content = _understood_text(env, heard, POST)
+    assert POST not in text and all(line in text for line in heard)
+    assert [s["text"] for s in content["transcript"]] == heard and content["body_text"] == ""
+
+
+def test_repeated_sentences_without_a_post_text_are_read_as_before(env):
+    text, content = _understood_text(env, ["Thank you."] * 4, "看这个")
+    assert text == "Thank you. Thank you. Thank you. Thank you." and len(content["transcript"]) == 4
+
+
 def test_ffmpeg_reports_a_missing_sound_track(monkeypatch, tmp_path):
     import subprocess
 

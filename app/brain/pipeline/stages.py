@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -329,6 +330,32 @@ def source_text(item_id: int) -> str:
     return content.get("body_text") or ((content.get("raw_meta") or {}).get("description") or "")
 
 
+# Sentences whisper writes when nobody speaks (all seen in the library), without case and punctuation.
+NOT_SPEECH = re.compile("|".join((
+    r"thank(s| you)( (so|very) much)?( for (watching|listening|joining us))?",
+    r"we ll be right back|(i|we) ll see you next (time|week)|bye|you",
+    r"i m going to go to the next (one|video)",
+    r"(\w+ )?music( playing)?|applause|музыкальная заставка",
+    r"transcription by castingwords|for more information visit www fema (org|gov)",
+    r"субтитры (сделал|добавил) dimatorzok|редактор субтитров .{1,20} корректор .{1,20}",
+    r"suscríbete al canal|terima kasih telah menonton|hãy subscribe cho kênh ghiền mì gõ.*",
+    r"ご視聴ありがとうございました|チャンネル登録をお願いいたします",
+    r"请不吝点赞 订阅 转发 打赏支持明镜与点点栏目|优优独播剧场 yoyo television series exclusive")))
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])|[*\[\]♪\n]")
+
+
+def _says_enough(item_id: int) -> bool:
+    """False for a transcript that has less than MIN_UNDERSTAND_CHARS once repeated sentences count
+    once and NOT_SPEECH does not count: "We'll be right back." nine times over says nothing."""
+    transcript = (brain.get_content(item_id) or {}).get("transcript") or []
+    said: dict[str, str] = {}
+    for sentence in SENTENCE_END.split("\n".join(s["text"] for s in transcript)):
+        words = re.sub(r"[\W_]+", " ", sentence.lower()).strip()
+        if words and not NOT_SPEECH.fullmatch(words):
+            said.setdefault(words, sentence.strip())
+    return not transcript or len(" ".join(said.values())) >= MIN_UNDERSTAND_CHARS
+
+
 def _use_written_text(item_id: int) -> str:
     """For a video nobody speaks in, whisper writes only "Thank you." or "*music*": what the item is
     about is in its post text or description. That text then replaces the transcript, so search,
@@ -403,8 +430,9 @@ def understand(job: dict):
     item = _item(job)
     correct.run(job, item)
     text = source_text(item["id"])
-    if len(text.strip()) < MIN_UNDERSTAND_CHARS:
-        text = _use_written_text(item["id"])
+    long_enough = len(text.strip()) >= MIN_UNDERSTAND_CHARS
+    if not long_enough or not _says_enough(item["id"]):
+        text = _use_written_text(item["id"]) or (text if long_enough else "")
     if not text:
         raise Permanent("没有可理解的内容")
     meta = (brain.get_content(item["id"]) or {}).get("raw_meta") or {}
