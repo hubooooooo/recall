@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -905,9 +906,32 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
 
     monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest, duration_s=None: {"found": True, "saved": None, "desc": ""})
     assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"  # no audio: the text
+
+
+@pytest.mark.parametrize("lane", ["backlog", "realtime"])
+def test_a_douyin_video_not_given_is_tried_again_before_it_counts_as_gone(env, monkeypatch, lane):
+    uid, _ = env
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: platform == "douyin")
     monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest, duration_s=None: {"found": False})
-    with pytest.raises(jobs.Permanent):
-        stages.transcribe({"item_id": item["id"], "lane": "realtime"})
+    item, _ = brain.upsert_item(platform="douyin", external_id="7002", canonical_url="https://www.douyin.com/video/7002")
+    job_id = brain.enqueue_job("transcribe", item_id=item["id"], lane=lane, payload={"auto_retry": 1})["id"]
+
+    def attempt():
+        """Run the job as if its waiting time were over; the outcome, the item and the job after it."""
+        with db.SessionLocal() as session:
+            session.get(brain.BrainJob, job_id).run_after = datetime.now(timezone.utc) - timedelta(seconds=1)
+            session.commit()
+        outcome = jobs.run_job(brain.claim_jobs(["transcribe"])[0])
+        return outcome, brain.get_item(item["id"]), brain.item_jobs(item["id"])[0]
+
+    for missing in (1, 2):
+        outcome, waiting, job = attempt()
+        assert outcome == "deferred" and (waiting["stage"], job["status"], job["attempts"]) == ("queued", "queued", 0)
+        assert "半小时后自动再试" in waiting["error"] and job["payload"] == {"auto_retry": 1, "douyin_missing": missing}
+        wait = job["run_after"].replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+        assert timedelta(minutes=29) < wait <= timedelta(minutes=30)
+    outcome, gone, job = attempt()
+    assert (outcome, gone["stage"], job["status"]) == ("failed", "failed", "failed") and "可能已删除或设为私密" in gone["error"]
 
 
 def test_an_understand_retry_reuses_the_model_answer(env, monkeypatch):

@@ -56,6 +56,8 @@ def _ego_error(exc) -> Exception:
 TOOL_MISSING_WAIT_S = 1800
 EGO_UNAVAILABLE_WAIT_S = 600
 LOGIN_WAIT_S = 3600
+DOUYIN_WAIT_S = 1800
+DOUYIN_TRIES = 3
 
 
 def _merge_meta(item_id: int, extra: dict) -> None:
@@ -193,7 +195,7 @@ def _page_audio(item: dict):
     except page_media.PageMediaError as exc:
         raise (Permanent(str(exc)) if exc.needs_login else media.MediaError(str(exc))) from None
 
-def _douyin_audio(item: dict):
+def _douyin_audio(item: dict, job: dict):
     """Audio of a Douyin video through the owner's ego lite (design §13.5); None if none."""
     import uuid
 
@@ -207,6 +209,12 @@ def _douyin_audio(item: dict):
         raise _ego_error(exc) from None
     if not got.get("found"):
         dest.unlink(missing_ok=True)
+        # Also what a page says that gives nothing for a while: 102 videos in a row on 2026-12-29, all
+        # there the next day. Only a video still missing half an hour later, twice, counts as gone.
+        missing = int((job.get("payload") or {}).get("douyin_missing") or 0) + 1
+        if missing < DOUYIN_TRIES:
+            brain.update_job_payload(job["id"], douyin_missing=missing)
+            raise Deferred(DOUYIN_WAIT_S, "抖音暂时没有给出这条内容，半小时后自动再试")
         raise Permanent("抖音视频页没有给出这条内容（可能已删除或设为私密）")
     fields = {}
     if got.get("desc") and not item.get("title"):
@@ -248,7 +256,7 @@ def transcribe(job: dict):
     stt_error: Optional[Exception] = None
     try:
         if item["platform"] == "douyin" and ego.enabled_for("douyin"):
-            src = _douyin_audio(item)
+            src = _douyin_audio(item, job)
             if src is None:
                 return _understand_text_instead(item, "抖音没有给出这个视频的音频")
         elif item["platform"] in PAGE_AUDIO:
