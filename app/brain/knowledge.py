@@ -11,10 +11,11 @@ local bge-m3; no chat-model quota is used).
 from __future__ import annotations
 
 import logging
+import random
 from typing import Iterable
 
 from app.brain import config
-from app.brain.jobs import Deferred, Permanent, handler
+from app.brain.jobs import LIMITED_DELAY_S, Deferred, Permanent, handler
 from app.data_access import brain, brain_knowledge as knowledge, brain_search
 from app.gateway import embeddings, providers
 
@@ -39,6 +40,12 @@ def embed(text: str) -> bytes:
             # yet after a restart): wait instead of spending the job's attempts, which would fail
             # whole import batches within minutes.
             raise Deferred(300, "向量服务暂时连不上，稍后自动继续") from None
+        if exc.kind == "rate_limited":
+            if exc.status == 429:  # too many requests at once: over in minutes, unless the service says otherwise
+                wait = min(max(300, exc.retry_after or 0), LIMITED_DELAY_S[1])
+                raise Deferred(wait, "向量服务请求太频繁，稍后自动继续") from None
+            # The relay account is out of balance: as long a wait as for the chat models (jobs.run_job).
+            raise Deferred(random.randint(*LIMITED_DELAY_S), "中转站余额不足，充值后会自动继续") from None
         raise
 
 

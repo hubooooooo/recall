@@ -29,5 +29,5 @@ def record(lane: str, task: str, tokens: int) -> None:
 
 
 def release(lane: str, task: str) -> None:
-    """The reserved call was never sent (every model slot was busy): give it back."""
+    """The reserved call did no work (every model slot was busy, or the provider refused it): give it back."""
     brain.record_usage(task, lane=lane, calls=-1)

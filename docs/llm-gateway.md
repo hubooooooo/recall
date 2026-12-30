@@ -99,7 +99,7 @@ Claude 的调用方式保持原样（`claude_cli` 兼容层转发到通用运行
 | `LLM_HTTP_MAX_CONNECTIONS` / `LLM_HTTP_MAX_KEEPALIVE` | 32 / 16 | httpx 连接池 |
 | `LLM_USAGE_LOG` | 空 | 设为路径则把每次调用追加写入 JSONL |
 
-401/403/400 不重试，直接换下一个模型。
+401/403/400 不重试，直接换下一个模型。余额不足（402，或 403 且正文写着 balance is insufficient）也不原地重试，但算作限流：后台任务等半小时左右再试，不判失败，充值后自动继续。
 
 ## 观测
 

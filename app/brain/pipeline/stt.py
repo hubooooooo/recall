@@ -11,13 +11,14 @@ Short audio is uploaded in its original container. Audio longer than one chunk
 compressed pieces whose times are shifted back; a piece that fails is retried on its
 own first. A piece the API rejects is converted to wav once and retried. Failures are
 classified MediaError and are never permanent: auth, rate limit, timeout and outage
-all just retry.
+all just retry. An account without balance is Deferred: the job waits for the top-up.
 """
 from __future__ import annotations
 
 import logging
 import math
 import os
+import random
 import re
 import subprocess
 import time
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.brain import config
+from app.brain.jobs import LIMITED_DELAY_S, Deferred
 from app.brain.pipeline.media import MediaError
 
 log = logging.getLogger("app.brain.stt")
@@ -89,7 +91,7 @@ def describe() -> str:
 def transcribe_file(path: Path) -> tuple[list[dict], str]:
     """(segments [{start, end, text}], detected language) for one audio file.
 
-    Raises MediaError on every failure; nothing here is permanent.
+    Raises MediaError on every failure (Deferred when the account has no balance); nothing here is permanent.
     """
     parts = _split_if_long(path)
     segments: list[dict] = []
@@ -157,6 +159,8 @@ def _post(path: Path, *, retried: bool = False) -> dict[str, Any]:
         raise _Retryable(f"云端转写连不上：{type(exc).__name__}") from exc
     status = resp.status_code
     body = (resp.text or "")[:200]
+    if providers.out_of_balance(resp):
+        raise Deferred(random.randint(*LIMITED_DELAY_S), "中转站余额不足，充值后会自动继续")
     if status in (401, 403):
         raise MediaError("云端转写鉴权失败：检查 RECALL_STT_API_KEY（或 RELAY_API_KEY）是否正确")
     if status == 429:
