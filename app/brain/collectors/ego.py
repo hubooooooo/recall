@@ -44,12 +44,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 class EgoError(RuntimeError):
-    def __init__(self, message: str, *, unavailable: bool = False):
+    def __init__(self, message: str, *, unavailable: bool = False, timed_out: bool = False):
         super().__init__(message)
+        self.timed_out = timed_out  # the script was stopped at its time limit
         # ego lite itself cannot be used right now (not installed, not running, not answering, hung):
         # every item would fail the same way, so the job waits instead of spending its attempts.
         self.unavailable = unavailable
@@ -108,7 +110,7 @@ def _run_locked(exe: str, script: str, timeout: float, config) -> Any:
             done = subprocess.run([exe, "nodejs"], input=prelude + script, capture_output=True, text=True,
                                   timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise EgoError("ego lite 没有及时响应", unavailable=True) from None
+            raise EgoError("ego lite 没有及时响应", unavailable=True, timed_out=True) from None
         text = Path(out).read_text(encoding="utf-8")
         if text:
             value = json.loads(text)
@@ -553,6 +555,9 @@ try {
 # 170-450 KB/s (2026-12-29), so a long video ran into the time limit and started over, forever.
 # Now and then a connection hangs: small ranges with a short limit lose seconds, not a minute.
 # A page stays open at least 12-18 seconds, so short videos do not flip through pages.
+# A video without separate sound comes in its smallest version. What does not fit into one visit is
+# finished in later ones (2026-12-31: five videos started over every time): the script stops by
+# itself, closes its page and keeps the checked ranges, named after the version they belong to.
 _DY_AUDIO = """
 const RANGE = 1024 * 1024;
 const opened = Date.now();
@@ -577,52 +582,82 @@ try {
   await page.evaluate(() => { for (const m of document.querySelectorAll("video, audio")) { try { m.pause(); } catch (e) {} } });
   if (!detail) { await save({ found: false }); }
   else {
-    const meta = (detail.video?.bit_rate_audio || [])[0]?.audio_meta || {};
-    const urls = [meta.url_list?.main_url, meta.url_list?.backup_url, meta.url_list?.fallback_url,
-                  ...(detail.video?.play_addr?.url_list || [])].filter(Boolean);
-    let saved = null;
     const fs = await import("node:fs/promises");
+    const meta = (detail.video?.bit_rate_audio || [])[0]?.audio_meta || {};
     // Direct addresses of one file; /aweme/v1/play/ redirects and may lead to another version of it.
     const direct = (list) => (list || []).filter((u) => u && !u.includes("/play/"));
-    const inRanges = async (list, size) => {
+    // Only the sound is wanted, so the smallest version will do ("dash" ones have no sound in them).
+    const small = [detail.video?.play_addr, ...(detail.video?.bit_rate || []).filter((b) => b.format !== "dash").map((b) => b.play_addr)]
+      .filter((a) => a?.data_size > 0 && direct(a.url_list).length).sort((a, b) => a.data_size - b.data_size)[0];
+    const urls = [...new Set([meta.url_list?.main_url, meta.url_list?.backup_url, meta.url_list?.fallback_url,
+                              ...(meta.url_list ? [] : small?.url_list || []),
+                              ...(detail.video?.play_addr?.url_list || [])].filter(Boolean))];
+    let saved = null, size = 0, have = 0;
+    let deadline = Date.now() + __MOST_MS__;
+    const inRanges = async (list, version) => {
+      // The time the file needs at a slow 100 KB/s; a very large one gets the rest in later visits.
+      deadline = Math.min(deadline, Date.now() + 120000 + size / 100);
       const count = Math.ceil(size / RANGE);
-      const part = (n) => __DEST__ + ".part" + n;
-      let next = 0, failed = false;
+      const name = `${__PARTS__}${size}-${String(version || "").replace(/[^\\w-]/g, "_").slice(0, 80)}.part`;
+      const part = (n) => __DIR__ + "/" + name + n;
+      const length = (n) => Math.min(size, (n + 1) * RANGE) - n * RANGE;
+      const missing = [];
+      const kept = new Set(await fs.readdir(__DIR__));
+      for (const old of kept) {  // another version of this video, or a range cut off half-way
+        if (old.startsWith(__PARTS__) && (!old.startsWith(name) || old.endsWith(".new"))) await fs.rm(__DIR__ + "/" + old, { force: true });
+      }
+      for (let n = 0; n < count; n++) {
+        if (kept.has(name + n) && (await fs.stat(part(n))).size === length(n)) have += length(n); else missing.push(n);
+      }
+      let failed = false;
       const worker = async () => {
-        while (next < count && !failed) {
-          const n = next++, start = n * RANGE, end = Math.min(size, start + RANGE) - 1;
+        while (missing.length && !failed && Date.now() < deadline) {
+          const n = missing.shift(), start = n * RANGE, end = start + length(n) - 1;
           let ok = false;
-          for (let tries = 0; tries < 4 && !ok && !failed; tries++) {
+          for (let tries = 0; tries < 4 && !ok && !failed && Date.now() < deadline; tries++) {
             try {
+              // Longer each time: on a slow line (110 KB/s in all, 2026-12-31) 20 s are too short for a range.
+              const timeout = Math.max(5000, Math.min(20000 * (tries + 1), deadline - Date.now()));
               const r = await page.fetch(list[tries % list.length],
-                { headers: { Range: `bytes=${start}-${end}` }, saveAs: part(n), timeout: 20000 });
+                { headers: { Range: `bytes=${start}-${end}` }, saveAs: part(n) + ".new", timeout });
               // The total too: an address with another version of the file would spoil the sound unnoticed.
               ok = r.status === 206 && r.headers?.["content-range"] === `bytes ${start}-${end}/${size}`
-                && (await fs.stat(part(n))).size === end - start + 1;
-            } catch (err) { /* try again, at the next address */ }
+                && (await fs.stat(part(n) + ".new")).size === length(n);
+              if (ok) { await fs.rename(part(n) + ".new", part(n)); have += length(n); }
+            } catch (err) { ok = false; /* try again, at the next address */ }
           }
           if (!ok) failed = true;
         }
       };
       await Promise.all([worker(), worker(), worker()]);
-      if (failed) return false;
+      if (have < size) return false;
       await fs.writeFile(__DEST__, "");
       for (let n = 0; n < count; n++) await fs.appendFile(__DEST__, await fs.readFile(part(n)));
       return true;
     };
     const audio = direct([meta.url_list?.main_url, meta.url_list?.backup_url, meta.url_list?.fallback_url]);
-    const video = direct(detail.video?.play_addr?.url_list);
-    if (audio.length && meta.size > 0 && await inRanges(audio, meta.size)) saved = "audio";
-    else if (!meta.url_list && video.length && detail.video.play_addr.data_size > 0
-             && await inRanges(video, detail.video.play_addr.data_size)) saved = "video";
-    // No size given, or ranges refused: the whole file in one go.
-    for (const url of saved ? [] : urls) {
+    if (audio.length && meta.size > 0) {
+      size = meta.size;
+      if (await inRanges(audio, "sound-" + (meta.file_id || ""))) saved = "audio";
+    } else if (!meta.url_list && small) {
+      size = small.data_size;
+      if (await inRanges(direct(small.url_list), small.file_hash || small.url_key || small.uri)) saved = "video";
+    }
+    // No size given, or ranges refused: the whole file in one go. One connection cannot bring a
+    // large one in time, so when some ranges did come the rest is left for the next visit.
+    for (const url of saved || (have && size > 40 * RANGE) ? [] : urls) {
+      const left = deadline - Date.now();
+      if (left < 5000) break;
       try {
-        const r = await page.fetch(url, { saveAs: __DEST__, timeout: 120000 });
+        const r = await page.fetch(url, { saveAs: __DEST__, timeout: Math.min(120000, left) });
         if (r.ok) { saved = url.includes("/play/") || !meta.url_list ? "video" : "audio"; break; }
       } catch (err) { /* try the next address */ }
     }
-    await save({ found: true, saved, desc: detail.desc || "", duration: detail.video?.duration || 0 });
+    if (saved) {
+      for (const old of await fs.readdir(__DIR__)) if (old.startsWith(__PARTS__)) await fs.rm(__DIR__ + "/" + old, { force: true });
+    }
+    await save({ found: true, saved, unfinished: !saved && (have > 0 || deadline - Date.now() < 5000), size,
+                 desc: detail.desc || "", duration: detail.video?.duration || 0 });
   }
   await page.waitForTimeout(Math.max(0, 12000 + Math.floor(Math.random() * 6000) - (Date.now() - opened)));
 } finally {
@@ -637,14 +672,45 @@ def douyin_favorites(known: list[str], want: int) -> dict:
     return run(script, timeout=max(240, want // 10 * 12))
 
 
-def douyin_audio(video_id: str, dest: str, duration_s: float | None = None) -> dict:
-    """``duration_s`` gives a long video the time its size needs (about 24 KB per second of sound)."""
+DOUYIN_VISIT_S = 400  # downloading, per visit; opening the page and closing it come on top
+DOUYIN_PARTS_DAYS = 3  # ranges of an unfinished video nobody came back for
+
+
+def _douyin_parts(folder: Path, video_id: str = "*") -> list[Path]:
+    return list(folder.glob(f"douyin_{video_id}.*.part*"))
+
+
+def drop_douyin_parts(folder: Path, video_id: str | None = None) -> None:
+    """Delete the kept ranges of one video, or without an id those too old to be of use."""
+    oldest = time.time() - DOUYIN_PARTS_DAYS * 86400
+    for part in _douyin_parts(folder, video_id or "*"):
+        try:
+            if video_id or part.stat().st_mtime < oldest:
+                part.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def douyin_audio(video_id: str, dest: str) -> dict:
+    """One video's sound at ``dest``. ``unfinished`` means it did not fit into this visit: ``have`` of
+    ``size`` bytes are kept next to ``dest``, and the next call goes on from there."""
+    folder = Path(dest).parent
+
+    def have() -> int:
+        return sum(p.stat().st_size for p in _douyin_parts(folder, video_id) if p.suffix != ".new")
+
+    drop_douyin_parts(folder)
+    before = have()
+    script = (_DY_AUDIO.replace("__VIDEO__", json.dumps(video_id)).replace("__DEST__", json.dumps(dest))
+              .replace("__DIR__", json.dumps(str(folder))).replace("__PARTS__", json.dumps(f"douyin_{video_id}."))
+              .replace("__MOST_MS__", str(DOUYIN_VISIT_S * 1000)))
     try:
-        return run(_DY_AUDIO.replace("__VIDEO__", json.dumps(video_id)).replace("__DEST__", json.dumps(dest)),
-                   timeout=240 + int((duration_s or 0) / 4))
-    finally:
-        for part in Path(dest).parent.glob(Path(dest).name + ".part*"):
-            part.unlink(missing_ok=True)
+        got = run(script, timeout=DOUYIN_VISIT_S + 240)
+    except EgoError as exc:
+        if not exc.timed_out or have() <= before:
+            raise
+        got = {"found": True, "saved": None, "unfinished": True}  # stopped from outside, but it got further
+    return {**got, "have": have()} if got.get("unfinished") else got
 
 
 def youtube_likes(limit: int = 50) -> dict:
