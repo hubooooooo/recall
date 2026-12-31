@@ -963,7 +963,7 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
     brain.save_content(item["id"], raw_meta={"description": "这条抖音讲的是如何用 AI 做视频剪辑的一些经验"})
     assert stages.fetch({"item_id": item["id"], "lane": "realtime"}) == "transcribe"
 
-    def fake_audio(video_id, dest, duration_s=None):
+    def fake_audio(video_id, dest):
         open(dest, "wb").write(b"mp4")
         return {"found": True, "saved": "audio", "desc": "AI 剪辑经验", "duration": 61000}
     monkeypatch.setattr(ego, "douyin_audio", fake_audio)
@@ -976,7 +976,7 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
     assert brain.get_content(item["id"])["transcript_source"] == "asr_local"
     assert (brain.get_item(item["id"])["title"], brain.get_item(item["id"])["duration_s"]) == ("AI 剪辑经验", 61.0)
 
-    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest, duration_s=None: {"found": True, "saved": None, "desc": ""})
+    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": True, "saved": None, "desc": ""})
     assert stages.transcribe({"item_id": item["id"], "lane": "realtime"}) == "understand"  # no audio: the text
 
 
@@ -984,7 +984,7 @@ def test_douyin_audio_comes_through_the_video_page(env, monkeypatch, tmp_path):
 def test_a_douyin_video_not_given_is_tried_again_before_it_counts_as_gone(env, monkeypatch, lane):
     uid, _ = env
     monkeypatch.setattr(ego, "enabled_for", lambda platform: platform == "douyin")
-    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest, duration_s=None: {"found": False})
+    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": False})
     item, _ = brain.upsert_item(platform="douyin", external_id="7002", canonical_url="https://www.douyin.com/video/7002")
     job_id = brain.enqueue_job("transcribe", item_id=item["id"], lane=lane, payload={"auto_retry": 1})["id"]
 
@@ -1004,6 +1004,80 @@ def test_a_douyin_video_not_given_is_tried_again_before_it_counts_as_gone(env, m
         assert timedelta(minutes=29) < wait <= timedelta(minutes=30)
     outcome, gone, job = attempt()
     assert (outcome, gone["stage"], job["status"]) == ("failed", "failed", "failed") and "可能已删除或设为私密" in gone["error"]
+
+
+@pytest.fixture
+def douyin_jobs(env, monkeypatch):
+    """add() queues a Douyin transcription; run() makes everything waiting due and runs the next one."""
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: platform == "douyin")
+
+    def add(video_id):
+        item, _ = brain.upsert_item(platform="douyin", external_id=video_id,
+                                    canonical_url=f"https://www.douyin.com/video/{video_id}")
+        brain.enqueue_job("transcribe", item_id=item["id"], lane="backlog")
+        return item["id"]
+
+    def run():
+        with db.SessionLocal() as session:
+            for row in session.query(brain.BrainJob).filter_by(status="queued"):
+                row.run_after = datetime.now(timezone.utc) - timedelta(seconds=1)
+            session.commit()
+        job = brain.claim_jobs(["transcribe"])[0]
+        return job["item_id"], jobs.run_job(job), brain.item_jobs(job["item_id"])[0]
+
+    return add, run
+
+
+@pytest.mark.parametrize("stopped", ["by itself", "from outside"])
+def test_an_unfinished_douyin_video_lets_the_others_go_first(douyin_jobs, monkeypatch, stopped):
+    add, run = douyin_jobs
+    big, small = add("8001"), add("8002")
+
+    def audio(video_id, dest):
+        if video_id == "8002":
+            return {"found": True, "saved": None, "desc": "一条二十个字以上的说明，用来代替没有声音的视频内容"}
+        if stopped == "from outside":
+            raise ego.EgoError("ego lite 没有及时响应", unavailable=True, timed_out=True)
+        return {"found": True, "saved": None, "unfinished": True, "have": 60_000_000, "size": 100_000_000, "desc": ""}
+    monkeypatch.setattr(ego, "douyin_audio", audio)
+
+    item_id, outcome, job = run()
+    assert (item_id, outcome) == (big, "deferred") and (job["attempts"], job["priority"]) == (0, -1)
+    if stopped == "by itself":
+        assert "已下 60 MB，共 100 MB" in brain.get_item(big)["error"]
+    assert run()[:2] == (small, "done")  # both are due, and the large one has the lower id
+    assert run()[0] == big
+    third = add("8003")
+    assert run()[0] == third
+
+
+def test_a_douyin_download_that_gets_nowhere_stops_with_the_reason(douyin_jobs, monkeypatch, tmp_path):
+    from app.brain import config
+
+    add, run = douyin_jobs
+    item_id = add("8001")
+    part = config.tmp_dir() / "douyin_8001.100-x.part0"
+    part.write_bytes(b"x")
+    # Steady progress never counts against it; then 3 visits in a row add nearly nothing (the second starts over).
+    visits = iter([20, 40, 41, 60, 80, 81, 5, 82])
+    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {
+        "found": True, "saved": None, "unfinished": True, "have": next(visits) * 10**6, "size": 10**8, "desc": ""})
+    for _ in range(7):
+        assert run()[1] == "deferred" and part.exists()
+    _, outcome, job = run()
+    item = brain.get_item(item_id)
+    assert (outcome, job["status"], item["stage"]) == ("failed", "failed", "failed")
+    assert "连续 3 次几乎没有进展（已下 82 MB，共 100 MB）" in item["error"] and not part.exists()
+    assert job["last_error"].startswith("Permanent:")  # not picked up again by the daily retry
+
+
+def test_after_a_long_download_the_next_stage_does_not_wait_behind_the_others(douyin_jobs, monkeypatch):
+    add, run = douyin_jobs
+    item_id = add("8001")
+    answers = iter([{"unfinished": True, "have": 9, "size": 10}, {"desc": "一条二十个字以上的说明，用来代替没有声音的视频内容"}])
+    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: {"found": True, "saved": None, **next(answers)})
+    assert [run()[1], run()[1]] == ["deferred", "done"]
+    assert [(j["kind"], j["priority"]) for j in brain.item_jobs(item_id)] == [("transcribe", -1), ("understand", 0)]
 
 
 def test_an_understand_retry_reuses_the_model_answer(env, monkeypatch):

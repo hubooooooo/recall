@@ -985,8 +985,9 @@ def fail_job(job_id: int, error: str, *, retry_in_s: int = 60, permanent: bool =
         return _row(row)
 
 
-def defer_job(job_id: int, seconds: int, reason: str = "") -> None:
-    """Requeue without spending an attempt (e.g. the daily model quota is used up)."""
+def defer_job(job_id: int, seconds: int, reason: str = "", *, last: bool = False) -> None:
+    """Requeue without spending an attempt (e.g. the daily model quota is used up); ``last`` puts it
+    behind the other jobs of its lane, further back each time."""
     _owner()
     with write_session() as session:
         row = session.get(BrainJob, job_id)
@@ -995,6 +996,8 @@ def defer_job(job_id: int, seconds: int, reason: str = "") -> None:
             row.attempts = max(0, row.attempts - 1)
             row.run_after = _now() + timedelta(seconds=max(1, seconds))
             row.last_error = reason[:2000]
+            if last:
+                row.priority = min(0, row.priority) - 1
 
 
 def update_job_payload(job_id: int, **fields) -> None:

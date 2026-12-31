@@ -4,6 +4,7 @@ Each pipeline stage is one job kind; a handler returns the next kind to queue
 (or None when the item is finished). Handlers signal special outcomes with:
 
 * Deferred(seconds)  — try again later without spending an attempt (quota, busy tool);
+  with last=True behind everything else that waits in its lane;
 * Permanent(message) — retrying cannot help (unsupported link, content removed).
 A model that is busy (every slot taken) or out of today's quota defers the same way.
 Any other exception is retried with backoff until max_attempts, then the item fails.
@@ -36,9 +37,10 @@ RUNNING_STAGE = {"fetch": "fetching", "transcribe": "transcribing", "understand"
 
 
 class Deferred(Exception):
-    def __init__(self, seconds: int, reason: str = ""):
+    def __init__(self, seconds: int, reason: str = "", *, last: bool = False):
         super().__init__(reason or f"deferred {seconds}s")
         self.seconds = int(seconds)
+        self.last = last
 
 
 class Permanent(Exception):
@@ -92,7 +94,7 @@ def run_job(job: dict) -> str:
     try:
         next_kind = fn(job)
     except Deferred as exc:
-        brain.defer_job(job["id"], exc.seconds, str(exc))
+        brain.defer_job(job["id"], exc.seconds, str(exc), last=exc.last)
         if item_id is not None:
             brain.update_item(item_id, stage="queued", error=str(exc)[:500])
         return "deferred"
@@ -136,7 +138,8 @@ def run_job(job: dict) -> str:
             # The daily batch leaves transcriptions for later: still searchable, and still readable on request.
             brain.update_item(item_id, stage="coarse", needs_transcript=1, error="")
         elif next_kind:
-            brain.enqueue_job(next_kind, item_id=item_id, lane=job["lane"], priority=job["priority"])
+            # max: a stage that had to wait behind the others (Deferred.last) does not hold back the next one
+            brain.enqueue_job(next_kind, item_id=item_id, lane=job["lane"], priority=max(0, job["priority"]))
             brain.update_item(item_id, stage="queued", error="")
         elif kind == "coarse":  # an old favourite: searchable by its metadata, waiting for deep reading
             brain.update_item(item_id, stage="coarse", error="")

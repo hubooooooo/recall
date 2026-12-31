@@ -46,11 +46,11 @@ def _media_error(exc: media.MediaError):
     return exc
 
 
-def _ego_error(exc) -> Exception:
+def _ego_error(exc, *, last: bool = False) -> Exception:
     """ego lite unavailable: wait (it is a desktop app the owner may have quit); a page-level
     failure is retried with backoff like any other."""
     if getattr(exc, "unavailable", False):
-        return Deferred(EGO_UNAVAILABLE_WAIT_S, f"ego lite 暂时用不了，稍后自动继续：{exc}")
+        return Deferred(EGO_UNAVAILABLE_WAIT_S, f"ego lite 暂时用不了，稍后自动继续：{exc}", last=last)
     return RuntimeError(f"ego lite：{exc}")
 
 
@@ -59,6 +59,8 @@ EGO_UNAVAILABLE_WAIT_S = 600
 LOGIN_WAIT_S = 3600
 DOUYIN_WAIT_S = 1800
 DOUYIN_TRIES = 3
+DOUYIN_NEXT_VISIT_S = 300
+DOUYIN_STALLS = 3  # visits in a row that hardly added to an unfinished download
 
 
 def _merge_meta(item_id: int, extra: dict) -> None:
@@ -204,10 +206,10 @@ def _douyin_audio(item: dict, job: dict):
 
     dest = config.tmp_dir() / f"douyin_{uuid.uuid4().hex}.mp4"
     try:
-        got = ego.douyin_audio(item["external_id"], str(dest), item.get("duration_s"))
+        got = ego.douyin_audio(item["external_id"], str(dest))
     except ego.EgoError as exc:
         dest.unlink(missing_ok=True)
-        raise _ego_error(exc) from None
+        raise _ego_error(exc, last=exc.timed_out) from None  # it held ego lite all that time: others first
     if not got.get("found"):
         dest.unlink(missing_ok=True)
         # Also what a page says that gives nothing for a while: 102 videos in a row on 2026-12-29, all
@@ -216,6 +218,7 @@ def _douyin_audio(item: dict, job: dict):
         if missing < DOUYIN_TRIES:
             brain.update_job_payload(job["id"], douyin_missing=missing)
             raise Deferred(DOUYIN_WAIT_S, "抖音暂时没有给出这条内容，半小时后自动再试")
+        ego.drop_douyin_parts(dest.parent, item["external_id"])
         raise Permanent("抖音视频页没有给出这条内容（可能已删除或设为私密）")
     fields = {}
     if got.get("desc") and not item.get("title"):
@@ -227,10 +230,29 @@ def _douyin_audio(item: dict, job: dict):
     known = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
     if len(got.get("desc") or "") > len(known):  # keep the fuller text
         _merge_meta(item["id"], {"description": got["desc"][:5000]})
+    if got.get("unfinished"):
+        dest.unlink(missing_ok=True)
+        raise _douyin_unfinished(item, job, got, dest.parent)
     if not got.get("saved") or not dest.exists():
         dest.unlink(missing_ok=True)
         return None
     return dest
+
+
+def _douyin_unfinished(item: dict, job: dict, got: dict, folder) -> Exception:
+    """A large video that needs another visit: after the others, and only while it gets anywhere
+    (a twentieth of the file per visit; a file that changed starts over and counts as standing still)."""
+    payload = job.get("payload") or {}
+    have, size = int(got.get("have") or 0), int(got.get("size") or 0)
+    best, stalls = int(payload.get("douyin_have") or 0), int(payload.get("douyin_stalls") or 0)
+    stalls = 0 if have > best and have - best >= size / 20 else stalls + 1
+    done = f"已下 {have / 1e6:.0f} MB" + (f"，共 {size / 1e6:.0f} MB" if size else "")
+    if stalls >= DOUYIN_STALLS:
+        ego.drop_douyin_parts(folder, item["external_id"])
+        return Permanent(f"抖音视频下不完：连续 {stalls} 次几乎没有进展（{done}），已停止；点重试会从头再下")
+    brain.update_job_payload(job["id"], douyin_have=max(have, best), douyin_stalls=stalls)
+    return Deferred(DOUYIN_WAIT_S if stalls else DOUYIN_NEXT_VISIT_S, f"抖音视频较大，还没下完（{done}），稍后接着下",
+                    last=True)
 
 
 def _understand_text_instead(item: dict, why: str):

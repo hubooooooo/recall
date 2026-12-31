@@ -71,9 +71,12 @@ class Worker:
                 brain.extend_lease(job_id, LEASE_S)
 
     def prepare(self) -> None:
-        """Start-up housekeeping: categories, and the phase-2 backfill when old data needs it."""
+        """Start-up housekeeping: categories, the phase-2 backfill when old data needs it, and
+        pieces of downloads nobody came back for."""
         from app.brain import knowledge, sync
+        from app.brain.collectors import ego
 
+        ego.drop_douyin_parts(config.tmp_dir())
         with user_scope(self.owner):
             brain.ensure_categories()
             sync.ensure_sources()
