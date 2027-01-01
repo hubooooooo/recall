@@ -23,8 +23,7 @@ PROMPT = ("brain.correct", "v1")
 LOCAL = "asr_local"  # transcript_source of a local transcript that is not corrected yet
 DONE = "asr"
 LANGS = ("zh", "yue")  # homophones are a Chinese problem; English came out as well as from the cloud
-# One request must be answered within 30 seconds: the connection to the relay is cut then
-# (2026-12-28: 90 of 98 calls that reached 30 s failed, 69 of 2344 shorter ones).
+# Small pieces: each is answered in seconds, and one that fails leaves only its own lines uncorrected.
 PIECE_CHARS = 800
 
 

@@ -10,8 +10,9 @@ import hashlib
 import json
 import os
 import threading
+import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import httpx
 
@@ -152,11 +153,80 @@ def _post(spec: ModelSpec, url: str, headers: dict[str, str], body: dict[str, An
         raise ProviderError("timeout", type(e).__name__) from e
     except httpx.TransportError as e:
         raise ProviderError("connect", type(e).__name__ + ": " + str(e)[:120]) from e
+    return _reply(resp)
+
+
+def _reply(resp: httpx.Response) -> dict[str, Any]:
     _raise_for_status(resp)
     try:
         return resp.json()
     except ValueError as e:
         raise ProviderError("server", "invalid json body", status=resp.status_code) from e
+
+
+def _post_message(spec: ModelSpec, url: str, headers: dict[str, str], body: dict[str, Any],
+                  timeout: float) -> dict[str, Any]:
+    """Like _post for the Messages API, but the answer is read while it is written.
+
+    The proxy on this Mac drops every connection that carries no data for 30 s (measured
+    2027-01-01), and an answer sent in one piece is silent until it is complete. A stream is not:
+    while the model thinks, the Messages API sends a ping about every 15 s. Streams in the OpenAI
+    format have no pings, so there a model that thinks for 30 s is still cut off.
+    """
+    client = _client(spec.base_url, headers.get("x-api-key", ""))
+    to = httpx.Timeout(timeout, connect=min(5.0, timeout))
+    until = time.monotonic() + timeout  # httpx only limits each wait, and the pings keep those short
+    try:
+        with client.stream("POST", url, json={**body, "stream": True}, headers=headers, timeout=to) as resp:
+            if resp.status_code >= 400 or "event-stream" not in resp.headers.get("content-type", ""):
+                resp.read()  # an error, or a server that answers in one piece anyway
+                return _reply(resp)
+            return _read_message(resp, until)
+    except httpx.TimeoutException as e:
+        raise ProviderError("timeout", type(e).__name__) from e
+    except httpx.TransportError as e:
+        raise ProviderError("connect", type(e).__name__ + ": " + str(e)[:120]) from e
+
+
+def _read_message(resp: httpx.Response, until: float) -> dict[str, Any]:
+    """The events of one streamed message, put together in the shape of the one-piece answer."""
+    text: list[str] = []
+    usage: dict[str, Any] = {}
+    stop_reason = None
+    for line in _lines(resp):
+        if time.monotonic() > until:
+            raise ProviderError("timeout", "the answer was not complete in time")
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            event = json.loads(line[5:])
+        except ValueError as e:
+            raise ProviderError("server", "invalid json in the stream", status=resp.status_code) from e
+        kind, delta = event.get("type"), event.get("delta") or {}
+        if kind == "message_start":
+            usage.update((event.get("message") or {}).get("usage") or {})
+        elif kind == "content_block_delta" and delta.get("type") == "text_delta":
+            text.append(str(delta.get("text") or ""))
+        elif kind == "message_delta":
+            stop_reason = delta.get("stop_reason") or stop_reason
+            usage.update({k: v for k, v in (event.get("usage") or {}).items() if v is not None})
+        elif kind == "message_stop":
+            return {"content": [{"type": "text", "text": "".join(text)}], "stop_reason": stop_reason, "usage": usage}
+        elif kind == "error":
+            error = event.get("error") or {}
+            raise ProviderError("rate_limited" if error.get("type") == "rate_limit_error" else "server",
+                                str(error.get("message") or error.get("type") or "")[:200])
+    raise ProviderError("connect", "the stream ended before the answer was complete")
+
+
+def _lines(resp: httpx.Response) -> Iterator[bytes]:
+    """The lines of an event stream. httpx's iter_lines also splits at characters such as U+2028,
+    which can stand inside the JSON of an event."""
+    rest = b""
+    for part in resp.iter_bytes():
+        *lines, rest = (rest + part).split(b"\n")
+        yield from lines
+    yield rest
 
 
 def kimi_params(spec: ModelSpec, tier: str) -> dict[str, Any]:
@@ -255,7 +325,7 @@ def call_anthropic(
     body.update(spec.params)
     base = spec.base_url
     url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
-    data = _post(
+    data = _post_message(
         spec,
         url,
         {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION},

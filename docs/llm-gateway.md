@@ -11,7 +11,7 @@ task ──▶ 有序模型链 [m1, m2, ...]
 | 模块 | 作用 |
 | --- | --- |
 | `config.py` | 模型注册表 + tier 链 + task→链；合并 env / 配置文件；`RECALL_*` 开关 |
-| `providers.py` | 协议：OpenAI 兼容 `/chat/completions`、Anthropic `/v1/messages`、命令行 Agent（`claude_cli.py` / `agent_cli.py`）；按 (base_url,key) 复用 httpx 连接池 |
+| `providers.py` | 协议：OpenAI 兼容 `/chat/completions`、Anthropic `/v1/messages`（边写边收）、命令行 Agent（`claude_cli.py` / `agent_cli.py`）；按 (base_url,key) 复用 httpx 连接池 |
 | `claude_cli.py` | `claude_cli` 协议的兼容层：用本机 Claude 订阅跑 `claude -p`，转发到通用运行器 |
 | `agent_cli.py` + `agents/` | 通用命令行 Agent 运行器和每工具一份的配置（Gemini / MIMO / Kimi 模板） |
 | `limiter.py` | 按上游账号的自适应并发窗口（429 收缩、成功回升）+ 可选 RPM |
@@ -23,7 +23,8 @@ task ──▶ 有序模型链 [m1, m2, ...]
 
 推荐用**中转站模式**：一个 OpenAI 兼容的中转站配齐聊天和向量。把 [`llm_models.relay.example.json`](llm_models.relay.example.json) 复制一份、按中转站的模型目录改 `model` 名，然后 `.env` 里设 `LLM_CONFIG_FILE` 指向它、填 `RELAY_API_KEY`。
 配置文件里 `task_chains` 的 `brain_*` 任务直接指向中转站聊天模型（先 strong 后 fast 兜底），`embedding_tasks.brain_embed` 指向 1024 维向量模型（如 `bge-m3`）。
-读收藏（`brain_extract`）和找关联（`brain_link`）每条收藏都要跑，用量最大，可以单独指向便宜的模型；本机用的 `config/llm_models.aihubmix.json` 就把这两个任务、本机转写的纠错（`brain_correct`）和主题页（`brain_topic_page`）给了 Claude Haiku 5.5，问答、日报等仍用 Sonnet（2026-12-28：20 条旧收藏对比，关联数量相同，费用约为 1/19）。纠错和主题页用低推理强度（`reasoning_effort: low`），否则写得慢，中转站约 30 秒会断线（2026-12-29：3 个主题对比，中小主题质量相近，大主题 Haiku 写得简略些，费用约为 1/25）。
+读收藏（`brain_extract`）和找关联（`brain_link`）每条收藏都要跑，用量最大，可以单独指向便宜的模型；本机用的 `config/llm_models.aihubmix.json` 就把这两个任务、本机转写的纠错（`brain_correct`）和主题页（`brain_topic_page`）给了 Claude Haiku 5.5，问答、日报等仍用 Sonnet（2026-12-28：20 条旧收藏对比，关联数量相同，费用约为 1/19）。纠错和主题页用低推理强度（`output_config.effort: low`），写得快些（2026-12-29：3 个主题对比，中小主题质量相近，大主题 Haiku 写得简略些，费用约为 1/25）。
+中转站上的 Claude 模型用原生接口（模型上写 `"protocol": "anthropic"`），不要用 OpenAI 格式：本机的代理会切断 30 秒没有数据的连接，而原生接口边写边收，模型思考时约每 15 秒有一次心跳；OpenAI 格式没有心跳，思考超过 30 秒就断，边写边收也一样（2027-01-01 实测：之前 5 天断了 888 次；两个总是写不成的主题页改后一次写完）。推理强度在原生接口里写成 `"params": {"output_config": {"effort": "low"}}`。
 不设 `RECALL_LLM_CLAUDE_CLI` 也能跑通全部大脑任务；配置文件的声明覆盖 `RECALL_*` 开关的默认值。
 需要结构化输出的任务，网关把 JSON Schema 附在系统提示词末尾（各中转站对 `response_format` 的支持不一，所以不依赖它），返回后本地校验，不合格重试一次再换链里的下一个模型。
 

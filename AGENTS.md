@@ -117,6 +117,7 @@ open ~/Applications/Recall.app
 
 - 改了 `web/` 必须重新打包，并把 `static/app/` 一起提交，运行时不会现编译。
 - `.env` 只在启动时读，`config/llm_models.aihubmix.json` 改完立即生效。
+- 这台 Mac 的代理会切断 30 秒没有数据的连接。中转站上的 Claude 模型要用原生接口（`"protocol": "anthropic"`），原因见 [docs/llm-gateway.md](docs/llm-gateway.md)。
 - 向量的距离阈值是按模型校准的，换向量模型要重新校准，见 [docs/llm-gateway.md](docs/llm-gateway.md)。
 - 模型偶尔不守格式：多列的条目直接去掉，其他错误重试一次，再不行换备用模型。改 `schemas.py` 时别把上限收得太紧，否则会白白重读。
 - CI 的测试环境不装 `requirements-brain.txt`（没有 yt-dlp），依赖它的代码要能缺席，测试要能跳过。
