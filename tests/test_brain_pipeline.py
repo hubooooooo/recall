@@ -904,6 +904,53 @@ def test_a_post_whose_video_stays_away_is_read_as_text(env, monkeypatch, stage, 
         handler({**job, "attempts": 3})
 
 
+def test_a_post_x_shows_only_to_people_signed_in_is_read_as_text(env, monkeypatch):
+    uid, _ = env
+
+    def login(url, cookies=None):
+        raise media._classify(RuntimeError("ERROR: [twitter] 1: NSFW tweet requires authentication. Use --cookies"))
+    monkeypatch.setattr(media, "probe", login)
+    monkeypatch.setattr(stages.browser, "cookies_file", lambda platform: __import__("contextlib").nullcontext(None))
+    item_id = _post_on_x(uid, POST_TEXT)
+    job = {"id": 0, "item_id": item_id, "lane": "backlog", "attempts": 1, "max_attempts": 3}
+    assert stages.fetch(job) == "understand" and brain.get_content(item_id)["body_text"] == POST_TEXT
+
+
+def test_the_summary_of_a_preview_says_how_much_was_read(env, monkeypatch, tmp_path):
+    from app.brain.collectors import page_media
+
+    _, calls = env
+    gives = [275.0]
+    monkeypatch.setattr(page_media, "bilibili_audio", lambda url: (tmp_path / "p.mp4", gives[0]))
+    monkeypatch.setattr(media, "to_wav", lambda src: tmp_path / "a.wav")
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
+    monkeypatch.setattr(media, "transcribe_wav", lambda path: ([{"start": 0, "end": 9, "text": "今天把 RAG 的检索和生成讲清楚，先从检索说起"}], "zh"))
+    item, _ = brain.upsert_item(platform="bilibili", external_id="BV9", canonical_url="https://www.bilibili.com/video/BV9")
+    brain.update_item(item["id"], duration_s=3079.0)
+    job = {"id": None, "item_id": item["id"], "lane": "realtime"}
+
+    def read():
+        assert stages.transcribe(job) == "understand" and stages.understand(job) == "embed"
+        return brain.get_insight(item["id"])["summary_zh"], calls[-1]["user"]
+    summary, asked = read()
+    assert summary == "（只读到试看的前 5 分钟，全长 51 分钟）讲 RAG 检索增强生成" and "读到的部分：只有试看的前 5 分钟" in asked
+    assert brain.get_item(item["id"])["duration_s"] == 3079.0
+    gives[0] = None  # the owner became a member and had it read again
+    summary, asked = read()
+    assert summary == "讲 RAG 检索增强生成" and "读到的部分" not in asked
+
+
+def test_an_encrypted_douyin_video_is_read_from_its_description(env, monkeypatch):
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: platform == "douyin")
+    answer = {"found": True, "saved": None, "encrypted": True, "desc": "一次讲透培训机构的商业模式，以及这个时代的核心机会 RAG", "duration": 3079000}
+    monkeypatch.setattr(ego, "douyin_audio", lambda video_id, dest: answer)
+    item, _ = brain.upsert_item(platform="douyin", external_id="7009", canonical_url="https://www.douyin.com/video/7009")
+    job = {"id": None, "item_id": item["id"], "lane": "realtime"}
+    assert stages.transcribe(job) == "understand" and stages.understand(job) == "embed"
+    assert brain.get_content(item["id"])["body_text"] == answer["desc"]
+    assert brain.get_insight(item["id"])["summary_zh"].startswith("（只读到简介，视频是加密的付费内容）")
+
+
 def test_a_broken_connection_never_replaces_the_video_by_its_text(env, monkeypatch):
     uid, _ = env
 

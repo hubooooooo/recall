@@ -136,7 +136,7 @@ def test_youtube_likes_first_sync_then_new_ones():
 
 
 def tweet(tid, text, *, user="1", days=0, conv=None, reply_to=None, quote=False, retweet=None, video=False,
-          screen="me"):
+          screen="me", quoted=None):
     legacy = {"id_str": tid, "full_text": text, "user_id_str": user, "conversation_id_str": conv or tid,
               "created_at": (NOW - timedelta(days=days)).strftime("%a %b %d %H:%M:%S %z %Y"), "is_quote_status": quote}
     if reply_to:
@@ -145,7 +145,7 @@ def tweet(tid, text, *, user="1", days=0, conv=None, reply_to=None, quote=False,
         legacy["retweeted_status_result"] = {"result": retweet}
     if video:
         legacy["extended_entities"] = {"media": [{"type": "video"}]}
-    return {"__typename": "Tweet", "rest_id": tid, "legacy": legacy,
+    return {"__typename": "Tweet", "rest_id": tid, "legacy": legacy, **({"quoted_status_result": {"result": quoted}} if quoted else {}),
             "core": {"user_results": {"result": {"core": {"screen_name": screen}}}}}
 
 
@@ -153,6 +153,17 @@ def timeline(*tweets):
     entries = [{"content": {"itemContent": {"tweet_results": {"result": t}}}} for t in tweets]
     return {"data": {"user": {"result": {"timeline": {"timeline": {"instructions": [
         {"type": "TimelineAddEntries", "entries": entries}]}}}}}}
+
+
+def test_a_repost_brings_the_post_it_quotes():
+    """"2,000+ and counting" was all that was kept of a repost; what it was about stood in the quoted post."""
+    about = tweet("800", "over 2,000 submissions in just a few days since launch", user="8", screen="maker")
+    short = tweet("900", "2,000+ and counting", user="7", quote=True, quoted=about, screen="someone")
+    gone = tweet("901", "被引用的帖子已经删掉了，只剩下这段话", user="7", quote=True, quoted={"__typename": "TweetTombstone"})
+    items = x.to_items([tweet("120", "RT", retweet=short), tweet("121", "RT", retweet=gone)], "1")
+    by_id = {i.external_id: i for i in items}
+    assert by_id["900"].text == "2,000+ and counting\n\n引用 @maker：over 2,000 submissions in just a few days since launch"
+    assert by_id["900"].title == "2,000+ and counting" and by_id["901"].text == "被引用的帖子已经删掉了，只剩下这段话"
 
 
 def test_x_rules_threads_reposts_quotes_and_replies():

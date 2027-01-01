@@ -196,9 +196,23 @@ def _page_audio(item: dict):
     from app.brain.collectors import page_media
 
     try:
-        return page_media.bilibili_audio(item["canonical_url"])
+        src, preview_s = page_media.bilibili_audio(item["canonical_url"])
     except page_media.PageMediaError as exc:
         raise (Permanent(str(exc)) if exc.needs_login else media.MediaError(str(exc))) from None
+    _only_read(item, f"试看的前 {_length(preview_s)}" + (f"，全长 {_length(item['duration_s'])}" if item.get("duration_s") else "")
+               if preview_s else "")
+    return src
+
+
+def _length(seconds: float) -> str:
+    return f"{round(seconds / 60)} 分钟" if seconds >= 90 else f"{round(seconds)} 秒"
+
+
+def _only_read(item: dict, part: str) -> None:
+    """Remember that only this part of a paid item can be read, so its summary says so ("" = all of it)."""
+    if part or ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("only_read"):
+        _merge_meta(item["id"], {"only_read": part})
+
 
 def _douyin_audio(item: dict, job: dict):
     """Audio of a Douyin video through the owner's ego lite (design §13.5); None if none."""
@@ -232,6 +246,11 @@ def _douyin_audio(item: dict, job: dict):
     known = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
     if len(got.get("desc") or "") > len(known):  # keep the fuller text
         _merge_meta(item["id"], {"description": got["desc"][:5000]})
+    if got.get("encrypted"):
+        dest.unlink(missing_ok=True)
+        ego.drop_douyin_parts(dest.parent, item["external_id"])
+        _only_read(item, "简介，视频是加密的付费内容")
+        raise media.MediaError("这是加密的付费视频，读不到声音", no_audio=True)
     if got.get("unfinished"):
         dest.unlink(missing_ok=True)
         raise _douyin_unfinished(item, job, got, dest.parent)
@@ -258,9 +277,10 @@ def _douyin_unfinished(item: dict, job: dict, got: dict, folder) -> Exception:
 
 
 def _post_without_video(exc: media.MediaError, item: dict, job: dict) -> bool:
-    """A post on X whose video stays away: its text is worth reading by itself. Only on the last
-    attempt, because X sometimes answers like that for a video that is there."""
-    return exc.no_video and item["platform"] == "x" and job["attempts"] >= job["max_attempts"]
+    """A post on X whose video stays away: its text is worth reading by itself. At once when X shows
+    the video only to people signed in; otherwise on the last attempt, because X sometimes names no
+    video for a post that has one."""
+    return item["platform"] == "x" and (exc.needs_login or exc.no_video and job["attempts"] >= job["max_attempts"])
 
 
 def _understand_text_instead(item: dict, why: str):
@@ -290,7 +310,7 @@ def transcribe(job: dict):
             src = _douyin_audio(item, job)
             if src is None:
                 return _understand_text_instead(item, "抖音没有给出这个视频的音频")
-        elif item["platform"] in PAGE_AUDIO:
+        elif item["platform"] in PAGE_AUDIO and "/audio/" not in item["canonical_url"]:  # those download as usual
             src = _page_audio(item)
         else:
             with browser.cookies_file(item["platform"]) as cookies:
@@ -475,9 +495,12 @@ def understand(job: dict):
                          existing_topics=existing or "（暂无）")
     head = (f"平台：{item['platform']}\n标题：{item['title']}\n作者：{item['author']}\n"
             + (f"用户备注：{meta['note']}\n" if meta.get("note") else "")
+            + (f"读到的部分：只有{meta['only_read']}\n" if meta.get("only_read") else "")
             + (f"简介：{meta['description'][:1000]}\n" if meta.get("description") else ""))
     insight, model = _understood(job, system, head, text)
     data = insight.model_dump()
+    if meta.get("only_read"):
+        data["summary_zh"] = f"（只读到{meta['only_read']}）{data['summary_zh']}"
     data["topics"] = [t["name"] for t in data["topics"]]
     data["concepts"] = [c["name"] for c in data["concepts"]]
     if insight.timeliness == "time_sensitive":

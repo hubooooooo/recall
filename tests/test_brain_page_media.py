@@ -12,6 +12,18 @@ def test_picks_the_smallest_audio_track_with_backups():
         {"id": 30216, "bandwidth": 66000, "baseUrl": "https://cdn/lo.m4s", "backupUrl": ["https://bak/lo.m4s"]}]}}}
     assert page_media.pick_bilibili_audio(info) == ["https://cdn/lo.m4s", "https://bak/lo.m4s"]
     assert page_media.pick_bilibili_audio({"data": {}}) == []
+    assert page_media.preview_seconds(info) is None
+
+
+def test_a_members_video_gives_its_preview():
+    """The page plays everybody else the first minutes, as one file (nine videos, 2027-01-01)."""
+    file = {"url": "https://cdn/p.mp4", "backup_url": ["https://bak/p.mp4"], "length": 275000}
+    info = {"data": {"timelength": 3079133, "durl": [file]}}
+    assert page_media.pick_bilibili_audio(info) == ["https://cdn/p.mp4", "https://bak/p.mp4"]
+    assert page_media.preview_seconds(info) == 275
+    whole = {"data": {"timelength": 275000, "durl": [{**file, "backup_url": None}]}}
+    assert page_media.pick_bilibili_audio(whole) == ["https://cdn/p.mp4"] and page_media.preview_seconds(whole) is None
+    assert page_media.pick_bilibili_audio({"data": {"durl": [file, file]}}) == []  # one of several parts
 
 
 class FakePage:
@@ -58,7 +70,7 @@ def test_bilibili_transcription_uses_the_collection_browser(monkeypatch, tmp_pat
 
     db.init_db()
     src = tmp_path / "page.m4a"
-    monkeypatch.setattr(page_media, "bilibili_audio", lambda url: (src.write_bytes(b"x"), src)[1])
+    monkeypatch.setattr(page_media, "bilibili_audio", lambda url: (src.write_bytes(b"x"), (src, None))[1])
     monkeypatch.setattr(media, "to_wav", lambda path: (path.unlink(), tmp_path / "a.wav")[1])
     monkeypatch.setattr(media, "whisper_installed", lambda: True)
     monkeypatch.setattr(media, "transcribe_wav", lambda wav: ([{"start": 0, "end": 2, "text": "大家好，今天讲大模型"}], "zh"))
@@ -98,4 +110,27 @@ def test_a_video_page_that_moves_on_to_another_page_still_gives_its_audio(monkey
     monkeypatch.setattr(page_media.browser, "session", lambda: contextlib.nullcontext(Context()))
     monkeypatch.setattr(page_media.config, "tmp_dir", lambda: tmp_path)
     monkeypatch.setattr(page_media, "_download_in_page", lambda page, urls, dest: dest.write_text(urls[0]))
-    assert page_media.bilibili_audio("https://www.bilibili.com/video/BV1").read_text() == "https://cdn/a.m4s"
+    src, preview = page_media.bilibili_audio("https://www.bilibili.com/video/BV1")
+    assert src.read_text() == "https://cdn/a.m4s" and preview is None
+
+
+def test_an_audio_page_is_downloaded_as_usual(monkeypatch, tmp_path):
+    """bilibili.com/audio/… has no video player to take the sound from (2026-12-28)."""
+    import uuid
+
+    from app import db
+    from app.brain.pipeline import media, stages
+    from app.data_access import brain, user_scope
+
+    db.init_db()
+    asked = []
+    monkeypatch.setattr(page_media, "bilibili_audio", lambda url: pytest.fail("no video page"))
+    monkeypatch.setattr(stages.browser, "cookies_file", lambda platform: __import__("contextlib").nullcontext(None))
+    monkeypatch.setattr(media, "download_audio_file", lambda url, cookies=None: (asked.append(url), tmp_path / "a.m4a")[1])
+    monkeypatch.setattr(media, "to_wav", lambda path: tmp_path / "a.wav")
+    monkeypatch.setattr(media, "whisper_installed", lambda: True)
+    monkeypatch.setattr(media, "transcribe_wav", lambda wav: ([{"start": 0, "end": 2, "text": "大家好，欢迎回到播客"}], "zh"))
+    with user_scope("u-" + uuid.uuid4().hex):
+        url = "https://www.bilibili.com/audio/au1"
+        item, _ = brain.upsert_item(platform="bilibili", external_id="au1", canonical_url=url)
+        assert stages.transcribe({"item_id": item["id"]}) == "understand" and asked == [url]

@@ -58,6 +58,12 @@ def _text(tweet: dict) -> str:
     return note or (tweet.get("legacy") or {}).get("full_text") or ""
 
 
+def _with_quote(tweet: dict) -> str:
+    """A post's text and that of the post it quotes: "2,000+ and counting" says nothing without it."""
+    quoted = _unwrap((tweet.get("quoted_status_result") or {}).get("result"))
+    return f"{_text(tweet)}\n\n引用 @{_screen_name(quoted)}：{_text(quoted)}" if quoted else _text(tweet)
+
+
 def _created(tweet: dict) -> Optional[datetime]:
     try:
         return datetime.strptime((tweet.get("legacy") or {}).get("created_at", ""), "%a %b %d %H:%M:%S %z %Y")
@@ -104,7 +110,7 @@ def to_items(tweets: list[dict], owner_id: str) -> list[RawItem]:
             if rid and rid not in items:
                 items[rid] = RawItem("x", rid, f"https://x.com/i/status/{rid}", title=_text(retweeted)[:80],
                                      author=_screen_name(retweeted), published_at=_created(retweeted),
-                                     collected_at=_created(tweet), text=_text(retweeted), media=_media(retweeted),
+                                     collected_at=_created(tweet), text=_with_quote(retweeted), media=_media(retweeted),
                                      origin="collected", raw={"kind": "repost"})
             continue
         if legacy.get("user_id_str") != owner_id or legacy.get("is_quote_status"):

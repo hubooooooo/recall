@@ -136,7 +136,8 @@ def test_links_older_than_three_days_or_to_unfinished_items_are_skipped(owner):
     link(a, c)
     brain.update_item(c, stage="linking")
     assert [l["dst_item_id"] for l in wake.undigested_links(since=NOW - timedelta(days=3))] == [b]
-    assert wake.undigested_links(since=NOW + timedelta(minutes=1)) == []
+    later = datetime.now(timezone.utc) + timedelta(minutes=1)  # NOW is when the suite began, minutes ago on CI
+    assert wake.undigested_links(since=later) == []
 
 
 # ---------------------------------------------------------------- weekly summary
