@@ -76,6 +76,17 @@ def test_sync_ingests_new_items_and_moves_the_cursor(env):
     assert sync.queue_due() == 0 and pushes == []
 
 
+def test_a_sync_that_stopped_short_says_so_in_the_log(env, caplog):
+    fake, _, pushes = env
+    fake.result = base.FetchResult(items=[raw("BVa")], cursor={"last_at": "t", "short": True}, found=3, note="「转帖」页没读完")
+    sync.queue_due()
+    with caplog.at_level("INFO", logger="app.brain.sync"):
+        run()
+    assert "stopped short" in caplog.text and "「转帖」页没读完" in caplog.text
+    assert source()["status"] == "ok" and source()["cursor"]["short"] and pushes == []
+    assert len(brain.list_items()) == 1
+
+
 def test_text_posts_skip_downloading(env):
     from app.brain.pipeline import stages
 

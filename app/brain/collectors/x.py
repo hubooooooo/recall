@@ -4,7 +4,9 @@ The owner's browser (ego lite by default, where X is signed in; or the collectio
 browser) opens the owner's own profile, first the posts tab, then the reposts tab,
 and reads the timeline data each tab itself loads, reaching the end of the list
 slowly (a few seconds between loads, at most 10 per tab) until the posts are older
-than the cursor. Nothing is requested on the side and nothing is written.
+than the cursor. The cursor moves only when both tabs got that far; otherwise the next
+sync reads down to the same place again, with more patience. Nothing is requested on
+the side and nothing is written.
 
 Rules: the owner's own posts are "my view"; plain reposts are favourites of the
 original post; quote posts and replies to other people are out of scope; a thread
@@ -28,7 +30,9 @@ log = logging.getLogger("app.brain.collectors.x")
 # The profile tabs' own timeline requests. In 2026 X renamed the posts tab's request
 # UserOriginalsTimeline and moved reposts to their own tab (UserRepostsTimeline).
 TIMELINE = re.compile(r"/i/api/graphql/[^/]+/(UserTweets|UserOriginalsTimeline|UserRepostsTimeline)\b")
+TABS = ("", "/reposts")
 MAX_SCREENS = 10
+CATCH_UP_SCREENS, CATCH_UP_MINUTES = 100, 15  # after a sync that stopped short: waits for X's allowance
 MIN_TEXT = 15  # text posts shorter than this (links aside) have nothing to understand
 
 
@@ -66,14 +70,14 @@ def _media(tweet: dict) -> str:
     return "video" if any(m.get("type") in ("video", "animated_gif") for m in media) else "text"
 
 
-def timeline_tweets(payload: dict) -> Iterator[dict]:
-    """Every tweet result in one UserTweets response, in timeline order."""
+def timeline_tweets(payload: dict, *, pinned: bool = True) -> Iterator[dict]:
+    """Every tweet result in one UserTweets response, in timeline order (a pinned post, of any age, first)."""
     user = (((payload.get("data") or {}).get("user") or {}).get("result") or {})
     timeline = (user.get("timeline_v2") or user.get("timeline") or {}).get("timeline")
     if not isinstance(timeline, dict) or "instructions" not in timeline:
         raise CollectorError("schema_changed", "时间线数据里没有 instructions", sample=shape(payload))
     for instruction in timeline["instructions"]:
-        entries = instruction.get("entries") or ([instruction["entry"]] if instruction.get("entry") else [])
+        entries = instruction.get("entries") or ([instruction["entry"]] if pinned and instruction.get("entry") else [])
         for entry in entries:
             content = entry.get("content") or {}
             contents = [content.get("itemContent")] + [((i.get("item") or {}).get("itemContent"))
@@ -123,11 +127,19 @@ def to_items(tweets: list[dict], owner_id: str) -> list[RawItem]:
     return sorted(kept, key=lambda i: i.collected_at.timestamp() if i.collected_at else 0, reverse=True)
 
 
-def select_new(items: list[RawItem], source: dict, *, since: datetime) -> tuple[list[RawItem], dict]:
-    """Keep items newer than the cursor (or the first-sync window) and move the cursor forward."""
+def _floor(source: dict, since: datetime) -> datetime:
     last = (source.get("cursor") or {}).get("last_at")
-    floor = datetime.fromisoformat(last) if last else since
+    return datetime.fromisoformat(last) if last else since
+
+
+def select_new(items: list[RawItem], source: dict, *, since: datetime, short: bool = False
+               ) -> tuple[list[RawItem], dict]:
+    """Keep items newer than the cursor (or the first-sync window) and move the cursor forward.
+    When the reading stopped short of it, older posts are still missing: the cursor stays."""
+    floor = _floor(source, since)
     fresh = [i for i in items if i.collected_at and i.collected_at > floor]
+    if short:
+        return fresh, {"last_at": floor.isoformat(), "short": True}
     newest = max([i.collected_at for i in fresh] + [floor])
     return fresh, {"last_at": newest.isoformat()}
 
@@ -150,12 +162,13 @@ def owner_id_from(cookies: list[dict]) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def from_payloads(payloads: list, source: dict, *, since: datetime, owner: str) -> FetchResult:
+def from_payloads(payloads: list, source: dict, *, since: datetime, owner: str, note: str = "") -> FetchResult:
+    """`note`: why the reading stopped short of the cursor ("" when it got there)."""
     if not payloads:
         raise CollectorError("schema_changed", "X 主页没有加载时间线数据（UserTweets / UserOriginalsTimeline）")
     tweets = [t for p in payloads for t in timeline_tweets(p)]
-    items, cursor = select_new(to_items(tweets, owner), source, since=since)
-    return FetchResult(items=items, cursor=cursor, found=len(tweets), sample={"timeline": shape(payloads[0])})
+    items, cursor = select_new(to_items(tweets, owner), source, since=since, short=bool(note))
+    return FetchResult(items=items, cursor=cursor, found=len(tweets), sample={"timeline": shape(payloads[0])}, note=note)
 
 
 def _check_ego(data: dict) -> None:
@@ -171,7 +184,15 @@ IMPORT_MINUTES = 45  # the import's first try at one tab; every further try gets
 IMPORT_SCREENS = 1000  # only against a page that never ends: the minutes are what limits a try
 IMPORT_TRIES = 3  # then the import waits for the owner, who can continue it on the sources page
 STOPS = {"rate_limited": "X 限流（429）", "stalled": "页面不再加载", "lost": "中间有几页没读出来",
-         "time": "到了单次时间上限", "screens": "到了翻屏上限"}
+         "time": "到了单次时间上限", "screens": "到了翻屏上限", "nothing": "没有加载时间线"}
+
+
+def _short(stops: dict[str, str]) -> str:
+    """Why the tabs did not all get to the cursor or the end of their list, for the log; "" when they did."""
+    return "；".join(f"「{'转帖' if tab else '帖子'}」页{STOPS.get(stops.get(tab, ''), '没有读')}" for tab in TABS
+                     if stops.get(tab) not in ("reached", "end"))
+
+
 EPOCH = datetime(2006, 1, 1, tzinfo=timezone.utc)
 
 
@@ -233,16 +254,19 @@ class XOwnPosts:
         return None if cursor.get("reads") else {"tabs_done": [""]}
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
-        last = (source.get("cursor") or {}).get("last_at")
-        floor = datetime.fromisoformat(last) if last else since
+        floor = _floor(source, since)
+        behind = bool((source.get("cursor") or {}).get("short"))  # the last sync stopped short of the floor
+        screens = CATCH_UP_SCREENS if behind else MAX_SCREENS
         if ego.enabled_for("x"):  # signed in in the owner's ego lite
             try:
-                data = ego.x_timeline(floor.isoformat(), TIMELINE.pattern, MAX_SCREENS)
+                data = ego.x_timeline(floor.isoformat(), TIMELINE.pattern, screens,
+                                      minutes=CATCH_UP_MINUTES if behind else 0)
             except ego.EgoError as exc:
                 raise CollectorError("network", f"{exc}（ego lite 需要在这台 Mac 上运行）") from None
             _check_ego(data)
             owner = str(data.get("uid") or "") or owner_from_payloads(data.get("appended") or [])
-            return from_payloads(data.get("appended") or [], source, since=since, owner=owner)
+            stops = {tab: read.get("stop") or "" for tab, read in (data.get("read") or {}).items()}
+            return from_payloads(data.get("appended") or [], source, since=since, owner=owner, note=_short(stops))
         with browser.session() as context:
             cookies = [c for c in context.cookies() if c["domain"].endswith(("x.com", "twitter.com"))]
             owner = owner_id_from(cookies)
@@ -267,21 +291,26 @@ class XOwnPosts:
             if "/login" in page.url or "/i/flow/login" in page.url:
                 raise CollectorError("auth_expired", "X 登录已失效")
             profile = page.url.split("?")[0].rstrip("/")
-            for tab in (profile, profile + "/reposts"):  # posts, then reposts (their own tab since 2026)
+            stops = {}
+            for tab in TABS:  # posts, then reposts (their own tab since 2026)
                 start = len(payloads)
-                if tab != profile:
-                    page.goto(tab, wait_until="domcontentloaded", timeout=30000)
+                if tab:
+                    page.goto(profile + tab, wait_until="domcontentloaded", timeout=30000)
                     page.wait_for_timeout(4000)
-                for _ in range(MAX_SCREENS):
-                    dated = [d for d in (_created(t) for p in payloads[start:] for t in timeline_tweets(p)) if d]
+                stops[tab] = "screens"
+                for _ in range(screens):
+                    dated = [d for d in (_created(t) for p in payloads[start:] for t in timeline_tweets(p, pinned=False)) if d]
                     if dated and min(dated) <= floor:
-                        break  # reached what we already have
+                        stops[tab] = "reached"  # what we already have
+                        break
                     count = len(payloads)
                     page.evaluate("() => window.scrollTo(0, document.scrollingElement.scrollHeight)")
                     page.wait_for_timeout(random.randint(2000, 4000))
-                    if len(payloads) == count:
-                        break  # the tab did not load more
-        return from_payloads(payloads, source, since=since, owner=owner)
+                    if len(payloads) == count:  # nothing more: the end only after an answer without posts
+                        ended = count > start and not any(timeline_tweets(payloads[-1], pinned=False))
+                        stops[tab] = "end" if ended else "stalled"
+                        break
+        return from_payloads(payloads, source, since=since, owner=owner, note=_short(stops))
 
 
 register(XOwnPosts())

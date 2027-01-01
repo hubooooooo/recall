@@ -105,7 +105,8 @@ def sync(job: dict):
                              config=result.config if result.config is not None else source.get("config") or {},
                              last_error="", fail_kind="", consecutive_failures=0, failing_since=None,
                              notified_kind="")
-    log.info("sync %s: looked at %d, %d new", describe(source), result.found, new)
+    log.info("sync %s: looked at %d, %d new%s", describe(source), result.found, new,
+             f", stopped short, the next sync reads on: {result.note}" if result.note else "")
     return None
 
 
