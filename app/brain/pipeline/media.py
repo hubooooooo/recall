@@ -16,6 +16,7 @@ import subprocess
 import threading
 import uuid
 import wave
+from array import array
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,22 +31,27 @@ FRAGMENTS_AT_ONCE = 4
 # One whisper at a time however many transcribe jobs run: the others fetch their audio meanwhile, and
 # the Mac carries the same load as with one job (whisper takes the GPU and about 0.9 GB).
 _WHISPER = threading.Lock()
+SILENT = 100  # of 32768: a second whose loudest sample stays below this (-50 dB) is silence
+SILENT_END_S = 30
 STUCK_LINES = 10  # the same line this many times in a row (real speech stayed below 6 in 18 recordings, 2026-12-28)
 
 
 class MediaError(RuntimeError):
     def __init__(self, message: str, *, permanent: bool = False, needs_login: bool = False, no_audio: bool = False,
-                 missing_tool: bool = False):
+                 missing_tool: bool = False, no_video: bool = False):
         super().__init__(message)
         self.permanent = permanent
         self.needs_login = needs_login
-        self.no_audio = no_audio  # the media has no sound track (e.g. a silent screen recording)
+        self.no_audio = no_audio  # nothing to listen to: no sound track, only silence, or nobody speaks
         self.missing_tool = missing_tool  # ffmpeg / whisper.cpp not installed: wait until it is
+        self.no_video = no_video  # the page answers, but names no video
 
 
 def _ydl_opts(cookies: Optional[str]) -> dict[str, Any]:
+    # playlist_items: for a post on X with a video and a link, yt-dlp takes the link's preview card for a
+    # second video, finds no file for it and gives up on both (7 posts, 2026-12-29 to 2027-01-01).
     opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "noprogress": True, "noplaylist": True,
-                            "socket_timeout": 30, "retries": 3}
+                            "playlist_items": "1", "socket_timeout": 30, "retries": 3}
     if cookies:
         opts["cookiefile"] = cookies
     return opts
@@ -59,8 +65,10 @@ def _classify(exc: Exception) -> MediaError:
     if "cookies" in lowered or "login" in lowered or "sign in" in lowered or "http error 567" in lowered:
         return MediaError("需要登录态：请运行 python scripts/recall_login.py 登录该平台", needs_login=True)
     if any(k in lowered for k in ("private video", "video unavailable", "has been removed", "not available",
-                                  "unsupported url", "404")):
+                                  "unsupported url", "http error 404")):  # a bare 404 also stands in ids
         return MediaError(f"内容不可用：{text[:200]}", permanent=True)
+    if "no video could be found" in lowered or "no video formats found" in lowered:
+        return MediaError("页面里没有找到视频（可能已删除，或平台暂时没有给出）", no_video=True)
     return MediaError(text[:300])
 
 
@@ -257,6 +265,40 @@ def whisper_installed() -> bool:
     return config.whisper_model().exists() and bool(shutil.which(cli) or Path(cli).exists())
 
 
+def _cut_silent_end(wav: Path) -> None:
+    """Shorten a recording that ends in more than half a minute of silence.
+
+    A talk of 32 seconds came with 470 silent ones (2026-12-30): the language was sampled in the
+    silence, and whisper filled it with one sentence over and over."""
+    shorter = wav.with_name(f"{wav.stem}_cut.wav")
+    try:
+        with wave.open(str(wav)) as src:
+            rate, total = src.getframerate(), src.getnframes()
+            end = total
+            while end > 0:
+                start = max(0, end - rate)
+                src.setpos(start)
+                second = array("h", src.readframes(end - start))
+                if max(second) >= SILENT or min(second) <= -SILENT:
+                    break
+                end = start
+            if total and not end:
+                raise MediaError("这段视频没有声音", no_audio=True)
+            if total - end <= SILENT_END_S * rate:
+                return
+            src.setpos(0)
+            with wave.open(str(shorter), "wb") as out:
+                out.setparams(src.getparams())
+                while src.tell() < end:
+                    out.writeframes(src.readframes(min(60 * rate, end - src.tell())))
+        shorter.replace(wav)
+        log.info("%s: %d silent seconds at the end left out", wav.name, (total - end) // rate)
+    except (wave.Error, EOFError, OSError, ValueError) as exc:
+        log.warning("silence at the end of %s not checked: %s", wav.name, type(exc).__name__)
+    finally:
+        shorter.unlink(missing_ok=True)
+
+
 def _spoken_language(wav: Path) -> str:
     """The language heard in three places across the recording, or "auto" when that gives no answer.
 
@@ -297,6 +339,7 @@ def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
     """whisper.cpp large-v3-turbo (Metal). Returns (segments, detected language)."""
     if not whisper_installed():
         raise MediaError("本地转写没有安装：需要 ~/RecallData/bin/whisper-cli 和 whisper 模型", missing_tool=True)
+    _cut_silent_end(wav)
     with _WHISPER:
         language = _spoken_language(wav)
         segments, heard = _run_whisper(wav, ["-l", language])
@@ -306,7 +349,9 @@ def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
             log.warning("local whisper repeated itself on %s, once more without context", wav.name)
             segments, heard = _run_whisper(wav, ["-l", language, "-mc", "0"])
             if _stuck(segments):
-                raise MediaError("本地转写陷入重复，结果不可用")
+                # Music, a workout, an animation: each of the four such videos had hardly a spoken word,
+                # and nine to twelve more tries never helped (2026-12-28 to 2027-01-01).
+                raise MediaError("这段视频里听不出有人说话", no_audio=True)
     return segments, heard
 
 

@@ -494,6 +494,28 @@ def test_nothing_heard_locally_is_not_sent_to_the_cloud(env, whisper_and_cloud):
     assert not requests and not wav.exists()
 
 
+@pytest.mark.parametrize("lane", ["realtime", "backlog"])
+def test_a_video_in_which_nobody_speaks_is_read_from_its_text(env, whisper_and_cloud, lane):
+    """Music or a workout: whisper repeats itself both times. Nine tries more never helped, and the
+    cloud would only be paid for the same."""
+    item_id, wav, whisper, requests = whisper_and_cloud
+
+    def nobody(path):
+        raise media.MediaError("这段视频里听不出有人说话", no_audio=True)
+    whisper(nobody)
+    text = "产品经理在互联网大厂的一天：早上开会，下午写文档，晚上回家做饭 #vlog https://t.co/abc"
+    brain.save_content(item_id, raw_meta={"description": text})
+    job = {"item_id": item_id, "lane": lane}
+    assert stages.transcribe(job) == "understand"
+    content = brain.get_content(item_id)
+    assert (content["body_text"], content["transcript"], content["transcript_source"]) == (text, [], "none")
+    for nothing in ("https://www.youtube.com/watch?v=yZ3IMT4iapg", "#vlog10亿流量扶持计划 #产品经理 #互联网大厂  #字节跳动 #宝宝辅食"):
+        brain.save_content(item_id, raw_meta={"description": nothing})
+        with pytest.raises(jobs.Permanent, match="听不出有人说话，文字也太短"):  # the summary would say just that
+            stages.transcribe(job)
+    assert not requests
+
+
 def test_cloud_stt_down_but_no_whisper_retries_normally(env, monkeypatch, tmp_path):
     """Transient cloud failure without whisper: normal backoff retry, not a 30-minute
     "missing tool" park and not the two-options config lecture (Gemini review 2026-12-24)."""
@@ -817,6 +839,84 @@ def test_silent_video_falls_back_to_its_text(env, monkeypatch, tmp_path):
         stages.transcribe({"item_id": item["id"], "lane": "realtime"})
 
 
+NO_VIDEO = ("ERROR: [twitter] 1906178703404790007: No video could be found in this tweet",
+            "ERROR: [twitter] 1905458213908349047: No video formats found!; please report this issue on  https://github.com/")
+POST_TEXT = "用 MCP 让 Claude 控制 GPT-4o 生成吉卜力风格的故事板，后面可以试试再让 Gemini 把图片转成文字"
+
+
+@pytest.mark.parametrize("said", NO_VIDEO)
+def test_a_post_id_with_404_in_it_is_not_a_missing_page(said):
+    exc = media._classify(RuntimeError(said))
+    assert exc.no_video and not exc.permanent
+    gone = media._classify(RuntimeError("ERROR: [generic] Unable to download webpage: HTTP Error 404: Not Found"))
+    assert gone.permanent and not gone.no_video
+
+
+def test_only_the_first_video_of_a_page_is_read(monkeypatch):
+    """A post on X with a video and a link (2026-12-29): yt-dlp lists the link's preview card as a
+    second video without any file, and its error hid the real one."""
+    yt_dlp = pytest.importorskip("yt_dlp")  # not installed in CI
+    from yt_dlp.extractor.common import InfoExtractor
+
+    class PostIE(InfoExtractor):
+        _VALID_URL = r"https://x\.test/(?P<id>\d+)"
+
+        def _real_extract(self, url):
+            video = {"id": "1", "title": "演示", "formats": [{"format_id": "a", "url": "https://x.test/a.mp4", "ext": "mp4"}]}
+            return self.playlist_result([video, {"id": "2", "title": "链接卡片", "formats": []}], "7")
+
+    class OnlyPost(yt_dlp.YoutubeDL):
+        def __init__(self, params):
+            super().__init__(params, auto_init=False)
+            self.add_info_extractor(PostIE())
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", OnlyPost)
+    assert media.probe("https://x.test/7")["id"] == "1"
+
+
+def _post_on_x(uid, text, stage="fetch"):
+    item, _ = brain.upsert_item(platform="x", external_id=uuid.uuid4().hex, canonical_url="https://x.com/i/status/1")
+    brain.save_content(item["id"], raw_meta={"description": text})
+    brain.enqueue_job(stage, item_id=item["id"], lane="backlog", max_attempts=3)
+    return item["id"]
+
+
+@pytest.mark.parametrize("stage, call", [("fetch", "probe"), ("transcribe", "download_audio_file")])
+def test_a_post_whose_video_stays_away_is_read_as_text(env, monkeypatch, stage, call):
+    """X sometimes names no video for a post that has one: ask again first, then read what is there."""
+    uid, _ = env
+    monkeypatch.setattr(stages.browser, "cookies_file", lambda platform: __import__("contextlib").nullcontext(None))
+    asked = []
+
+    def none(url, cookies=None):
+        asked.append(url)
+        raise media._classify(RuntimeError(NO_VIDEO[0]))
+    monkeypatch.setattr(media, call, none)
+    item_id = _post_on_x(uid, POST_TEXT, stage)
+    job = {"id": 0, "item_id": item_id, "lane": "backlog", "max_attempts": 3}
+    handler = getattr(stages, stage)
+    for attempt in (1, 2):
+        with pytest.raises(media.MediaError):
+            handler({**job, "attempts": attempt})
+    assert handler({**job, "attempts": 3}) == "understand" and len(asked) == 3
+    assert brain.get_content(item_id)["body_text"] == POST_TEXT
+    brain.save_content(item_id, raw_meta={"description": "看"})
+    with pytest.raises(jobs.Permanent, match="没有找到视频.*文字也太短"):
+        handler({**job, "attempts": 3})
+
+
+def test_a_broken_connection_never_replaces_the_video_by_its_text(env, monkeypatch):
+    uid, _ = env
+
+    def down(url, cookies=None):
+        raise media._classify(RuntimeError("ERROR: [twitter] 1: Unable to download JSON metadata: timed out"))
+    monkeypatch.setattr(media, "probe", down)
+    monkeypatch.setattr(stages.browser, "cookies_file", lambda platform: __import__("contextlib").nullcontext(None))
+    item_id = _post_on_x(uid, POST_TEXT)
+    with pytest.raises(media.MediaError):
+        stages.fetch({"id": 0, "item_id": item_id, "lane": "backlog", "attempts": 3, "max_attempts": 3})
+    assert not brain.get_content(item_id)["body_text"]
+
+
 def _heard_only(platform, text, description, *, lang="en"):
     """An item whose local transcript is `text`, waiting to be understood."""
     item, _ = brain.upsert_item(platform=platform, external_id=uuid.uuid4().hex, canonical_url="https://example.test/v")
@@ -884,6 +984,9 @@ def _understood_text(env, heard, description):
     ["[Music]", "so", "[Applause]", "[Music]", "so"],
     ["What's up?"] * 3,
     ["请不吝点赞 订阅 转发 打赏支持明镜与点点栏目"],
+    ["Oh, oh, oh, oh, oh, oh, oh, oh."],
+    ["This video is a production of the U.S. Department of Education, and everyone is now on your own.",
+     "This video is by the U.S. Department of Education and Education.", "We'll be right back."],
 ])
 def test_repeated_and_stock_sentences_are_not_speech(env, heard):
     text, content = _understood_text(env, heard, POST)
@@ -1307,7 +1410,7 @@ def fake_whisper(monkeypatch, tmp_path):
             out.setnchannels(1)
             out.setsampwidth(2)
             out.setframerate(16000)
-            out.writeframes(bytes(2 * 16000 * seconds))
+            out.writeframes(b"\x00\x10" * 16000 * seconds)
 
         def cli(cmd, **kwargs):
             commands.append(cmd)
@@ -1344,9 +1447,54 @@ def test_a_transcript_stuck_on_one_line_is_done_again_without_context(fake_whisp
     (segments, lang), commands = fake_whisper(stuck, retried=["开头", "听清楚了"])
     assert [s["text"] for s in segments] == ["开头", "听清楚了"] and lang == "zh"
     assert "-mc" not in commands[-2] and commands[-1][commands[-1].index("-mc") + 1] == "0"
-    with pytest.raises(media.MediaError, match="陷入重复") as exc:
+    with pytest.raises(media.MediaError, match="听不出有人说话") as exc:
         fake_whisper(stuck, retried=stuck)
-    assert not exc.value.permanent
+    assert exc.value.no_audio
+
+
+def _recording(path, *parts):
+    """A 16 kHz mono file of (loudness, seconds) parts."""
+    import wave
+    from array import array
+
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        for loud, seconds in parts:
+            out.writeframes(array("h", [loud, -loud] * (8000 * seconds)).tobytes())
+    return path
+
+
+@pytest.mark.parametrize("parts, left", [
+    ([(9000, 32), (0, 470)], 32),            # the talk of 2026-12-30
+    ([(9000, 5), (3, 31)], 5),               # the noise of an empty track is silence too
+    ([(9000, 20), (0, 30)], 50),             # a pause at the end is left alone
+    ([(9000, 5), (0, 60), (9000, 5)], 70),   # so is silence in the middle: later times must stay right
+    ([(0, 40), (150, 5)], 45)])              # quiet, but there
+def test_a_long_silent_end_is_left_out(tmp_path, parts, left):
+    import wave
+
+    wav = _recording(tmp_path / "a.wav", *parts)
+    before = wav.read_bytes()
+    media._cut_silent_end(wav)
+    with wave.open(str(wav)) as got:
+        assert got.getnframes() == left * 16000 and got.getframerate() == 16000
+        assert before[44:].startswith(got.readframes(left * 16000))
+    assert [p.name for p in tmp_path.iterdir()] == ["a.wav"]
+
+
+def test_a_recording_of_nothing_but_silence_has_no_sound(tmp_path):
+    with pytest.raises(media.MediaError, match="没有声音") as exc:
+        media._cut_silent_end(_recording(tmp_path / "a.wav", (0, 3)))
+    assert exc.value.no_audio
+
+
+def test_a_file_that_cannot_be_measured_is_transcribed_as_it_is(tmp_path):
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"RIFF")
+    media._cut_silent_end(wav)
+    assert wav.read_bytes() == b"RIFF"
 
 
 def test_missing_whisper_waits_instead_of_failing(env, monkeypatch, tmp_path):

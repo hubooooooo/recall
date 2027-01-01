@@ -172,6 +172,8 @@ def fetch(job: dict):
                     brain.update_item(item["id"], lang=lang.split("-")[0])
                     return "understand"
     except media.MediaError as exc:
+        if _post_without_video(exc, item, job):
+            return _understand_text_instead(item, str(exc))
         raise _media_error(exc) from None
     if not has_audio(info):
         if len(meta["description"]) >= 50:  # e.g. a text post: understand its text directly
@@ -255,12 +257,18 @@ def _douyin_unfinished(item: dict, job: dict, got: dict, folder) -> Exception:
                     last=True)
 
 
+def _post_without_video(exc: media.MediaError, item: dict, job: dict) -> bool:
+    """A post on X whose video stays away: its text is worth reading by itself. Only on the last
+    attempt, because X sometimes answers like that for a video that is there."""
+    return exc.no_video and item["platform"] == "x" and job["attempts"] >= job["max_attempts"]
+
+
 def _understand_text_instead(item: dict, why: str):
     text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
-    if len(text.strip()) >= 20:
+    if len(re.sub(r"https?://\S+|#\S+", "", text).strip()) >= 20:  # links and hashtags alone say nothing
         brain.save_content(item["id"], body_text=text, transcript_source="none")
         return "understand"
-    raise Permanent(f"{why}，文字也太短")
+    raise Permanent(f"{why}，文字也太短") from None
 
 
 def _transcribe_unavailable():
@@ -295,7 +303,7 @@ def transcribe(job: dict):
                 segments, lang = media.transcribe_wav(wav)  # nothing heard: not worth paying for a second opinion
                 source = correct.LOCAL
             except media.MediaError as exc:
-                if not stt.configured() or job.get("lane") == "backlog":
+                if exc.no_audio or not stt.configured() or job.get("lane") == "backlog":
                     raise  # the daily batch never turns to the paid cloud by itself
                 log.warning("local whisper failed for item %s, trying the cloud: %s", item["id"], exc)
                 segments, lang = stt.transcribe_file(wav)
@@ -318,12 +326,8 @@ def transcribe(job: dict):
                 if not stt_ran:
                     raise _transcribe_unavailable()
     except media.MediaError as exc:
-        if exc.no_audio:  # a silent video: understand the post text or description instead
-            text = ((brain.get_content(item["id"]) or {}).get("raw_meta") or {}).get("description") or ""
-            if len(text.strip()) >= 20:
-                brain.save_content(item["id"], body_text=text, transcript_source="none")
-                return "understand"
-            raise Permanent("这段视频没有声音，也没有可用的文字") from None
+        if exc.no_audio or _post_without_video(exc, item, job):
+            return _understand_text_instead(item, str(exc))
         raise _media_error(exc) from None
     finally:
         if src is not None:
@@ -358,6 +362,8 @@ NOT_SPEECH = re.compile("|".join((
     r"we ll be right back|(i|we) ll see you next (time|week)|bye|you",
     r"i m going to go to the next (one|video)",
     r"(\w+ )?music( playing)?|applause|музыкальная заставка",
+    r"(?P<sound>\w+)( (?P=sound))+",  # oh oh oh
+    r"this video is .*\bu s|department of education\b.*",  # split at "U.S."
     r"transcription by castingwords|for more information visit www fema (org|gov)",
     r"субтитры (сделал|добавил) dimatorzok|редактор субтитров .{1,20} корректор .{1,20}",
     r"suscríbete al canal|terima kasih telah menonton|hãy subscribe cho kênh ghiền mì gõ.*",
