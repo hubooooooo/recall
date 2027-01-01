@@ -1,5 +1,5 @@
 {
-  "_readme": "AIHubMix 中转站配置：聊天 + 1024 维向量（text-embedding-3-small dimensions=1024）。API Key 从 .env 的 RELAY_API_KEY 读取。读收藏（brain_extract）、找关联（brain_link）和本地转写的纠错（brain_correct）量最大，用便宜的 Haiku（纠错调低了推理强度，免得超过 30 秒被断开）；纠错没有备用模型，失败的那段保留原文；主题页（brain_topic_page）每晚最多 40 页，也用这个低推理强度的 Haiku；问答、日报等仍用 relay-chat-strong。",
+  "_readme": "AIHubMix 中转站配置：聊天 + 1024 维向量（text-embedding-3-small dimensions=1024）。API Key 从 .env 的 RELAY_API_KEY 读取。Claude 模型走原生接口（protocol: anthropic），边写边收，思考久了也不会被代理断开。读收藏（brain_extract）、找关联（brain_link）和本地转写的纠错（brain_correct）量最大，用便宜的 Haiku（纠错调低了推理强度，写得快些）；纠错没有备用模型，失败的那段保留原文；主题页（brain_topic_page）每晚最多 40 页，也用这个低推理强度的 Haiku；问答、日报等仍用 relay-chat-strong。",
   "providers": {
     "relay": {
       "protocol": "openai",
@@ -18,23 +18,26 @@
     },
     "relay-chat-strong": {
       "provider": "relay",
+      "protocol": "anthropic",
       "model": "claude-sonnet-4-6",
       "timeout": 120,
       "max_tokens": 4096
     },
     "relay-chat-reader": {
       "provider": "relay",
+      "protocol": "anthropic",
       "model": "claude-haiku-5-5",
       "timeout": 120,
       "max_tokens": 8192
     },
     "relay-chat-corrector": {
       "provider": "relay",
+      "protocol": "anthropic",
       "model": "claude-haiku-5-5",
-      "timeout": 60,
+      "timeout": 120,
       "max_tokens": 8192,
       "params": {
-        "reasoning_effort": "low"
+        "output_config": {"effort": "low"}
       }
     },
     "relay-embed": {
