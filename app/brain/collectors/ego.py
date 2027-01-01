@@ -147,6 +147,12 @@ const ytItem = (i) => {
 };
 """
 
+# pending: requestId → failed attempts to read that answer. An answer is readable before the page asks
+# for the one after it, so one that failed twice by the time a later one is enough stays missing.
+_STUCK = """
+const stuck = (pending) => [...pending.values()].some((tries) => tries > 1);
+"""
+
 # One task space per run, always closed again; the page's own data, no clicks.
 _LIKES = _YT_ITEM + """
 const task = await taskSpace("Recall 同步 YouTube 点赞 " + Date.now());
@@ -172,9 +178,10 @@ try {
 }
 """
 
-# The whole likes list for the import: the first part comes with the page, the rest is what
-# the page itself loads while reaching the end of the list (read from the network log).
-_LIKES_ALL = _YT_ITEM + """
+# The whole likes list for the import, or for a sync as far as the first known like: the first
+# part comes with the page, the rest is what the page itself loads while reaching the end of the
+# list (read from the network log).
+_LIKES_ALL = _YT_ITEM + _STUCK + """
 const task = await taskSpace("Recall 导入 YouTube 点赞 " + Date.now());
 try {
   const page = task.page("p1");
@@ -192,10 +199,13 @@ try {
     let entries = first.entries;
     // The list ends when a part arrives without the "more" marker, never because nothing arrived.
     const marksMore = (part) => part.some((i) => i.continuationItemRenderer || i.continuationItemViewModel);
+    const known = new Set(__KNOWN__);
+    const videos = () => entries.map(ytItem).filter(Boolean);
+    const enough = () => videos().length >= __MOST__ || videos().some((v) => known.has(v.id));
     let more = marksMore(entries), lost = false;
     const pending = new Map();
     let idle = 0;
-    for (let round = 0; round < __ROUNDS__ && more && idle < 3; round++) {
+    for (let round = 0; round < __ROUNDS__ && more && idle < 3 && !enough(); round++) {
       let gotMore = false;
       for (let wait = 0; wait < 8 && !gotMore; wait++) {
         // Every time: a scroll made before the page is ready for it loads nothing.
@@ -217,15 +227,15 @@ try {
       }
       idle = gotMore ? 0 : idle + 1;
     }
-    const videos = entries.filter((i) => i.lockupViewModel || i.playlistVideoRenderer);
-    await save({ signedIn: first.signedIn, items: videos.map(ytItem).filter(Boolean), complete: !more && !lost });
+    lost = lost || stuck(pending);
+    await save({ signedIn: first.signedIn, items: videos(), complete: !more && !lost, lost });
   }
 } finally {
   await task.finish({ keep: [] });
 }
 """
 
-_X_TIMELINE = """
+_X_TIMELINE = _STUCK + """
 const task = await taskSpace("Recall 同步 X 发帖 " + Date.now());
 try {
   const page = task.page("p1");
@@ -246,7 +256,7 @@ try {
   else {
     const floor = Date.parse(__FLOOR__);
     const pattern = new RegExp(__PATTERN__);
-    const patient = __MINUTES__ > 0;  // the import: go slowly, wait for X's request allowance
+    const patient = __MINUTES__ > 0;  // the import, or catching up: go slowly, wait for X's request allowance
     const deadline = Date.now() + __MINUTES__ * 60000;
     let streamed = 0;
     let limited = false;        // X answered 429: stop reading, keep what we have
@@ -326,7 +336,7 @@ try {
         if (limited) seen.stop = "rate_limited";
         else if (!seen.answers) seen.stop = "nothing";
         else if (ended) seen.stop = lost || pending.size ? "lost" : "end";
-        else if (seen.oldest !== null && seen.oldest <= floor) seen.stop = "reached";
+        else if (seen.oldest !== null && seen.oldest <= floor) seen.stop = lost || stuck(pending) ? "lost" : "reached";
         else if (idle >= (patient ? 4 : 2)) seen.stop = "stalled";
         else if (seen.screens >= __SCREENS__) seen.stop = "screens";
         else if (patient && Date.now() >= deadline) seen.stop = "time";
@@ -389,9 +399,9 @@ def x_timeline(floor_iso: str, pattern: str, screens: int = 10, tabs: tuple[str,
     Stops early when X rate-limits (rateLimited=True), keeping what it read.
 
     read[tab] says how far each tab got: {answers, screens, posts, oldest (ms), stop}, where stop is
-    end / lost (the end, but some answers could not be read) / reached (floor_iso) / rate_limited /
-    stalled / screens / time / nothing.
-    With `minutes` (the import) it goes slowly for up to that long, and waits on the page when X's
+    end / reached (floor_iso) / lost (one of these two, but some answers could not be read) /
+    rate_limited / stalled / screens / time / nothing.
+    With `minutes` (the import, or a sync catching up) it goes slowly for up to that long, and waits on the page when X's
     own answers say the request allowance is nearly used up."""
     script = (_X_TIMELINE.replace("__FLOOR__", json.dumps(floor_iso)).replace("__PATTERN__", json.dumps(pattern))
               .replace("__SCREENS__", str(int(screens))).replace("__TABS__", json.dumps(list(tabs)))
@@ -473,7 +483,7 @@ def youtube_captions(video_id: str) -> dict:
 
 # Douyin favourites: the page's own list responses (they carry Douyin's signatures, which
 # Recall never computes), reaching the end of the list slowly so the page loads more.
-_DY_FAVS = """
+_DY_FAVS = _STUCK + """
 const task = await taskSpace("Recall 读取抖音收藏 " + Date.now());
 try {
   const page = task.page("p1");
@@ -542,7 +552,7 @@ try {
         }
         idle = added ? 0 : idle + 1;
       }
-      await save({ signedIn: true, items, hasMore, rateLimited: limited });
+      await save({ signedIn: true, items, hasMore, rateLimited: limited, lost: unreadable > 0 || stuck(pending) });
     }
   }
 } finally {
@@ -717,6 +727,8 @@ def youtube_likes(limit: int = 50) -> dict:
     return run(_LIKES.replace("__LIMIT__", str(int(limit))))
 
 
-def youtube_all_likes(rounds: int = 60) -> dict:
-    """Every liked video the list shows (up to `rounds` loads of about 100)."""
-    return run(_LIKES_ALL.replace("__ROUNDS__", str(int(rounds))), timeout=900)
+def youtube_all_likes(rounds: int = 60, *, known: list[str] | tuple = (), most: int = 10**6) -> dict:
+    """Every liked video the list shows (up to `rounds` loads of about 100), or from the top of
+    the list until a known id or `most` videos."""
+    return run(_LIKES_ALL.replace("__ROUNDS__", str(int(rounds))).replace("__KNOWN__", json.dumps(list(known)))
+               .replace("__MOST__", str(int(most))), timeout=900)

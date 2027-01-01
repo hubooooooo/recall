@@ -6,18 +6,18 @@ Douyin's own signatures (a_bogus, msToken …), which Recall never computes or s
 its own: it only reaches the end of the list, slowly and at random intervals, so the
 page loads its next part. The list carries no favourite time, so like YouTube likes
 the cursor is the ids seen last time, and the first sync only records where the list
-stands. The import reads deeper each batch, four batches a day (requirements §4.2).
+stands. A sync reads on until it meets one of them (base.newer). The import reads deeper
+each batch, four batches a day (requirements §4.2).
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
 from app.brain.collectors import ego
-from app.brain.collectors.base import CollectorError, FetchResult, RawItem, from_timestamp, register
+from app.brain.collectors.base import CATCH_UP, CollectorError, FetchResult, RawItem, from_timestamp, newer, register
 
-SYNC_WINDOW = 50      # favourites read per sync (the newest)
+SYNC_WINDOW = 50      # the newest favourites: read by the first sync, or taken when none was seen before
 IMPORT_STEP = 300     # each import batch reads this many further down
-REMEMBER = 200
 
 
 def to_raw(item: dict, collected_at: datetime) -> RawItem:
@@ -52,16 +52,11 @@ def _read(known: list[str], want: int) -> dict:
 def collect(data: dict, source: dict, *, now: datetime) -> FetchResult:
     seen = list((source.get("cursor") or {}).get("seen") or [])
     items = [i for i in data["items"] if i.get("id")]
-    ids = [str(i["id"]) for i in items]
-    cursor = {"seen": list(dict.fromkeys(ids + seen))[:REMEMBER]}
+    fresh, cursor, note = newer(items, seen, window=SYNC_WINDOW, lost=bool(seen and data.get("lost")),
+                                last=not seen or not data.get("hasMore") or len(items) >= CATCH_UP)
     if not seen:  # first sync: no favourite times, so only remember where the list stands
         return FetchResult(items=[], cursor=cursor, found=len(items))
-    known, fresh = set(seen), []
-    for item in items:
-        if str(item["id"]) in known:
-            break
-        fresh.append(to_raw(item, now))
-    return FetchResult(items=fresh, cursor=cursor, found=len(items))
+    return FetchResult(items=[to_raw(i, now) for i in fresh], cursor=cursor, found=len(items), note=note)
 
 
 def backfill_batch(data: dict, cursor: dict, *, now: datetime) -> FetchResult:
@@ -79,7 +74,7 @@ class DouyinFavorites:
 
     def fetch(self, source: dict, *, since: datetime) -> FetchResult:
         seen = list((source.get("cursor") or {}).get("seen") or [])
-        data = _read(seen, SYNC_WINDOW)
+        data = _read(seen, CATCH_UP if seen else SYNC_WINDOW)  # stops at the first part with a known one
         return collect(data, source, now=datetime.now(timezone.utc))
 
     def backfill(self, source: dict, cursor: dict) -> FetchResult:

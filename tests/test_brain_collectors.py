@@ -324,3 +324,203 @@ def test_douyin_favourites_sync_and_import():
     assert batch.items[-1].media == "text" and batch.cursor == {"depth": 6}
     assert batch.items[0].collected_at > batch.items[1].collected_at
     assert douyin.backfill_batch({**data, "hasMore": False}, {"depth": 0}, now=NOW).done
+
+
+# ---- more new items than one sync reads, or a page that stops half-way: nothing may be skipped
+
+class SavedList:
+    """A list ordered by when things were saved, newest first, as the page shows it: parts of `part`
+    entries, read until a known one, `most` entries, the end, or the part where the page stops."""
+
+    def __init__(self, ids, part):
+        self.ids, self.part, self.stops_after, self.calls = list(ids), part, None, 0
+
+    def read(self, known, most):
+        self.calls += 1
+        got, parts = [], 0
+        while len(got) < len(self.ids) and len(got) < most and not set(got) & set(known) and parts != self.stops_after:
+            got += self.ids[len(got):len(got) + self.part]
+            parts += 1
+        return got, len(got) >= len(self.ids)
+
+
+@pytest.fixture(params=["youtube", "douyin"])
+def saved(request, monkeypatch):
+    """(the list, a sync of it): the real collector on a stand-in for what ego lite reads."""
+    from app.brain.collectors import douyin, ego
+
+    page = SavedList([f"old{n}" for n in range(400)], part=100 if request.param == "youtube" else 10)
+    entry = lambda i: {"id": i, "title": i, "desc": i}  # noqa: E731
+
+    def likes(known=(), most=10**6):
+        got, end = page.read(known, most)
+        return {"signedIn": True, "items": [entry(i) for i in got], "complete": end, "lost": False}
+
+    def favourites(known, want):
+        got, end = page.read(known, want)
+        return {"signedIn": True, "items": [entry(i) for i in got], "hasMore": not end, "lost": False}
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    monkeypatch.setattr(ego, "youtube_likes", lambda limit: {"signedIn": True, "items": [entry(i) for i in page.ids[:limit]]})
+    monkeypatch.setattr(ego, "youtube_all_likes", likes)
+    monkeypatch.setattr(ego, "douyin_favorites", favourites)
+    collector = youtube.YouTubeLikes() if request.param == "youtube" else douyin.DouyinFavorites()
+    source = {"cursor": {}}
+
+    def sync():
+        result = collector.fetch(source, since=NOW)
+        source["cursor"] = result.cursor
+        return [i.external_id for i in result.items], result.note
+    assert sync() == ([], "")  # the first sync only records where the list stands
+    return page, sync
+
+
+def test_more_new_saves_than_one_window_are_all_read(saved):
+    page, sync = saved
+    new = [f"new{n}" for n in range(230)]
+    page.ids[:0] = new
+    assert sync() == (new, "")
+    assert sync() == ([], "")
+    page.ids[:0] = ["newest"]
+    assert sync() == (["newest"], "")
+
+
+def test_a_list_that_stops_half_way_is_read_on_by_the_next_sync(saved):
+    page, sync = saved
+    new = [f"new{n}" for n in range(230)]
+    page.ids[:0] = new
+    page.stops_after = 1
+    first, note = sync()
+    assert first == new[:len(first)] and 0 < len(first) <= 50 and "还没读到" in note
+    page.ids[:0] = ["newer"]  # and the owner goes on saving
+    page.stops_after = None
+    assert sync() == (["newer", *new], "")  # what was stored before is skipped when it is stored
+    assert sync() == ([], "")
+
+
+def test_a_list_without_anything_seen_before_does_not_import_old_saves(saved, caplog):
+    """Another account, or everything seen last time was removed: new and old cannot be told apart."""
+    page, sync = saved
+    page.ids = [f"other{n}" for n in range(3000)]
+    got, note = sync()
+    assert got == page.ids[:50] and note == "" and "any more" in caplog.text
+    assert sync() == ([], "")
+
+
+def test_something_saved_again_does_not_hide_the_new_saves_below_it(saved):
+    page, sync = saved
+    page.ids.remove("old3")
+    page.ids[:0] = ["old3", "new1", "new2"]
+    assert sync() == (["new1", "new2"], "")
+
+
+def test_a_part_that_could_not_be_read_keeps_the_cursor():
+    from app.brain.collectors import douyin
+
+    seen = {"cursor": {"seen": ["k1", "k2"]}}
+    data = {"items": [{"id": "n1"}, {"id": "n9"}, {"id": "k1"}], "hasMore": True, "lost": True}
+    result = douyin.collect(data, seen, now=NOW)
+    assert [i.external_id for i in result.items] == ["n1", "n9"] and result.cursor == seen["cursor"] and result.note
+    info = youtube.from_ego({"signedIn": True, "items": [{"id": "n1"}, {"id": "k1"}], "complete": False, "lost": True})
+    assert youtube.collect(info, seen, now=NOW).cursor == seen["cursor"]
+
+
+def x_reads(monkeypatch, **stops):
+    """x_timeline on 30 posts and 30 reposts, one a day: each tab gives as many as `stops` says."""
+    from app.brain.collectors import ego
+
+    calls = []
+    text = "别人写的一段足够长的文字，值得留下来慢慢看"
+
+    def fake(floor, pattern, screens, minutes=0):
+        calls.append((floor[:10], screens, minutes))
+        days = (NOW - datetime.fromisoformat(floor)).days
+        read, bodies = {}, []
+        for tab, name in (("", "posts"), ("/reposts", "reposts")):
+            count, stop = stops.get(name, (days, "reached"))
+            if stop is None:
+                continue  # X said 429 on the tab before: this one is not opened
+            read[tab] = {"stop": stop}
+            bodies.append(timeline(*[tweet(f"5{d:02d}", "RT", days=d, retweet=tweet(f"9{d:02d}", text, user="7", days=d))
+                                     if tab else tweet(f"1{d:02d}", f"我自己写的一段比较长的观点，编号 {d}", days=d)
+                                     for d in range(count)]))
+        return {"signedIn": True, "uid": "1", "appended": bodies, "read": read}
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: True)
+    monkeypatch.setattr(ego, "x_timeline", fake)
+    return calls, stops
+
+
+@pytest.mark.parametrize("posts, reposts, note", [
+    ((4, "rate_limited"), (0, None), "「帖子」页X 限流（429）；「转帖」页没有读"),
+    ((20, "reached"), (5, "stalled"), "「转帖」页页面不再加载"),
+    ((20, "reached"), (19, "lost"), "「转帖」页中间有几页没读出来"),
+])
+def test_x_reads_on_after_a_sync_that_stopped_short(monkeypatch, posts, reposts, note):
+    calls, stops = x_reads(monkeypatch, posts=posts, reposts=reposts)
+    last = (NOW - timedelta(days=20)).isoformat()
+    first = x.XOwnPosts().fetch({"cursor": {"last_at": last}}, since=NOW)
+    assert len(first.items) == posts[0] + reposts[0] and first.note == note
+    assert first.cursor == {"last_at": last, "short": True}  # not at the newest post: older ones are missing
+    stops.clear()
+    second = x.XOwnPosts().fetch({"cursor": first.cursor}, since=NOW)
+    assert len(second.items) == 40 and second.note == "" and second.cursor == {"last_at": NOW.isoformat()}
+    assert calls == [(last[:10], x.MAX_SCREENS, 0), (last[:10], x.CATCH_UP_SCREENS, x.CATCH_UP_MINUTES)]
+
+
+def test_an_x_first_sync_that_stops_short_keeps_its_window(monkeypatch):
+    _, stops = x_reads(monkeypatch, posts=(2, "rate_limited"), reposts=(0, None))
+    since = NOW - timedelta(days=7)
+    first = x.XOwnPosts().fetch({}, since=since)
+    assert first.cursor == {"last_at": since.isoformat(), "short": True}
+
+
+def test_x_in_the_collection_browser_says_how_far_each_tab_got(monkeypatch):
+    """The other way to read X: a pinned old post is not "what we already have"."""
+    from contextlib import contextmanager
+
+    from app.brain.collectors import browser, ego
+
+    def body(days):
+        made = timeline(*[tweet(f"1{d:02d}", f"我自己写的一段比较长的观点，编号 {d}", days=d) for d in days])
+        pin = {"content": {"itemContent": {"tweet_results": {"result": tweet("7", "置顶的一段很久以前的观点，写得很长", days=900)}}}}
+        made["data"]["user"]["result"]["timeline"]["timeline"]["instructions"].insert(0, {"type": "TimelinePinEntry", "entry": pin})
+        return made
+
+    class Page:
+        """Each tab loads its next answer when it is opened and whenever its end is reached."""
+        url = "https://x.com/me"
+
+        def __init__(self, tabs):
+            self.tabs, self.left = tabs, []
+
+        def on(self, event, handler):
+            self.answer = handler
+
+        def load(self):
+            if self.left:
+                days = self.left.pop(0)
+                response = type("R", (), {"url": "https://x.com/i/api/graphql/a/UserTweets", "json": lambda s: body(days)})
+                self.answer(response())
+
+        def goto(self, url, **kwargs):
+            self.left = list(self.tabs["/reposts" if url.endswith("/reposts") else ""])
+            self.load()
+
+        def evaluate(self, script):
+            self.load()
+
+        def wait_for_timeout(self, ms):
+            pass
+
+    def read(tabs):
+        cookies = [{"domain": ".x.com", "name": "auth_token", "value": "t"}, {"domain": ".x.com", "name": "twid", "value": "u=1"}]
+
+        @contextmanager
+        def session():
+            yield type("C", (), {"cookies": lambda s: cookies, "new_page": lambda s: Page(tabs)})()
+        monkeypatch.setattr(browser, "session", session)
+        return x.XOwnPosts().fetch({"cursor": {"last_at": (NOW - timedelta(days=5)).isoformat()}}, since=NOW)
+    monkeypatch.setattr(ego, "enabled_for", lambda platform: False)
+    done = read({"": [[0, 1], [2, 3], [4, 5]], "/reposts": [[0], []]})  # down to the cursor; to the end
+    assert len(done.items) == 5 and done.note == "" and done.cursor == {"last_at": NOW.isoformat()}
+    cut = read({"": [[0, 1], [2, 3]], "/reposts": [[0], []]})  # the page stops loading before the cursor
+    assert len(cut.items) == 4 and cut.note == "「帖子」页页面不再加载" and cut.cursor["short"]

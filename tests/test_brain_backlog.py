@@ -369,6 +369,62 @@ def test_youtube_import_does_not_take_a_stalled_page_for_the_end_of_the_list(mon
     assert result.done is complete and result.cursor == {"complete": complete}
 
 
+@pytest.mark.skipif(_node() is None, reason="needs Node.js")
+@pytest.mark.parametrize("known, most, videos", [(["v3", "gone"], 1000, 4), ([], 3, 4), (["v0"], 1000, 2)])
+def test_a_youtube_sync_that_reads_on_stops_at_what_it_knows(monkeypatch, known, most, videos):
+    def run_in_node(script, timeout):
+        source = _FAKE_LIKES_PAGE.replace("__DEAF__", "0") + script.replace("__NETWORK_BUFFERS__", "{}")
+        done = subprocess.run([_node(), "--input-type=module"], input=source, capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+    monkeypatch.setattr(ego, "run", run_in_node)
+    data = ego.youtube_all_likes(known=known, most=most)
+    assert [i["id"] for i in data["items"]] == [f"v{n}" for n in range(videos)]
+    assert (data["complete"], data["lost"]) == (False, False)
+
+
+# A stand-in for the Douyin favourites page: 30 parts of 10, the next one loaded by reaching the end.
+_FAKE_FAVOURITES_PAGE = """
+let events = [], loaded = -1;
+const load = () => { loaded += 1; events.push({ method: "Network.responseReceived", params: { requestId: String(loaded),
+  response: { status: 200, url: "https://www.douyin.com/aweme/v1/web/aweme/listcollection/" } } }); };
+globalThis.innerWidth = globalThis.innerHeight = 100;
+globalThis.document = { scrollingElement: { scrollHeight: 1 }, querySelectorAll: () => [] };
+globalThis.window = { scrollTo: () => {} };
+const page = {
+  goto: async () => load(), waitForTimeout: async () => {}, evaluate: async (fn) => fn(), events: async () => events.splice(0),
+  mouse: { move: async () => {}, wheel: async () => load() },
+  cdp: async (method, params) => {
+    if (method !== "Network.getResponseBody") return {};
+    const n = Number(params.requestId);
+    if (n === __UNREADABLE__) throw new Error("No data found for resource");
+    return { body: JSON.stringify({ status_code: 0, has_more: n < 29, aweme_list: [...Array(10).keys()].map((i) => ({ aweme_id: "d" + (10 * n + i) })) }) };
+  },
+};
+const taskSpace = async () => ({ page: () => page, finish: async () => {} });
+const save = async (value) => console.log(JSON.stringify(value));
+"""
+
+
+@pytest.mark.skipif(_node() is None, reason="needs Node.js")
+@pytest.mark.parametrize("known, want, unreadable, read, more, lost", [
+    (["d3"], 1000, -1, 10, True, False),    # an ordinary sync: the first part is enough
+    (["d72"], 1000, -1, 80, True, False),   # more than the 50 of before: on to what it knows
+    (["d72"], 1000, 2, 70, True, True),     # one part was never handed over
+    ([], 50, -1, 50, True, False),          # the first sync
+    (["gone"], 1000, -1, 300, False, False),
+])
+def test_a_douyin_sync_reads_down_to_what_it_knows(monkeypatch, known, want, unreadable, read, more, lost):
+    def run_in_node(script, timeout):
+        source = _FAKE_FAVOURITES_PAGE.replace("__UNREADABLE__", str(unreadable)) + script.replace("__NETWORK_BUFFERS__", "{}")
+        done = subprocess.run([_node(), "--input-type=module"], input=source, capture_output=True, text=True, timeout=30)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+    monkeypatch.setattr(ego, "run", run_in_node)
+    data = ego.douyin_favorites(known, want)
+    assert (len(data["items"]), data["hasMore"], data["lost"]) == (read, more, lost)
+
+
 # A stand-in for the owner's reposts tab: PAGES answers of 2 reposts, one a day, each next one
 # loaded by reaching the end of the list, then an answer with cursors only. X allows ALLOWED
 # answers per 15 minutes (told in its headers if TELLS), then says 429. After STUCK answers the
@@ -463,10 +519,14 @@ def test_x_import_is_done_only_at_the_end_of_the_list(x_page, caplog, page, post
 
 @pytest.mark.skipif(_node() is None, reason="needs Node.js")
 def test_x_sync_still_stops_at_what_it_already_has(x_page):
-    _, seen = x_page
+    page, seen = x_page
     data = ego.x_timeline("2026-12-24T12:00:00+00:00", x.TIMELINE.pattern, x.MAX_SCREENS, tabs=("/reposts",))
     assert data["read"]["/reposts"]["stop"] == "reached" and data["read"]["/reposts"]["posts"] == 6
     assert seen["minutes"] < 1 and seen["timeout"] == 240
+    page["UNREADABLE"] = 1  # it got there, but not everything above was read
+    data = ego.x_timeline("2026-12-24T12:00:00+00:00", x.TIMELINE.pattern, x.MAX_SCREENS, tabs=("/reposts",))
+    assert data["read"]["/reposts"]["stop"] == "lost"
+    page["UNREADABLE"] = -1
     data = ego.x_timeline("2006-01-01T00:00:00+00:00", x.TIMELINE.pattern, x.MAX_SCREENS, tabs=("/reposts",))
     assert data["read"]["/reposts"]["stop"] == "screens" and data["streamed"] == x.MAX_SCREENS + 1
 
