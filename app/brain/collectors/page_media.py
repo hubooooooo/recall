@@ -41,17 +41,36 @@ class PageMediaError(RuntimeError):
         self.needs_login = needs_login
 
 
-def pick_bilibili_audio(playinfo: dict[str, Any]) -> list[str]:
-    """Candidate URLs of the smallest speech-adequate audio track (base first, then backups)."""
+def _play_data(playinfo: dict[str, Any]) -> dict[str, Any]:
     data = playinfo.get("data") or playinfo.get("result") or {}
-    data = data.get("video_info") or data  # bangumi pages (documentaries, series) keep it one level down
+    return data.get("video_info") or data  # bangumi pages (documentaries, series) keep it one level down
+
+
+def pick_bilibili_audio(playinfo: dict[str, Any]) -> list[str]:
+    """Candidate URLs of the smallest speech-adequate audio track (base first, then backups). For a
+    members' video the page plays everybody else a preview: one file, with picture and sound."""
+    data = _play_data(playinfo)
     tracks = ((data.get("dash") or {}).get("audio") or [])
-    if not tracks:
+    files = data.get("durl") or []
+    if tracks:
+        track = min(tracks, key=lambda t: t.get("bandwidth") or t.get("id") or 0)
+    elif len(files) == 1:
+        track = {**files[0], "baseUrl": files[0].get("url")}
+    else:
         return []
-    track = min(tracks, key=lambda t: t.get("bandwidth") or t.get("id") or 0)
     urls = [track.get("baseUrl") or track.get("base_url")]
     urls += list(track.get("backupUrl") or track.get("backup_url") or [])
     return [u for u in urls if u]
+
+
+def preview_seconds(playinfo: dict[str, Any]) -> Optional[float]:
+    """How much of the video its single file holds, when that is not all of it."""
+    data = _play_data(playinfo)
+    files, whole = data.get("durl") or [], data.get("timelength") or 0
+    if (data.get("dash") or {}).get("audio") or len(files) != 1:
+        return None
+    length = files[0].get("length") or 0
+    return length / 1000 if 0 < length < whole - 5000 else None
 
 
 def _total(content_range: Optional[str]) -> Optional[int]:
@@ -87,8 +106,9 @@ def _download_in_page(page, urls: list[str], dest: Path) -> None:
     raise PageMediaError(last or "页面没有给出可用的音频")
 
 
-def bilibili_audio(url: str, *, timeout_s: float = 30.0) -> Path:
-    """Download a Bilibili video's audio through the logged-in collection browser."""
+def bilibili_audio(url: str, *, timeout_s: float = 30.0) -> tuple[Path, Optional[float]]:
+    """Download a Bilibili video's audio through the logged-in collection browser. Returns the file
+    and, when the page gave only a preview, how many seconds that has."""
     if not browser.available():
         raise PageMediaError("采集浏览器还没有登录 B 站：运行 python scripts/recall_login.py bilibili", needs_login=True)
     from playwright.sync_api import Error as PageError
@@ -120,4 +140,4 @@ def bilibili_audio(url: str, *, timeout_s: float = 30.0) -> Path:
         if not urls:
             raise PageMediaError("页面没有给出音频（可能需要登录、是付费内容或已下架）")
         _download_in_page(page, urls, dest)
-    return dest
+    return dest, preview_seconds(info)

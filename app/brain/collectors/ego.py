@@ -591,6 +591,9 @@ try {
   }
   await page.evaluate(() => { for (const m of document.querySelectorAll("video, audio")) { try { m.pause(); } catch (e) {} } });
   if (!detail) { await save({ found: false }); }
+  else if (detail.ent_video_detail?.is_ent_encrypt_video) {  // a paid video: its sound cannot be read, bought or not
+    await save({ found: true, saved: null, encrypted: true, desc: detail.desc || "", duration: detail.video?.duration || 0 });
+  }
   else {
     const fs = await import("node:fs/promises");
     const meta = (detail.video?.bit_rate_audio || [])[0]?.audio_meta || {};

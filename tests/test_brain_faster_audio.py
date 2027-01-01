@@ -30,6 +30,7 @@ const detail = { desc: "d", duration: 61000, video: { play_addr: { url_list: ["h
 const video = (letter, data_size, format) => ({ format, play_addr: { data_size, file_hash: letter + HASH, url_list: ["https://cdn/" + letter] } });
 if (MODE.startsWith("silent")) detail.video = { duration: 61000, play_addr: { data_size: 900 * 1024 * 1024, url_list: ["https://cdn/v"] },
   bit_rate: [video("big", 800 * 1024 * 1024, "mp4"), video("small", SOUND.length, "mp4"), video("mute", 1000, "dash")] };
+if (MODE === "encrypted") detail.ent_video_detail = { is_ent_encrypt_video: true };
 const now = Date.now;
 let late = 0;
 Date.now = () => now() + late;
@@ -118,6 +119,13 @@ def test_douyin_sound_is_put_together_from_ranges(visit, mode):
         assert ranged.count("https://cdn/b") == 6 and len(got["calls"]) == len(ranged)
     if mode in ("refused", "no header"):
         assert got["calls"][-1] == ["https://cdn/a", False]  # then the whole file, as before
+
+
+def test_an_encrypted_video_is_not_downloaded(visit):
+    """A paid video of 254 MB came four times before ffmpeg could not read its sound (2026-12-31)."""
+    got = visit("encrypted")
+    assert got["found"] and got["encrypted"] and got["desc"] == "d" and got["calls"] == []
+    assert list(visit.folder.iterdir()) == []
 
 
 def test_a_video_without_separate_sound_comes_in_its_smallest_version(visit):
