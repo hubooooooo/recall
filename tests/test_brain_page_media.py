@@ -52,6 +52,28 @@ def test_ranged_download_reassembles_and_falls_back(tmp_path, monkeypatch):
     assert page.calls[0] == ("https://cdn/main", 0) and page.calls[1] == ("https://cdn/backup", 0)
 
 
+@pytest.mark.parametrize("says_size", [True, False])
+@pytest.mark.parametrize("answer", [{"status": 206, "b64": ""}, {"status": 200, "b64": ""},
+                                    {"status": 200, "b64": base64.b64encode(b"the whole file again").decode()}])
+def test_a_download_that_breaks_off_is_not_taken_for_the_whole_audio(tmp_path, monkeypatch, answer, says_size):
+    """Only the first 4 MB arrived, and 8 of 84 minutes passed for the whole recording (2027-01-01)."""
+    monkeypatch.setattr(page_media, "CHUNK", 10)
+    blob = bytes(range(25))
+
+    class BreaksOff(FakePage):
+        def evaluate(self, script, args):
+            got = super().evaluate(script, args)
+            if not says_size:
+                got.pop("range", None)
+            return {**got, **answer} if args[0] == "cut" and args[1] else got
+    dest = tmp_path / "a.m4a"
+    page_media._download_in_page(BreaksOff(blob), ["cut", "https://cdn/backup"], dest)
+    assert dest.read_bytes() == blob  # from the backup address
+    with pytest.raises(page_media.PageMediaError, match="没有下载完整"):
+        page_media._download_in_page(BreaksOff(blob), ["cut"], dest)
+    assert not dest.exists()
+
+
 def test_all_urls_refused_is_a_clear_error(tmp_path):
     page = FakePage(b"x", bad={"u1", "u2"})
     dest = tmp_path / "a.m4a"

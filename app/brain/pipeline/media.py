@@ -33,6 +33,10 @@ FRAGMENTS_AT_ONCE = 4
 _WHISPER = threading.Lock()
 SILENT = 100  # of 32768: a second whose loudest sample stays below this (-50 dB) is silence
 SILENT_END_S = 30
+PLACES = 5  # where a recording is sampled for its language
+# Different lines a minute: speech has 30 (the lowest of 1186 recordings about 6), street noise and songs
+# up to 4 (2027-01-02).
+SPEECH_LINES_A_MINUTE = 5
 STUCK_LINES = 10  # the same line this many times in a row (real speech stayed below 6 in 18 recordings, 2026-12-28)
 
 
@@ -300,29 +304,37 @@ def _cut_silent_end(wav: Path) -> None:
 
 
 def _spoken_language(wav: Path) -> str:
-    """The language heard in three places across the recording, or "auto" when that gives no answer.
+    """The language heard in most places across the recording, or "auto" when that gives no answer.
 
     whisper itself only listens to the first 30 seconds: a Chinese documentary that opens with some
-    Japanese came out as 19 minutes of one repeated Japanese sentence (2026-12-28)."""
-    sample = wav.with_name(f"{wav.stem}_sample.wav")
+    Japanese came out as 19 minutes of one repeated Japanese sentence (2026-12-28). Each place has a
+    vote of its own: in a Chinese talk that shows English clips, three places of ten seconds heard
+    as one came out as English, and the talk was lost (2027-01-02)."""
+    samples: list[Path] = []
     try:
         with wave.open(str(wav)) as src:
-            total, part = src.getnframes(), 10 * src.getframerate()
-            if total <= 3 * part:
+            total, rate = src.getnframes(), src.getframerate()
+            if total <= 30 * rate:
                 return "auto"
-            with wave.open(str(sample), "wb") as out:
-                out.setparams(src.getparams())
-                for spot in (0.2, 0.5, 0.8):
-                    src.setpos(min(int(total * spot), total - part))
+            part = min(30 * rate, total // PLACES)
+            for place in range(PLACES):
+                samples.append(wav.with_name(f"{wav.stem}_sample{place}.wav"))
+                with wave.open(str(samples[-1]), "wb") as out:
+                    out.setparams(src.getparams())
+                    src.setpos(int((place + 0.5) * total / PLACES - part / 2))
                     out.writeframes(src.readframes(part))
-        proc = subprocess.run([config.bin_path("whisper-cli"), "-m", str(config.whisper_model()), "-f", str(sample), "-dl"],
+        files = [arg for sample in samples for arg in ("-f", str(sample))]
+        proc = subprocess.run([config.bin_path("whisper-cli"), "-m", str(config.whisper_model()), *files, "-dl"],
                               capture_output=True, text=True, errors="replace", timeout=300)
     except (wave.Error, EOFError, OSError, subprocess.SubprocessError):
         return "auto"
     finally:
-        sample.unlink(missing_ok=True)
-    found = re.search(r"auto-detected language: (\w+)", proc.stderr + proc.stdout)
-    return found.group(1) if found else "auto"
+        for sample in samples:
+            sample.unlink(missing_ok=True)
+    votes: dict[str, float] = {}
+    for language, sure in re.findall(r"auto-detected language: (\w+) \(p = ([\d.]+)\)", proc.stderr + proc.stdout):
+        votes[language] = votes.get(language, 0.0) + float(sure)  # music is anything, with little certainty
+    return max(votes, key=votes.__getitem__) if votes else "auto"
 
 
 def _stuck(segments: list[dict]) -> bool:
@@ -333,6 +345,14 @@ def _stuck(segments: list[dict]) -> bool:
         if run >= STUCK_LINES:
             return True
     return False
+
+
+def _without_repeats(segments: list[dict]) -> list[dict]:
+    """A transcript with stuck places in it, each of those once; [] when that leaves hardly anything,
+    as it does for music."""
+    kept = [s for i, s in enumerate(segments) if not i or s["text"] != segments[i - 1]["text"]]
+    spoken = len({s["text"] for s in kept}) >= SPEECH_LINES_A_MINUTE * segments[-1]["end"] / 60
+    return kept if spoken and len(kept) >= len(segments) / 2 else []
 
 
 def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
@@ -350,8 +370,11 @@ def transcribe_wav(wav: Path) -> tuple[list[dict], str]:
             segments, heard = _run_whisper(wav, ["-l", language, "-mc", "0"])
             if _stuck(segments):
                 # Music, a workout, an animation: each of the four such videos had hardly a spoken word,
-                # and nine to twelve more tries never helped (2026-12-28 to 2027-01-01).
-                raise MediaError("这段视频里听不出有人说话", no_audio=True)
+                # and nine to twelve more tries never helped (2026-12-28 to 2027-01-01). But hours of
+                # talks with music in the break are not to be lost for the music.
+                segments = _without_repeats(segments)
+                if not segments:
+                    raise MediaError("这段视频里听不出有人说话", no_audio=True)
     return segments, heard
 
 
