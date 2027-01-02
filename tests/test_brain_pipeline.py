@@ -1462,9 +1462,14 @@ def fake_whisper(monkeypatch, tmp_path):
         def cli(cmd, **kwargs):
             commands.append(cmd)
             if "-dl" in cmd:
-                with wave.open(cmd[cmd.index("-f") + 1]) as sample:
-                    assert sample.getnframes() == 30 * 16000
-                return subprocess.CompletedProcess(cmd, 0, "", f"auto-detected language: {heard} (p = 0.99)" if heard else "?")
+                samples = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-f"]
+                assert len(set(samples)) == 5
+                for name in samples:
+                    with wave.open(name) as sample:
+                        assert sample.getnframes() == min(30, seconds // 5) * 16000
+                said = [heard] * 5 if isinstance(heard, str) else heard
+                return subprocess.CompletedProcess(cmd, 0, "", "\n".join(
+                    f"auto-detected language: {s.split()[0]} (p = {(s.split() + ['0.990000'])[1]})" if s else "?" for s in said))
             Path(cmd[cmd.index("-of") + 1]).with_suffix(".json").write_text(json.dumps({
                 "result": {"language": cmd[cmd.index("-l") + 1]},
                 "transcription": [{"offsets": {"from": i * 1000, "to": i * 1000 + 900}, "text": t}
@@ -1478,7 +1483,9 @@ def fake_whisper(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("heard, seconds, language, runs", [
-    ("zh", 60, "zh", 2),     # three places decide, not an opening in another language
+    ("zh", 60, "zh", 2),     # five places decide, not an opening in another language
+    (["zh", "zh", "en", "zh", "en"], 2640, "zh", 2),  # a Chinese talk that shows English clips (2027-01-02)
+    (["en 0.15", "en 0.2", "zh", "de 0.24", "en 0.3"], 600, "zh", 2),  # music is anything, with little certainty
     ("", 60, "auto", 2),     # no answer: whisper decides as before
     ("zh", 20, "auto", 1)])  # too short to sample
 def test_whisper_is_told_the_language_heard_across_the_recording(fake_whisper, heard, seconds, language, runs):
@@ -1497,6 +1504,17 @@ def test_a_transcript_stuck_on_one_line_is_done_again_without_context(fake_whisp
     with pytest.raises(media.MediaError, match="听不出有人说话") as exc:
         fake_whisper(stuck, retried=stuck)
     assert exc.value.no_audio
+
+
+def test_a_talk_is_not_lost_for_the_music_in_its_break(fake_whisper):
+    """Stuck in one place both times, but hours of speech around it (2027-01-02)."""
+    talk = [f"第 {n} 句" for n in range(40)]
+    (segments, _), _ = fake_whisper(talk + ["谢谢"] * 12 + ["下半场"], retried=talk + ["谢谢"] * 12 + ["下半场"])
+    assert [s["text"] for s in segments] == talk + ["谢谢", "下半场"]
+    assert segments[-1]["start"] == 52.0  # the times stay right
+    street = [line for n in range(6) for line in [f"嘈杂 {n}"] + ["Thank you."] * 5 + ["Bye."] * 5] * 20 + ["Bye."] * 10
+    with pytest.raises(media.MediaError, match="听不出有人说话"):  # 77 minutes of a city walk
+        fake_whisper(street, retried=street)
 
 
 def _recording(path, *parts):

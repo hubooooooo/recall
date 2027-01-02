@@ -18,7 +18,7 @@ python scripts/recall_app.py install         # 生成「应用程序」里的 Re
 想全天自动同步或用手机访问，就不用应用，改成常开的后台服务：`python scripts/recall_launchd.py install`（登录后自动运行、崩溃自动重启）。两种方式选一种。
 
 默认安装不再下载 whisper.cpp 和 Ollama：聊天、向量、语音转写都走中转站 API。
-没有字幕的视频多时，建议装本地转写：`bash scripts/recall_setup.sh --with-local-whisper`（编译 whisper.cpp，下载约 600 MB 的模型，要有 Xcode 命令行工具）。装好后重开 Recall，就先在本机转写，不花 API 费用；本机失败时才用云端转写（批量精读除外，它只在本机重试，不会自动花钱）。转写前会从全片三处取样判断语言；结果陷入重复时自动重转一次，仍不行就报错，不会存进收藏。中文稿转好后，再用便宜的模型改一遍听错的词，一小时音频约 $0.02，计入每日调用上限。删掉数据文件夹里的 `bin/whisper-cli` 就回到云端转写。
+没有字幕的视频多时，建议装本地转写：`bash scripts/recall_setup.sh --with-local-whisper`（编译 whisper.cpp，下载约 600 MB 的模型，要有 Xcode 命令行工具）。装好后重开 Recall，就先在本机转写，不花 API 费用；本机失败时才用云端转写（批量精读除外，它只在本机重试，不会自动花钱）。转写前会从全片五处取样判断语言；结果陷入重复时自动重转一次，仍几乎全是重复就当作没人说话，不会存进收藏。中文稿转好后，再用便宜的模型改一遍听错的词，一小时音频约 $0.02，计入每日调用上限。删掉数据文件夹里的 `bin/whisper-cli` 就回到云端转写。
 连本地向量也要时改用 `--with-local-models`（再装 Ollama 和 bge-m3，共约 1.8 GB）。
 
 手机从外面访问走腾讯云中转（域名 + 隧道，手机不装软件），配置见 [腾讯云中转](腾讯云中转.md)；老的 Tailscale 方式仍可用：`tailscale serve --bg 8787`（官网下载的 Tailscale 没有把命令装进 PATH 时，用 `/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8787`）。
