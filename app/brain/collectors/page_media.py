@@ -89,15 +89,18 @@ def _download_in_page(page, urls: list[str], dest: Path) -> None:
                     if got.get("status") not in (200, 206):
                         raise PageMediaError(f"音频请求被拒绝（HTTP {got.get('status')}）")
                     chunk = base64.b64decode(got["b64"])
+                    # An empty answer, or the whole file again in the middle, is a broken download and not
+                    # its end: 8 of 84 minutes once passed for the whole recording (2027-01-01).
+                    if not chunk or (got["status"] == 200 and written):
+                        raise PageMediaError("音频没有下载完整")
                     fh.write(chunk)
                     written += len(chunk)
                     total = total or _total(got.get("range"))
-                    if got["status"] == 200 or not chunk or (total is None and len(chunk) < CHUNK):
+                    if got["status"] == 200 or (total is None and len(chunk) < CHUNK):
                         break  # whole file in one answer, or the server did not say the size
                     if written > MAX_BYTES:
                         raise PageMediaError("音频太大（超过 400 MB）")
-            if written:
-                return
+            return
         except PageMediaError as exc:
             last = str(exc)
         except Exception as exc:  # noqa: BLE001 - try the backup URL
